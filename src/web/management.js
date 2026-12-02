@@ -1,0 +1,174 @@
+// Dialogs keep the target plan fixed while an operation is in progress.
+let working = false;
+let dirty = false;
+let returnToEditor;
+function setDirty(value) {
+  if (dirty === value) return;
+  dirty = value;
+  api?.mark_draft?.(value);
+}
+const modeQuery = matchMedia("(prefers-color-scheme: dark)");
+const accents = {System: ["系统强调色", "AccentColor"], Ocean: ["海洋蓝", "#2563eb"],
+  Forest: ["森林绿", "#16805d"], Iris: ["鸢尾紫", "#7953bf"], Amber: ["暖琥珀", "#aa630e"],
+  Rose: ["玫瑰红", "#b54870"], Graphite: ["石墨灰", "#596579"]};
+let appearance = {Mode: "System", Accent: "System"};
+
+function applyTheme() {
+  const root = document.documentElement;
+  root.dataset.dark = appearance.Mode === "Dark" || (appearance.Mode === "System" && modeQuery.matches);
+  root.style.setProperty("--accent", accents[appearance.Accent]?.[1] || "AccentColor");
+}
+modeQuery.addEventListener("change", applyTheme);
+
+async function loadTheme() {
+  try {
+    appearance = (await api.operation("appearance", {})).value;
+    const refreshAccent = async () => {
+      if (appearance.Accent !== "System") return;
+      accents.System[1] = await api.system_accent();
+      applyTheme();
+    };
+    await refreshAccent();
+    setInterval(() => refreshAccent().catch(() => {}), 3000);
+    applyTheme();
+  } catch (error) { el("message").textContent = error.message; }
+}
+
+function option(value, label) { return new Option(label, value); }
+function actionButton(label, action) {
+  const button = document.createElement("button");
+  button.textContent = label;
+  button.onclick = () => runAction(action);
+  return button;
+}
+
+async function runAction(action) {
+  if (working) return;
+  working = true;
+  const dialog = el("panel");
+  const status = dialog.open ? el("panel-message") : el("message");
+  status.textContent = "处理中…";
+  el("panel-body").inert = true;
+  document.querySelector("main").inert = true;
+  try {
+    const message = await action();
+    status.textContent = message || "";
+  } catch (error) {
+    status.textContent = error.message || String(error);
+  } finally {
+    working = false;
+    el("panel-body").inert = false;
+    document.querySelector("main").inert = false;
+  }
+}
+
+function openPanel(title, template) {
+  el("panel-title").textContent = title;
+  const body = el("panel-body");
+  body.replaceChildren();
+  if (template) body.append(el(template).content.cloneNode(true));
+  el("panel-message").textContent = "";
+  if (!el("panel").open) el("panel").showModal();
+  return body;
+}
+function allowClose() {
+  return !working && (!dirty || confirm("放弃未保存的设置？"));
+}
+function installCloseHandlers() {
+  const panel = document.getElementById("panel");
+  function close(e) {
+    if (returnToEditor) {
+      e.preventDefault();
+      if (!working) { returnToEditor(); returnToEditor = null; }
+    } else if (!allowClose()) e.preventDefault();
+  }
+  panel.addEventListener("cancel", close);
+  panel.querySelector("form").onsubmit = close;
+  panel.addEventListener("close", () => { setDirty(false); });
+  window.addEventListener("beforeunload", e => { if (dirty || working) e.preventDefault(); });
+}
+installCloseHandlers();
+
+function appearancePanel() {
+  const body = openPanel("外观");
+  for (const [key, label, choices] of [
+    ["Mode", "明暗模式", [["System","跟随系统"],["Light","浅色"],["Dark","深色"]]],
+    ["Accent", "颜色组合", Object.entries(accents).map(([id, value]) => [id, value[0]])]
+  ]) {
+    const field = document.createElement("label");
+    field.textContent = label;
+    const select = document.createElement("select");
+    select.replaceChildren(...choices.map(([id, text]) => option(id, text)));
+    select.value = appearance[key];
+    select.onchange = () => runAction(async () => {
+      appearance[key] = select.value;
+      applyTheme();
+      await api.operation("setAppearance", {mode: appearance.Mode, accent: appearance.Accent});
+      return "外观已保存";
+    });
+    field.append(select);
+    body.append(field);
+  }
+}
+
+async function planFile(action) {
+  const result = await api.plan_file(action, selected);
+  if (!result) return "";
+  if (action === "export") return "已导出：" + result.value;
+  selected = result.value.Id;
+  await update();
+  return "已创建新计划：" + result.value.Name;
+}
+
+async function tool(action) {
+  const plan = plans.find(p => p.id === selected);
+  if (action === "appearance") return appearancePanel();
+  if (action === "files") {
+    const body = openPanel("备份与恢复");
+    const path = document.createElement("p");
+    path.textContent = "自动备份位置：%LOCALAPPDATA%\\PowerPlanManager\\Backups";
+    body.append(path);
+    for (const [id, label] of [["export","导出选中计划"],["import","导入计划文件"],["restore","从备份恢复为新计划"]]) {
+      const button = actionButton(label, () => planFile(id));
+      button.disabled = id === "export" && !plan;
+      body.append(button);
+    }
+    body.append(actionButton("打开系统电源选项", () => api.control_panel()));
+    return;
+  }
+  if (!plan) return;
+  if (action === "technical") {
+    const body = openPanel(plan.name + " · 技术详情");
+    const pre = document.createElement("pre");
+    body.append(pre);
+    return runAction(async () => {
+      const data = (await api.operation("snapshot", {id: plan.id})).value;
+      pre.textContent = data.RawOutput;
+      return data.SettingsError;
+    });
+  }
+  if (["advanced", "display", "sleep"].includes(action)) return openEditor(plan, action);
+  let name;
+  if (action === "copy" || action === "rename") {
+    name = prompt(action === "copy" ? "新计划名称" : "重命名计划（修改前自动备份）",
+      action === "copy" ? plan.name + " - 副本" : plan.name);
+    if (name === null) return;
+  } else if (action === "delete" && !confirm("删除“" + plan.name + "”？\n" + plan.id + "\n备份成功后才会删除。")) return;
+  await runAction(async () => {
+    const result = await api.operation(action, {id: plan.id, expected: plan.name, name});
+    if (result.value?.Id) selected = result.value.Id;
+    await update();
+    return result.backup ? "操作完成。备份：" + result.backup : "操作完成";
+  });
+}
+
+function updateTools(plan) {
+  for (const button of document.querySelectorAll("[data-tool]")) {
+    const action = button.dataset.tool;
+    button.disabled = !api?.operation || busy || (!plan && !["files","appearance"].includes(action))
+      || (action === "delete" && (plan?.active || plans.length <= 1));
+    if (!api?.operation) button.title = "请打开桌面版使用此功能";
+    else button.removeAttribute("title");
+    button.onclick = () => tool(action);
+  }
+}

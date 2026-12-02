@@ -1,6 +1,7 @@
 # Generated releases, build intermediates, test results and local archives
 /dist/
 /artifacts/
+__pycache__/
 /.local/
 
 # Previous project layout (kept out if an older script is used)

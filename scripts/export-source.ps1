@@ -10,12 +10,13 @@ $stage = Join-Path $artifactRoot ('source-export-' + [guid]::NewGuid().ToString(
 
 # Explicit public source roots; do not include Git history or local evidence.
 $files = New-Object 'System.Collections.Generic.List[string]'
-foreach ($name in @('README.md','LICENSE','.gitignore','.gitattributes','.editorconfig')) { $files.Add($name) }
+foreach ($name in @('README.md','LICENSE','.gitignore','.gitattributes','.editorconfig','requirements.txt')) { $files.Add($name) }
 foreach ($directory in @('src','scripts','tests','docs')) {
     $entries = @(Get-ChildItem -LiteralPath (Join-Path $projectRoot $directory) -Recurse -Force)
     if (@($entries | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count -gt 0) { throw 'Source export does not follow reparse points.' }
     foreach ($file in ($entries | Where-Object { -not $_.PSIsContainer })) {
-        if ($file.Extension -notin @('.ps1','.cs','.cmd','.md')) { throw ('Unexpected source file type: ' + $file.Name) }
+        if ($file.DirectoryName.Split([IO.Path]::DirectorySeparatorChar) -contains '__pycache__') { continue }
+        if ($file.Extension -notin @('.ps1','.cs','.cmd','.md','.py','.html','.css','.js')) { throw ('Unexpected source file type: ' + $file.Name) }
         $files.Add($file.FullName.Substring($projectRoot.Length + 1))
     }
 }

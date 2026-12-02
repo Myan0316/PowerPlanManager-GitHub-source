@@ -27,11 +27,43 @@
 
 本机验证环境为 Windows 11 x64、Windows PowerShell 5.1；支持中文和英文设置输出。其他硬件、系统版本和 DPI 的兼容性仍需验证。权限不足时按错误提示以管理员身份重新运行；当前版本没有自动按操作提权。
 
-计划备份位于当前运行账号的 `%LOCALAPPDATA%\PowerPlanManager\Backups`；显示属性备份位于同级 `VisibilityBackups`，与 `.pow` 计划备份分开。外观偏好为 `appearance.json`。未知设置保持只读；批量保存和按需自动提权尚未实施。解除隐藏标记不保证硬件或系统策略允许显示及使用该功能。
+在资源管理器地址栏输入 `%LOCALAPPDATA%\PowerPlanManager`，可以找到当前运行账号的程序数据。程序按需创建以下目录和文件：
+
+```text
+%LOCALAPPDATA%\PowerPlanManager\
+├── Backups\             修改电源计划前保存的 .pow 备份及相关记录
+├── VisibilityBackups\   修改 Windows 隐藏项前保存的显示属性备份
+└── appearance.json      外观偏好
+```
+
+未知设置保持只读；批量保存和按需自动提权尚未实施。解除隐藏标记不保证硬件或系统策略允许显示及使用该功能。
 
 更多说明见 [使用指南](docs/USER_GUIDE.md)、[Bug Fix Log](docs/BUG_FIX_LOG.md) 和 [0.2.0 历史测试报告](docs/TEST_REPORT_0.2.0.md)。
 
 ## 从源码运行
+
+### Python 桌面原型
+
+双击 `src/web/index.html` 可以用模拟数据体验选择和启用计划。Windows 桌面版本通过 WebView2 显示同一页面，读取本机计划。单击列表只更新预览，点击“启用此计划”会修改系统的活动计划，随后重新读取状态。
+
+在已安装 Python 3.12 和 WebView2 Runtime 的 Windows 电脑上，从项目根目录运行：
+
+```powershell
+python -m venv .local/venv
+.local/venv/Scripts/python.exe -m pip install -r requirements.txt
+.local/venv/Scripts/python.exe src/main.py
+```
+
+桌面版支持计划管理、单项 AC/DC 设置编辑、隐藏属性管理、备份恢复、技术详情和外观偏好。网页由 WebView2 显示，Python 调用打包内的 PowerShell 业务函数执行需要备份、冲突检查或恢复的操作。用户数据沿用 v0.3.2 的目录，文件导入和恢复会创建新计划。浏览器模拟页用于预览首页。
+
+如需生成独立的预览版 EXE：
+
+```powershell
+.local/venv/Scripts/python.exe -m pip install pyinstaller
+.local/venv/Scripts/python.exe -m PyInstaller --onefile --windowed --name PowerPlanManager-Preview --workpath artifacts/python-build --specpath artifacts --add-data "$PWD/src/web;web" --add-data "$PWD/src/PowerPlan.Core.ps1;." --add-data "$PWD/src/PowerPlan.UI.ps1;." --add-data "$PWD/src/desktop/operations.ps1;desktop" src/main.py
+```
+
+### v0.3.2 正式版
 
 在 Windows 下克隆或解压完整项目，在项目根目录执行：
 

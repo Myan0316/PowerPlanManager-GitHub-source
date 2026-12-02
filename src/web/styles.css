@@ -1,0 +1,56 @@
+* { box-sizing: border-box; }
+:root { font: 16px/1.55 "Microsoft YaHei UI", "Segoe UI", sans-serif; color: #213c35; background: #f6f7f3; }
+body { margin: 0; }
+header { background: #193c34; color: #fff; padding: 16px clamp(18px,4vw,48px); display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+header span { color: #c9dbce; font-size: .85rem; }
+main { display: grid; grid-template-columns: minmax(200px, 30%) minmax(0,1fr); max-width: 1150px; margin: auto; padding: clamp(18px,4vw,48px); gap: clamp(20px,4vw,48px); }
+.section { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
+h2 { font-size: 1.04rem; margin: 0; }
+button { font: inherit; cursor: pointer; border: 1px solid #bbc8c0; background: #fff; color: inherit; border-radius: 7px; padding: 6px 14px; }
+button:focus-visible { outline: 3px solid #237bba; outline-offset: 2px; }
+nav { display: grid; gap: 7px; }
+nav button { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 50px; text-align: left; overflow-wrap: anywhere; }
+nav button[aria-pressed=true] { border-color: #33785d; background: #deece2; }
+nav small { color: #336149; flex: none; }
+article { align-self: start; background: white; border: 1px solid #d5ddd6; border-radius: 12px; padding: clamp(18px,4vw,40px); overflow-wrap: anywhere; }
+.eyebrow,dt { color: #556a60; font-size: .88rem; }
+.eyebrow { margin: 0; }
+h1 { font-size: clamp(1.65rem,4vw,2.45rem); line-height: 1.3; margin: 8px 0 22px; }
+dl { margin: 0 0 24px; }
+dl div { display: grid; grid-template-columns: 5em 1fr; border-top: 1px solid #e1e5e0; padding: 13px 0; gap: 10px; }
+dd { margin: 0; }
+#guid { font-family: Consolas, monospace; }
+table { width: 100%; border-collapse: collapse; margin: 22px 0 14px; }
+caption { text-align: left; font-weight: 600; padding-bottom: 12px; }
+th, td { text-align: left; padding: 10px 6px; border-bottom: 1px solid #d9e2db; }
+thead th { background: #edf3ee; color: #425c50; font-size: .88rem; }
+tbody th { font-weight: 500; }
+details { margin: 16px 0 22px; font-size: .88rem; color: #52675b; }
+summary { cursor: pointer; }
+#activate { background: #285e49; color: white; padding: 9px 17px; }
+button:disabled { opacity: .6; cursor: default; }
+#message:empty { display: none; }
+@media (max-width: 650px) { main { grid-template-columns: 1fr; } }
+.tools, .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.tools { border-top: 1px solid #becac1; padding-top: 16px; }
+dialog { color: inherit; background: #fff; width: min(680px,94vw); max-height: 90vh;
+  overflow: auto; border: 1px solid #bdc6c0; border-radius: 12px; padding: clamp(16px,3vw,30px); }
+dialog::backdrop { background: rgb(15 28 25 / .48); }
+dialog label:not([hidden]) { display: block; margin: 14px 0; }
+dialog select, dialog input:not([type=checkbox]) { display: block; width: 100%; min-width: 0; font: inherit;
+  color: inherit; background: inherit; border: 1px solid #91a297; padding: 8px; border-radius: 5px; margin-top: 5px; }
+dialog option { color: CanvasText; background: Canvas; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(190px,100%),1fr)); gap: 0 16px; }
+#panel-body > button { margin: 4px; }
+#panel-message, #message, pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+dialog pre { font-size: .85rem; }
+:root { --accent: #285e49; }
+#activate { background: var(--accent); color: white; }
+nav button[aria-pressed=true] { border-color: var(--accent); box-shadow: inset 3px 0 var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, white); }
+:root[data-dark=true] { color-scheme: dark; background: #171d20; color: #eef2ef; }
+[data-dark=true] :is(article,dialog,button) { background: #252d30; color: #eef2ef; border-color: #657278; }
+[data-dark=true] :is(thead th,header) { background: #303c41; color: #f3f6f4; }
+[data-dark=true] :is(details,.eyebrow,dt,nav small) { color: #c4d2cb; }
+[data-dark=true] nav button[aria-pressed=true] { background: color-mix(in srgb,var(--accent) 28%,#242b30); }
+@media (forced-colors: active) { nav button[aria-pressed=true] { outline: 2px solid Highlight; } }
