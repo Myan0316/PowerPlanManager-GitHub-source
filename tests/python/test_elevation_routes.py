@@ -1,0 +1,165 @@
+import os
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+import uuid
+from pathlib import Path
+from unittest.mock import patch
+
+import support
+import elevation_support as es
+from core import elevation
+
+# The desktop bridge imports pywebview; this test only exercises the API
+# routing, so install a minimal in-process stand-in before importing it.
+if "webview" not in sys.modules:
+    fake = types.ModuleType("webview")
+    fake.FileDialog = type("FileDialog", (), {"SAVE": 1, "OPEN": 2})
+
+    class FakeWindow:
+        def __init__(self):
+            self.confirm_close = False
+            self.dialog_result = []
+            self.confirm = True
+            self.dialogs = []
+
+        def create_file_dialog(self, *args, **kwargs):
+            self.dialogs.append((args, kwargs))
+            return list(self.dialog_result)
+
+        def create_confirmation_dialog(self, title, text):
+            self.dialogs.append((title, text))
+            return self.confirm
+
+    fake.windows = [FakeWindow()]
+    sys.modules["webview"] = fake
+
+from desktop import api as api_module  # noqa: E402
+
+
+class PlanApiTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.env = patch.dict(os.environ, {"LOCALAPPDATA": self.temp.name})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.window = api_module.webview.windows[0]
+        self.window.dialog_result = []
+        self.window.confirm = True
+        self.api = api_module.PlanApi()
+
+    def test_single_operation_lock_rejects_instead_of_queueing(self):
+        self.assertTrue(self.api._lock.acquire(blocking=False))
+        try:
+            with self.assertRaisesRegex(RuntimeError, "已有操作正在进行"):
+                self.api.operation("snapshot", {"id": es.PLAN_A})
+            with self.assertRaisesRegex(RuntimeError, "已有操作正在进行"):
+                self.api.list_plans()
+        finally:
+            self.api._lock.release()
+        with patch.object(api_module, "execute", return_value={"value": {}}):
+            self.assertEqual({"value": {}},
+                             self.api.operation("snapshot", {"id": es.PLAN_A}))
+
+    def test_unconfirmed_result_blocks_writes_until_refresh(self):
+        with patch.object(api_module, "execute",
+                          side_effect=elevation.ElevationUnconfirmed("未知")):
+            with self.assertRaises(elevation.ElevationUnconfirmed):
+                self.api.operation("save", {"id": es.PLAN_A})
+        self.assertTrue(self.api._unknown_state)
+        with patch.object(api_module, "execute") as execute:
+            with self.assertRaisesRegex(RuntimeError, "结果未确认"):
+                self.api.operation("copy", {"id": es.PLAN_A, "name": "x"})
+            execute.assert_not_called()
+            with patch.object(api_module, "execute",
+                              return_value={"value": {}}):
+                self.assertEqual({"value": {}},
+                                 self.api.operation("snapshot",
+                                                    {"id": es.PLAN_A}))
+        with patch.object(api_module.power_plans, "list_plans", return_value=[]):
+            self.assertEqual([], self.api.list_plans())
+        self.assertFalse(self.api._unknown_state)
+        with patch.object(api_module, "execute", return_value={"value": {}}):
+            self.api.operation("copy", {"id": es.PLAN_A, "name": "x"})
+
+    def test_activate_and_plan_file_routes(self):
+        with patch.object(api_module.power_plans, "activate",
+                          return_value=[{"id": es.PLAN_A}]) as activate:
+            self.assertEqual([{"id": es.PLAN_A}], self.api.activate(es.PLAN_A))
+        activate.assert_called_once_with(es.PLAN_A)
+
+        self.window.dialog_result = [str(Path(self.temp.name) / "out.pow")]
+        with patch.object(api_module, "execute",
+                          return_value={"value": "out.pow"}) as execute:
+            result = self.api.plan_file("export", es.PLAN_A)
+        self.assertEqual({"value": "out.pow"}, result)
+        self.assertEqual("export", execute.call_args.args[0])
+        self.assertEqual(es.PLAN_A, execute.call_args.kwargs["id"])
+        self.assertFalse(execute.call_args.kwargs["overwrite"])
+
+        self.window.dialog_result = [str(Path(self.temp.name) / "in.pow")]
+        with patch.object(api_module, "execute",
+                          return_value={"value": {"Id": es.PLAN_B}}) as execute:
+            result = self.api.plan_file("import", es.PLAN_A)
+        self.assertEqual({"value": {"Id": es.PLAN_B}}, result)
+        self.assertEqual("import", execute.call_args.args[0])
+
+    def test_plan_file_import_is_blocked_after_unconfirmed_state(self):
+        self.api._unknown_state = True
+        self.window.dialog_result = [str(Path(self.temp.name) / "in.pow")]
+        with patch.object(api_module, "execute") as execute:
+            with self.assertRaisesRegex(RuntimeError, "结果未确认"):
+                self.api.plan_file("import", es.PLAN_A)
+            execute.assert_not_called()
+
+
+class EntryPointTests(unittest.TestCase):
+    def test_helper_import_does_not_load_gui(self):
+        src = Path(support.SRC)
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", "-c",
+             "import sys, desktop.helper; print('webview' in sys.modules)"],
+            cwd=str(src), capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("False", result.stdout.strip())
+
+    def test_main_dispatches_helper_before_gui(self):
+        root = Path(support.ROOT)
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", str(root / "src" / "main.py"),
+             "--elevation-helper", "--unknown-option"],
+            cwd=str(root), capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(2, result.returncode, result.stderr)
+        self.assertNotIn("ModuleNotFoundError", result.stderr)
+        self.assertNotIn("webview", result.stderr.lower())
+
+    @unittest.skipIf(elevation.is_process_elevated(),
+                     "当前会话已提升，无法验证非管理员拒绝")
+    def test_helper_rejects_non_elevated_entry(self):
+        src = Path(support.SRC)
+        identity = elevation.current_identity()
+        command = [
+            sys.executable, "-X", "utf8", "-m", "desktop.helper",
+            "--elevation-helper",
+            "--pipe", "PowerPlanManager-Elevation-" + uuid.uuid4().hex,
+            "--session", str(uuid.uuid4()),
+            "--expires", "9999999999",
+            "--parent-pid", str(identity["pid"]),
+            "--parent-created", str(identity["created"]),
+            "--operation", "activate",
+            "--plan-id", es.PLAN_A,
+        ]
+        result = subprocess.run(
+            command, cwd=str(src), capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(4, result.returncode, result.stderr)
+        self.assertIn("未以管理员权限运行", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

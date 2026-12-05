@@ -32,3 +32,22 @@ Desktop.ini
 !.env.example
 *.pfx
 *.p12
+
+# Python / Node caches and interrupted dependency installs
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+node_modules/
+/pip-*/
+
+# Personal IDE configuration
+.idea/
+
+# Keep task summaries in Git; raw execution evidence remains local
+/tasks/*/*
+!/tasks/*/*.md

@@ -1,0 +1,76 @@
+// Real Chromium regression; run with NODE_PATH pointing to an installed playwright package.
+const {chromium}=require('playwright');
+const fs=require('node:fs');
+const path=require('node:path');
+const {pathToFileURL}=require('node:url');
+const assert=require('node:assert/strict');
+const root=path.resolve(__dirname,'../..');
+const out=path.join(root,'tasks/T001-ui-flow/evidence/browser-final');
+fs.mkdirSync(out,{recursive:true});
+(async()=>{
+  const browser=await chromium.launch({channel:'chrome',headless:true});
+  const page=await browser.newPage({viewport:{width:1000,height:700}});
+  const report={checks:[],scenarios:[],errors:[],limitations:['Chromium mock bridge; not native WebView2 or Windows system DPI']};
+  page.on('pageerror',e=>report.errors.push(String(e)));
+  try {
+    await page.addInitScript(()=>{
+      const guid=i=>'00000000-0000-0000-0000-'+String(i).padStart(12,'0');
+      const settings=Array.from({length:18},(_,i)=>({GroupId:guid(i+1),GroupName:i>1?'':['显示','睡眠'][i],
+        SettingId:guid(i+100),Name:'多行设置名称与很长的说明文字用于验证列表不重叠 '+i,
+        AcValue:10,DcValue:20,Min:0,Max:100,Increment:1,Choices:[],ReadOnlyReason:i===17?'无法可靠读取范围':''}));
+      const plans=[{id:guid(999),name:'测试计划',active:true,timeouts:{display:{ac:600,dc:300},sleep:{ac:1800,dc:900}}}];
+      window.testState={fail:true,saves:[]};
+      window.pywebview={api:{list_plans:async()=>plans,system_accent:async()=>'#16805d',mark_draft:()=>{},operation:async(action,values)=>{
+        if(action==='appearance')return {value:{Mode:'Light',Accent:'Forest'}};
+        if(action==='snapshot')return {value:{Settings:structuredClone(settings)}};
+        if(action==='visibility')return {value:{entries:settings.map(s=>({...s,Key:s.GroupId+'/'+s.SettingId,Kind:'单项设置',Hidden:true,Attributes:1})),records:{}}};
+        if(action==='save'){
+          window.testState.saves.push(values);
+          if(window.testState.fail)throw Error('已取消 Windows 授权，草稿已保留');
+          const s=settings.find(s=>s.SettingId===values.setting.SettingId);s.AcValue=Number(values.ac);s.DcValue=Number(values.dc);return {value:{}};
+        }
+        throw Error('Unexpected operation '+action);
+      }}};
+    });
+    await page.goto(pathToFileURL(path.join(root,'src/web/index.html')).href);
+    await page.getByRole('button',{name:'高级设置',exact:true}).click();
+    await page.waitForFunction(()=>document.querySelectorAll('.setting-choice').length===18 && !working);
+    for(const [width,height,name] of [[1000,700,'1000x700'],[940,620,'940x620'],[800,560,'125pct-css-equivalent'],[667,467,'150pct-css-equivalent'],[420,460,'minimum']]){
+      await page.setViewportSize({width,height});
+      const errors=await page.evaluate(()=>{
+        const errors=[];
+        for(const item of document.querySelectorAll('.category-nav > *, .setting-list > *')){
+          const box=item.getBoundingClientRect();
+          for(const n of item.childNodes)if(n.nodeType===3 && n.textContent.trim()){
+            const range=document.createRange();range.selectNodeContents(n);const r=range.getBoundingClientRect();
+            if(r.top<box.top-1||r.bottom>box.bottom+1)errors.push(item.textContent);
+          }
+        }
+        return errors;
+      });
+      assert.deepEqual(errors,[],name+' text overflows its control');
+      await page.locator('#save-setting').scrollIntoViewIfNeeded();
+      await page.screenshot({path:path.join(out,name+'.png')});
+      report.scenarios.push({width,height,name,passed:true});
+    }
+    await page.setViewportSize({width:1000,height:700});
+    await page.locator('.setting-choice').nth(0).click();await page.locator('#ac-field input').fill('11');
+    await page.locator('.setting-choice').nth(1).click();await page.locator('#dc-field input').fill('22');
+    assert.equal(await page.evaluate(()=>draftCount),2);
+    await page.locator('#search').fill('no-such-setting');assert.equal(await page.locator('#save-setting').isDisabled(),true);
+    await page.locator('#search').fill('');await page.locator('.setting-choice').nth(1).click();
+    await page.locator('#visibility').click();await page.waitForFunction(()=>document.querySelectorAll('#vis-list button').length===18&&!working);
+    await page.screenshot({path:path.join(out,'visibility.png')});await page.locator('#close-panel').click();
+    assert.equal(await page.locator('#dc-field input').inputValue(),'22');assert.equal(await page.evaluate(()=>draftCount),2);
+    page.on('dialog',d=>d.accept());await page.locator('#save-setting').click();
+    await page.waitForFunction(()=>!working&&document.querySelector('#panel-message').textContent.includes('已取消'));
+    assert.equal(await page.evaluate(()=>draftCount),2);
+    await page.evaluate(()=>window.testState.fail=false);await page.locator('#save-setting').click();
+    await page.waitForFunction(()=>!working&&draftCount===1);
+    const save=await page.evaluate(()=>window.testState.saves.at(-1));assert.equal(save.ac,'10');assert.equal(save.dc,'22');
+    await page.locator('#search').focus();await page.keyboard.press('Tab');assert.equal(await page.evaluate(()=>document.activeElement.id),'hidden-settings');
+    report.checks.push('AC/DC and two drafts','empty search disables save','visibility return preserves drafts','cancelled save retains drafts','single save keeps other draft','keyboard Tab navigation');
+    assert.deepEqual(report.errors,[]);report.passed=true;
+  } catch(e){report.passed=false;report.failure=e.stack;process.exitCode=1;}
+  finally{fs.writeFileSync(path.join(out,'results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));await browser.close();}
+})();

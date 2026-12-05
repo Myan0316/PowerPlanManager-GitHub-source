@@ -1,0 +1,1 @@
+你是 dsh 实现者，继续同目录 T002。读取 TASK.md 和最新 REVIEW.md，修复 R01/R02/R03，保留已有修改。范围和禁令沿用原任务；不修改前端/旧 PS1/TASK/REVIEW，不读取凭据，不创建其他执行者，不执行真实电源或注册表写入。按 review 做必要测试与只读对照，更新 IMPLEMENTATION.md 后停止，交 Codex 验收。

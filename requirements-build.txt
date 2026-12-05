@@ -1,0 +1,16 @@
+# Windows x64 build environment, Python 3.11.0 used for this acceptance run.
+-r requirements.txt
+altgraph==0.17.5
+bottle==0.13.5
+cffi==2.1.1
+clr_loader==0.3.1
+packaging==26.4
+pefile==2024.8.26
+proxy-tools==0.1.0
+pycparser==3.12
+pyinstaller==6.22.0
+pyinstaller-hooks-contrib==2026.10
+pythonnet==3.2.1
+pywin32-ctypes==0.2.3
+typing_extensions==4.16.0
+setuptools==65.5.0

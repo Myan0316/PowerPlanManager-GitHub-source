@@ -1,0 +1,1 @@
+你是 dsh 实现者，继续已有 T001 收尾。在 C:/Users/陈彦铮/Documents/GitHub/PowerPlanManager-GitHub-source 工作。读取 tasks/T001-ui-flow/NATIVE-TASK.md 和 TASK.md，修复 R04 并补原生验收脚本。保留全部原有修改，不创建其他执行者，不提交推送。交付 tasks/T001-ui-flow/IMPLEMENTATION-native.md 后停止，交由 Codex 独立验收。

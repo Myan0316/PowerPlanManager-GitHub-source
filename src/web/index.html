@@ -7,11 +7,12 @@
 <header><strong>电源计划管理器</strong><span id="source"></span></header>
 <main>
   <aside><div class="section"><h2>电源计划</h2><button id="refresh">刷新</button></div>
+    <p class="active-plan">当前启用：<strong id="active-plan">—</strong></p>
     <nav aria-label="电源计划" id="plans"></nav>
     <div class="tools"><button data-tool="files">备份与恢复</button><button data-tool="appearance">外观</button></div>
   </aside>
   <article>
-    <p class="eyebrow">计划详情</p>
+    <p class="eyebrow">正在查看</p>
     <h1 id="name">正在读取…</h1>
     <p id="state">—</p>
     <table><caption>空闲时的电源设置</caption>
@@ -33,20 +34,48 @@
   <section id="panel-body"></section><p id="panel-message" role="status"></p>
 </dialog>
 <template id="editor-template">
-  <div class="fields"><label>搜索<input id="search" type="search" placeholder="名称、分类或 GUID"></label>
-    <label>分类<select id="category"></select></label></div>
-  <label><input id="hidden-settings" type="checkbox"> 包含系统隐藏项</label>
-  <label>设置<select id="setting"></select></label>
-  <p id="setting-info"></p>
-  <label id="raw-label"><input id="raw" type="checkbox"> 使用精确秒数</label>
-  <div class="fields"><label>接通电源<span id="ac-field"></span></label><label>使用电池<span id="dc-field"></span></label></div>
-  <div class="actions"><button id="save-setting">预览并保存这一项</button><button id="visibility">管理 Windows 隐藏项</button></div>
+  <div class="editor-toolbar">
+    <label class="search-field">搜索<input id="search" type="search" placeholder="名称、分类或 GUID"></label>
+    <label class="check"><input id="hidden-settings" type="checkbox"> 包含系统隐藏项</label>
+    <p id="draft-status" class="draft-status" role="status" aria-live="polite">无待保存修改</p>
+  </div>
+  <p class="muted">先选分类，再选设置；右侧只编辑当前项。切换分类、搜索或隐藏项不会丢弃草稿。</p>
+  <div class="editor-grid">
+    <nav id="category-nav" class="category-nav" aria-label="设置分类"></nav>
+    <div class="setting-pane">
+      <p id="setting-count" class="muted"></p>
+      <div id="setting-list" class="setting-list" role="group" aria-label="设置列表"></div>
+    </div>
+    <section id="setting-detail" class="setting-detail" aria-live="polite">
+      <p id="setting-info">请选择一个设置。</p>
+      <p id="setting-guid" class="muted guid"></p>
+      <label id="raw-label" hidden><input id="raw" type="checkbox"> 使用精确秒数</label>
+      <div class="fields"><label>接通电源<span id="ac-field"></span></label><label>使用电池<span id="dc-field"></span></label></div>
+      <div class="actions"><button id="save-setting" disabled>保存当前项</button><button id="visibility">管理 Windows 隐藏项</button></div>
+      <p id="save-scope" class="muted">仅保存当前设置，不会保存其他草稿。</p>
+    </section>
+  </div>
 </template>
 <template id="visibility-template">
-  <p>显示属性对本机所有计划共用。完成后请重新打开 Windows 高级电源设置。</p>
-  <label>搜索<input id="vis-search" type="search" placeholder="名称、分类或 GUID"></label>
-  <label>分类或设置<select id="vis-item"></select></label><p id="vis-detail"></p>
-  <div class="actions"><button id="reveal">显示所选项</button><button id="restore-visibility">恢复原隐藏状态</button></div>
+  <p class="notice">显示属性对本机所有计划共用。解除隐藏后请重新打开 Windows 高级电源设置；这不会解锁硬件本身不支持的能力。</p>
+  <div class="editor-toolbar">
+    <label class="search-field">搜索<input id="vis-search" type="search" placeholder="名称、分类或 GUID"></label>
+    <p id="vis-count" class="draft-status" role="status" aria-live="polite"></p>
+  </div>
+  <p class="muted">分类入口只改变分类的显示标记；单个设置只改变该项。修改前会备份属性位，恢复时保留其他属性位。</p>
+  <div class="editor-grid">
+    <nav id="vis-category-nav" class="category-nav" aria-label="隐藏项分类"></nav>
+    <div class="setting-pane">
+      <p class="muted">在程序内浏览隐藏参数</p>
+      <div id="vis-list" class="setting-list" role="group" aria-label="隐藏项列表"></div>
+    </div>
+    <section id="vis-detail" class="setting-detail" aria-live="polite">
+      <p id="vis-summary">请选择分类或设置。</p>
+      <p id="vis-scope" class="muted"></p>
+      <p id="vis-state" class="muted"></p>
+      <div class="actions"><button id="reveal" disabled>显示所选项</button><button id="restore-visibility" disabled>恢复原隐藏状态</button></div>
+    </section>
+  </div>
 </template>
 <script src="management.js"></script>
 <script src="editor.js"></script>

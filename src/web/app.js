@@ -18,14 +18,18 @@ function duration(seconds) {
 
 function render() {
   const plan = plans.find(item => item.id === selected);
+  const active = plans.find(item => item.active);
+  el("active-plan").textContent = active?.name ?? "无法确认";
   el("plans").replaceChildren(...plans.map(item => {
     const button = document.createElement("button");
     button.textContent = item.name;
     button.disabled = busy;
     button.setAttribute("aria-pressed", String(item.id === selected));
+    button.setAttribute("aria-label", item.name + (item.active ? "，当前启用" : "") +
+      (item.id === selected ? "，正在查看" : ""));
     if (item.active) {
       const badge = document.createElement("small");
-      badge.textContent = "使用中";
+      badge.textContent = "当前启用";
       button.append(badge);
     }
     button.onclick = () => {
@@ -43,7 +47,10 @@ function render() {
       el(setting + "-" + source).textContent = plan ? duration(plan.timeouts[setting][source]) : "—";
     }
   }
-  el("state").textContent = plan ? (plan.active ? "正在使用" : "未启用") : "—";
+  el("state").textContent = plan
+    ? (plan.active ? "当前启用 · 正在查看" : "未启用 · 正在查看")
+    : "—";
+  el("activate").textContent = plan?.active ? "当前已启用" : "启用此计划";
   el("activate").disabled = busy || !plan || plan.active;
   el("refresh").disabled = busy || !api;
   updateTools(plan);
@@ -59,8 +66,7 @@ async function update(activate = false) {
     if (!plans.some(p => p.id === selected)) selected = plans.find(p => p.active)?.id;
     el("message").textContent = activate ? "已启用所选计划。" : "";
   } catch (error) {
-    plans = [];
-    el("message").textContent = (error.message || String(error)) + " 请刷新重试。";
+    el("message").textContent = (error.message || String(error)) + " 请刷新核对后重试。";
   } finally {
     busy = false;
     render();

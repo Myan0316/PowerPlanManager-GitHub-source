@@ -1,6 +1,31 @@
 # 开发与测试
 
-当前项目是 Windows PowerShell / WinForms 原型。历史开发计划中的 C# + WPF 路线是设计目标，不代表当前代码结构。
+当前开发版本采用 Python + pywebview/WebView2 + HTML/CSS/JavaScript。已发布的 v0.3.2 仍使用 PowerShell/WinForms；旧版源码、构建和测试仍有用途，保留现有路径。历史 C# + WPF 路线不是当前实现。
+
+## 当前开发入口与目录约定
+
+| 路径 | 用途 |
+| --- | --- |
+| `src/main.py`、`src/desktop/` | Python 桌面入口、桥接和授权 helper |
+| `src/core/` | Python 系统接口与业务规则 |
+| `src/web/` | 页面、样式与交互 |
+| `tests/python/`、`tests/web/`、`tests/windows/` | Python 回归、前端回归和显式 Windows 实机检查 |
+| `requirements.txt`、`requirements-build.txt` | 运行与打包依赖 |
+| `scripts/build-python.py` | Python 便携包构建 |
+| `tasks/T001-*` 至 `tasks/T004-*` | 需求、交接与验收 Markdown 摘要 |
+| `docs/` | 使用与开发文档；带版本号的报告是历史记录 |
+| `dist/`、`artifacts/` | 发布产物、构建与测试中间文件，均不提交 |
+| `.local/` | 本地环境、工具和归档，不提交 |
+
+Python 与前端回归命令见根 README；下文 PowerShell 命令仅针对旧版。不得用旧版测试替代 Python 验收。
+
+任务目录仅提交各任务直属的 Markdown 文档；`evidence/`、执行日志、进程记录、截图、基线哈希和本机备份留在原位并由 Git 忽略，保留故障追溯路径。新增通用测试产物放入 `artifacts/`。真实测试数据不得混入源码导出包。
+
+安装临时文件、虚拟环境、Python/Node 缓存及个人 IDE 配置均不提交。2026-12-05 根目录的 8 个中断 pip 安装目录已移至 `.local/cleanup-20261205/`；其中 `manifest.json` 记录原路径、归档路径和文件数量，可按需恢复。保留现有 `.local/venv`、`dist/` 和启动故障证据；目录整理不代表启动故障已修复。
+
+`scripts/export-source.ps1` 显式导出源码、测试、开发文档、任务摘要及两份依赖清单，支持 `.mjs`/`.cjs` 测试文件；不会导出本地环境、原始任务证据和 Git 历史。根 `SOURCE_MANIFEST.sha256` 是原发布基线，导出包会重新生成自身清单。
+
+## 旧版开发与测试
 
 ## 修改入口
 

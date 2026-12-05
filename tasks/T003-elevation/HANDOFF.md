@@ -1,0 +1,1 @@
+你是dsh实现者，Codex规划与验收。在 C:/Users/陈彦铮/Documents/GitHub/PowerPlanManager-GitHub-source 工作，读取 tasks/T003-elevation/TASK.md v1，实施按需Windows授权。保留T001/T002全部未提交工作。不创建其他执行者，不提交/推送，不真实写电源/注册表，不自动操作UAC。完成自测并写 tasks/T003-elevation/IMPLEMENTATION.md 后停止。边界或架构无法满足时明确报告，不能降级安全要求或把未测标通过。
