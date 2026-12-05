@@ -13,6 +13,7 @@ from unittest.mock import patch
 import support
 import elevation_support as es
 from core import elevation, elevation_server, paths, power_plans, system, visibility
+from desktop import startup
 
 
 class ServerExecutionTests(unittest.TestCase):
@@ -330,6 +331,14 @@ class ChannelTests(unittest.TestCase):
 
 class PeerVerificationTests(unittest.TestCase):
     def setUp(self):
+        # The production pipe requests a Medium mandatory label
+        # (S:(ML;;NW;;;ME)). A Low-integrity test shell cannot create that
+        # label (Win32 error 1314), so these four native-pipe cases are not
+        # runnable there. A normal medium-integrity desktop runs them.
+        if startup.process_integrity_level() == 'Low':
+            raise unittest.SkipTest(
+                'Low integrity shell cannot create the Medium-labeled pipe'
+            )
         self.peer_checked = threading.Event()
         original = elevation.verify_client
         def verify(*args, **kwargs):

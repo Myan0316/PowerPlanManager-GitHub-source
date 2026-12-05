@@ -3,13 +3,41 @@ import sys
 
 def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
-    # Dispatch the elevated helper before importing the GUI/webview stack.
+    # The helper flag wins over every other flag, including the self-test.
+    # Any combination or ordering must stay out of cleanup and report writing.
     if "--elevation-helper" in arguments:
         from desktop.helper import main as helper_main
         return helper_main(arguments)
+    # Keep this before importing the GUI/webview stack: the .NET Framework
+    # refuses bundled assemblies that still carry a downloaded-file mark.
+    if len(arguments) == 2 and arguments[0] == "--unblock-self-test":
+        from desktop.startup import save_report, unblock_package
+        result = unblock_package()
+        save_report(arguments[1], result)
+        return 0 if result["attempted"] and not result["failed"] else 1
+    from desktop.startup import unblock_error_text, unblock_package
+    unblock_result = unblock_package()
+    if unblock_result["failed"]:
+        if len(arguments) == 2 and arguments[0] == "--diagnose":
+            from desktop.startup import diagnose, save_report
+            result = diagnose(unblock_result=unblock_result)
+            save_report(arguments[1], result)
+            return 0 if result["passed"] else 1
+        if len(arguments) == 2 and arguments[0] == "--smoke-test":
+            from desktop.startup import save_report
+            result = {
+                "passed": False,
+                "error": unblock_error_text(unblock_result),
+                "unblock": unblock_result,
+            }
+            save_report(arguments[1], result)
+            return 1
+        from desktop.startup import show_startup_error
+        show_startup_error(RuntimeError(unblock_error_text(unblock_result)))
+        return 1
     if len(arguments) == 2 and arguments[0] == "--diagnose":
         from desktop.startup import diagnose, save_report
-        result = diagnose()
+        result = diagnose(unblock_result=unblock_result)
         save_report(arguments[1], result)
         return 0 if result["passed"] else 1
     if len(arguments) == 2 and arguments[0] == "--smoke-test":

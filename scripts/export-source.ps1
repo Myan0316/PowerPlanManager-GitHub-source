@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param()
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -8,19 +8,65 @@ $stage = Join-Path $artifactRoot ('source-export-' + [guid]::NewGuid().ToString(
 [void][IO.Directory]::CreateDirectory($stage)
 [void][IO.Directory]::CreateDirectory($outputRoot)
 
-# Explicit public source roots; do not include Git history or local evidence.
+# Explicit public source roots; do not include Git history, task notes or local evidence.
+$publicRootFiles = @('LICENSE','.gitignore','.gitattributes','.editorconfig','requirements.txt','requirements-build.txt')
+$publicDocuments = @(
+    'README.md',
+    'docs/USER_GUIDE.md',
+    'docs/RELEASE_NOTES_v0.3.1.md',
+    'docs/RELEASE_NOTES_v0.3.2.md'
+)
+$publicSourceDirectories = @('src','scripts','tests')
+$allowedExtensions = @('.ps1','.cs','.cmd','.py','.html','.css','.js','.mjs','.cjs')
+
 $files = New-Object 'System.Collections.Generic.List[string]'
-foreach ($name in @('README.md','LICENSE','.gitignore','.gitattributes','.editorconfig','requirements.txt','requirements-build.txt')) { $files.Add($name) }
-foreach ($directory in @('src','scripts','tests','docs','tasks')) {
-    $entries = @(Get-ChildItem -LiteralPath (Join-Path $projectRoot $directory) -Recurse -Force)
-    if (@($entries | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count -gt 0) { throw 'Source export does not follow reparse points.' }
+
+function Get-RelativePath([string]$path) {
+    return $path.Substring($projectRoot.Length + 1)
+}
+
+function Assert-NotReparsePoint([string]$path) {
+    $item = Get-Item -LiteralPath $path -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw ('Source export does not follow reparse points: ' + (Get-RelativePath $path))
+    }
+    return $item
+}
+
+foreach ($name in $publicRootFiles) {
+    $path = Join-Path $projectRoot $name
+    if (-not [IO.File]::Exists($path)) { throw ('Required public file is missing: ' + $name) }
+    [void](Assert-NotReparsePoint $path)
+    $files.Add($name)
+}
+
+$docsRoot = Join-Path $projectRoot 'docs'
+if (-not [IO.Directory]::Exists($docsRoot)) { throw 'Required public docs directory is missing.' }
+[void](Assert-NotReparsePoint $docsRoot)
+foreach ($name in $publicDocuments) {
+    $path = Join-Path $projectRoot $name
+    if (-not [IO.File]::Exists($path)) { throw ('Required public document is missing: ' + $name) }
+    [void](Assert-NotReparsePoint $path)
+    $files.Add($name)
+}
+
+foreach ($directory in $publicSourceDirectories) {
+    $directoryPath = Join-Path $projectRoot $directory
+    if (-not [IO.Directory]::Exists($directoryPath)) { throw ('Required public source directory is missing: ' + $directory) }
+    [void](Assert-NotReparsePoint $directoryPath)
+    $entries = @(Get-ChildItem -LiteralPath $directoryPath -Recurse -Force)
+    if (@($entries | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count -gt 0) {
+        throw 'Source export does not follow reparse points.'
+    }
     foreach ($file in ($entries | Where-Object { -not $_.PSIsContainer })) {
-        if ($directory -eq 'tasks' -and ($file.Extension -ne '.md' -or $file.Directory.Parent.FullName -ne (Join-Path $projectRoot 'tasks'))) { continue }
         if ($file.DirectoryName.Split([IO.Path]::DirectorySeparatorChar) -contains '__pycache__') { continue }
-        if ($file.Extension -notin @('.ps1','.cs','.cmd','.md','.py','.html','.css','.js','.mjs','.cjs')) { throw ('Unexpected source file type: ' + $file.Name) }
-        $files.Add($file.FullName.Substring($projectRoot.Length + 1))
+        $relativePath = Get-RelativePath $file.FullName
+        if ($file.Extension -ieq '.md') { throw ('Markdown is not permitted in public source directory: ' + $relativePath) }
+        if ($file.Extension -notin $allowedExtensions) { throw ('Unexpected source file type: ' + $relativePath) }
+        $files.Add($relativePath)
     }
 }
+
 $manifest = New-Object 'System.Collections.Generic.List[string]'
 foreach ($relativePath in ($files | Sort-Object)) {
     $source = Join-Path $projectRoot $relativePath

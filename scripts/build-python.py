@@ -34,10 +34,12 @@ def main():
     package=DIST/NAME
     (package/'使用说明.txt').write_text(
         '电源计划管理器 Python 预览版\n完整解压后运行 PowerPlanManager-Preview.exe，保留 _internal 文件夹。\n'
-        '请将 ZIP 完整解压到仓库之外的新建普通本地目录；受限构建目录中的 EXE 可能无法加载 .NET 组件。\n'
+        '请将 ZIP 完整解压到仓库之外的新建普通本地目录（如桌面或文档），不要只复制 EXE，也不要解压到源码仓库。\n'
+        '如果 ZIP 是从浏览器下载的，首次启动只会移除白名单内必要程序集（pythonnet 的 Python.Runtime.dll 与 WebView2 互操作程序集）的“来自 Internet”阻止标记，不会处理全部程序文件；'
+        '若 Windows 仍阻止加载，请右键 ZIP → 属性 → 勾选“解除锁定”后再解压。\n'
         '无需安装 Python。需要 Windows x64、.NET Framework 4.8 与 Microsoft Edge WebView2 Evergreen Runtime。\n'
         '普通权限启动，写入需要额外权限时请求 Windows UAC；不要手动以管理员身份启动主程序。\n'
-        '数据：%LOCALAPPDATA%\\PowerPlanManager。限制与实测结果见源码 tasks/T004-package/REVIEW.md。\n'
+        '数据：%LOCALAPPDATA%\\PowerPlanManager。限制与实测结果见源码 README.md。\n'
         '本包未签名、未发布。\n',encoding='utf-8')
     shutil.copy2(ROOT/'LICENSE',package/'LICENSE.txt')
     licenses=package/'licenses';licenses.mkdir(exist_ok=True)
