@@ -76,9 +76,9 @@ T001 的真实 Chromium 5 视口、6 项交互检查，真实 WebView2 三种窗
 - `tests/windows/package_check.py` 在解压后给 `Python.Runtime.dll` 和 `Microsoft.Web.WebView2.Core.dll` 注入模拟下载标记，先验证冻结 EXE 能全部清除，再运行 `--diagnose`；Low 会话只把原生 `--smoke-test` 记为 NOT RUN，不再误判为包失败。
 - 构建脚本移除此前未获批准且无法在 Medium 验证的 `loadFromRemoteSources` 配置，只用运行时清理这一条可验证路径。
 
-本机构建与验证（Windows 10 19045 x64、Python 3.11.0、pywebview 6.2.1、PyInstaller 6.22.0、WebView2 158.0.4370.61；当前会话为 Low 完整性）：
+当前包是**待验收预览包**，不是稳定版；下列通过项不等于完整验收。本机构建与验证（Windows 10 19045 x64、Python 3.11.0、pywebview 6.2.1、PyInstaller 6.22.0、WebView2 158.0.4370.61；当前会话为 Low 完整性）：
 
-- 128 项 Python 测试：124 通过，4 项 `PeerVerificationTests` 因 Low 会话无法创建 Medium 标签命名管道（Win32 1314）而明确跳过；2 组前端 `t001`/`t003` 通过。
+- 128 项 Python 测试：124 通过，4 项 `PeerVerificationTests` 因 Low 会话无法创建 Medium 标签命名管道（Win32 1314）而明确跳过；2 个前端文件共 9 组通过（`t001` 6 组、`t003` 3 组），与历史 9 组一致。
 - ZIP：13,076,862 字节，SHA-256 `e7fb738f0d7a38c0620a401c52ea486217c2ab84827f77ac4dba9d295f24eaa7`；105 个文件哈希与 ZIP CRC、路径、无旧 PS1/C# 检查全部通过。
 - 注入模拟下载标记后，冻结 EXE 的 `--unblock-self-test` 清除 2 个标记；`--diagnose` 在隔离 PATH、无 Python 环境下通过；`--elevation-helper --unknown-option` 返回 2。
 - 只读实机：4 个计划、当前启用“平衡”、每个计划 144 项设置读取成功，读取前后计划列表与活动 GUID 不变；非管理员 `/export` 以 0x522 拒绝，未静默成功。
