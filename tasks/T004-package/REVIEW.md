@@ -79,7 +79,7 @@ T001 的真实 Chromium 5 视口、6 项交互检查，真实 WebView2 三种窗
 本机构建与验证（Windows 10 19045 x64、Python 3.11.0、pywebview 6.2.1、PyInstaller 6.22.0、WebView2 158.0.4370.61；当前会话为 Low 完整性）：
 
 - 128 项 Python 测试：124 通过，4 项 `PeerVerificationTests` 因 Low 会话无法创建 Medium 标签命名管道（Win32 1314）而明确跳过；2 组前端 `t001`/`t003` 通过。
-- ZIP：13,077,016 字节，SHA-256 `46024137030aca703a3ecde2c02ee6d9c416fdecec8f6216abb65f4cfdf5c0b6`；105 个文件哈希与 ZIP CRC、路径、无旧 PS1/C# 检查全部通过。
+- ZIP：13,076,862 字节，SHA-256 `e7fb738f0d7a38c0620a401c52ea486217c2ab84827f77ac4dba9d295f24eaa7`；105 个文件哈希与 ZIP CRC、路径、无旧 PS1/C# 检查全部通过。
 - 注入模拟下载标记后，冻结 EXE 的 `--unblock-self-test` 清除 2 个标记；`--diagnose` 在隔离 PATH、无 Python 环境下通过；`--elevation-helper --unknown-option` 返回 2。
 - 只读实机：4 个计划、当前启用“平衡”、每个计划 144 项设置读取成功，读取前后计划列表与活动 GUID 不变；非管理员 `/export` 以 0x522 拒绝，未静默成功。
 - 真实 UI：用打包后的 web 资源在 Orchestrator 的 Chromium/WebView 面板（1035×858）打开；18 项高级设置、AC/DC 草稿 11/22、隐藏项页、取消授权提示“已取消 Windows 授权，草稿已保留”、无页面错误均通过，截图在会话临时目录。

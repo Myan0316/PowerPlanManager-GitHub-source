@@ -1,6 +1,6 @@
 # 另一台无 Python 电脑验收清单
 
-对象：`PowerPlanManager-Preview.zip`（13,077,016 字节，SHA-256 `46024137030aca703a3ecde2c02ee6d9c416fdecec8f6216abb65f4cfdf5c0b6`）。若审核后重新构建，以新 ZIP 及其 `.zip.sha256` 为准，并同步更新本清单。
+对象：`PowerPlanManager-Preview.zip`（13,076,862 字节，SHA-256 `e7fb738f0d7a38c0620a401c52ea486217c2ab84827f77ac4dba9d295f24eaa7`）。若审核后重新构建，以新 ZIP 及其 `.zip.sha256` 为准，并同步更新本清单。
 
 环境要求：Windows 10/11 x64、普通用户（不预先以管理员运行）、未安装 Python；Microsoft Edge WebView2 Evergreen Runtime 默认场景已安装。另做一次 WebView2 缺失场景。
 
