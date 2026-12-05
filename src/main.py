@@ -3,6 +3,15 @@ import sys
 
 def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
+    # Keep this before importing the GUI/webview stack: the .NET Framework
+    # refuses bundled assemblies that still carry a downloaded-file mark.
+    if len(arguments) == 2 and arguments[0] == "--unblock-self-test":
+        from desktop.startup import save_report, unblock_package
+        result = unblock_package()
+        save_report(arguments[1], result)
+        return 0 if result["attempted"] and not result["failed"] else 1
+    from desktop.startup import unblock_package
+    unblock_package()
     # Dispatch the elevated helper before importing the GUI/webview stack.
     if "--elevation-helper" in arguments:
         from desktop.helper import main as helper_main

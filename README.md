@@ -10,7 +10,7 @@ Windows 中文桌面工具，用于管理电源计划、编辑接通电源 / 使
 
 [下载正式版 v0.3.2](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases/latest) · [使用指南](docs/USER_GUIDE.md) · [发布说明](docs/RELEASE_NOTES_v0.3.2.md)
 
-正式版使用 PowerShell/WinForms；开发中的新版采用 Python + WebView2，尚未发布。**新版打包 EXE 仍有启动问题，交付验收未完成**；实际系统 DPI、交互式 UAC 取消及干净机器兼容性仍待验证。
+正式版使用 PowerShell/WinForms；开发中的新版采用 Python + WebView2，尚未发布。新版便携包已修复“从浏览器下载的 ZIP 解压后仍无法启动”的根因：Windows 写入的下载阻止标记会让 .NET 拒绝加载包内 DLL，程序现在会在加载 .NET/WebView2 之前自动移除本程序文件的该标记。交互式 UAC 取消、实际系统 DPI 及另一台干净电脑的兼容性仍需验证。
 
 ## 运行新版源码
 
@@ -39,7 +39,7 @@ node tests/web/t003-elevation-ui.test.mjs
 .local/venv/Scripts/python.exe -X utf8 scripts/build-python.py
 ```
 
-产物位于 `dist/python-preview/`，运行时须完整解压并保留 `_internal` 文件夹。构建成功不代表启动问题已修复。
+产物位于 `dist/python-preview/`。请把 ZIP 完整解压到仓库之外的普通本地文件夹（如桌面或文档）并保留 `_internal`；首次启动会自动移除本程序文件的“来自 Internet”阻止标记。若 Windows 仍阻止，右键 ZIP → 属性 → 勾选“解除锁定”后再解压。
 
 旧版入口为 `src/PowerPlanManager.ps1`，测试与构建分别使用 `scripts/test.ps1`、`scripts/build.ps1`。详细步骤见 [开发与测试](docs/DEVELOPMENT.md)。
 

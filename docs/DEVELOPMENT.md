@@ -19,6 +19,8 @@
 
 Python 与前端回归命令见根 README；下文 PowerShell 命令仅针对旧版。不得用旧版测试替代 Python 验收。
 
+便携包启动前由 `src/desktop/startup.py` 的 `unblock_package()` 删除本程序文件上的 `Zone.Identifier` 下载标记，再导入 pywebview/.NET；这是 .NET 拒绝加载 `Python.Runtime.dll` 的直接修复。`--unblock-self-test` 只测试该清理路径，`--diagnose` 只做只读环境检查。`tests/windows/package_check.py` 会模拟下载标记并检查清理结果；Low 完整性会话不能创建 Medium 标签的原生管道，因此 `test_elevation_server.PeerVerificationTests` 会在该环境跳过 4 项，普通桌面仍会执行。
+
 任务目录仅提交各任务直属的 Markdown 文档；`evidence/`、执行日志、进程记录、截图、基线哈希和本机备份留在原位并由 Git 忽略，保留故障追溯路径。新增通用测试产物放入 `artifacts/`。真实测试数据不得混入源码导出包。
 
 安装临时文件、虚拟环境、Python/Node 缓存及个人 IDE 配置均不提交。2026-12-05 根目录的 8 个中断 pip 安装目录已移至 `.local/cleanup-20261205/`；其中 `manifest.json` 记录原路径、归档路径和文件数量，可按需恢复。保留现有 `.local/venv`、`dist/` 和启动故障证据；目录整理不代表启动故障已修复。

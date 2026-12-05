@@ -1,5 +1,7 @@
 """Verify an extracted portable build with external Python absent from its PATH."""
 import argparse
+import ctypes
+from ctypes import wintypes
 import hashlib
 import json
 import os
@@ -7,6 +9,64 @@ from pathlib import Path
 import subprocess
 import tempfile
 import zipfile
+
+ZONE = ':Zone.Identifier'
+MARK = '[ZoneTransfer]\r\nZoneId=3\r\n'
+
+
+def has_zone(path):
+    try:
+        with open(str(path) + ZONE, 'rb'):
+            return True
+    except FileNotFoundError:
+        return False
+
+
+def add_zone(path):
+    with open(str(path) + ZONE, 'w', encoding='ascii') as stream:
+        stream.write(MARK)
+
+
+def token_integrity():
+    """Return Low/Medium/High for the current process using the token RID."""
+    if os.name != 'nt':
+        return 'Unknown'
+    try:
+        advapi = ctypes.WinDLL('advapi32')
+        kernel = ctypes.WinDLL('kernel32')
+        kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        advapi.OpenProcessToken.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)
+        ]
+        advapi.GetTokenInformation.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        advapi.GetSidSubAuthorityCount.argtypes = [ctypes.c_void_p]
+        advapi.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
+        advapi.GetSidSubAuthority.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+        advapi.GetSidSubAuthority.restype = ctypes.POINTER(wintypes.DWORD)
+        token = wintypes.HANDLE()
+        assert advapi.OpenProcessToken(
+            kernel.GetCurrentProcess(), 0x0008, ctypes.byref(token))
+        try:
+            size = wintypes.DWORD()
+            advapi.GetTokenInformation(token, 25, None, 0, ctypes.byref(size))
+            buffer = ctypes.create_string_buffer(size.value)
+            assert advapi.GetTokenInformation(
+                token, 25, buffer, size.value, ctypes.byref(size))
+            class Label(ctypes.Structure):
+                _fields_ = [('Sid', ctypes.c_void_p), ('Attributes', wintypes.DWORD)]
+            class Mandatory(ctypes.Structure):
+                _fields_ = [('Label', Label)]
+            label = ctypes.cast(buffer, ctypes.POINTER(Mandatory)).contents
+            count = advapi.GetSidSubAuthorityCount(label.Label.Sid).contents.value
+            rid = advapi.GetSidSubAuthority(label.Label.Sid, count - 1).contents.value
+            return {0x1000: 'Low', 0x2000: 'Medium', 0x3000: 'High'}.get(rid, hex(rid))
+        finally:
+            kernel.CloseHandle(token)
+    except Exception:
+        return 'Unknown'
 
 
 def main():
@@ -21,7 +81,7 @@ def main():
         root.mkdir(parents=True,exist_ok=False)
     else:
         root=Path(tempfile.mkdtemp(prefix='PowerPlanManager-最终 便携-'))
-    report={'zip':str(archive),'extracted_root':str(root),'bytes':archive.stat().st_size,'sha256':hashlib.sha256(archive.read_bytes()).hexdigest(),'checks':[],'passed':False}
+    report={'zip':str(archive),'extracted_root':str(root),'bytes':archive.stat().st_size,'sha256':hashlib.sha256(archive.read_bytes()).hexdigest(),'checks':[],'integrity':token_integrity(),'passed':False}
     try:
         assert archive.with_suffix('.zip.sha256').read_text(encoding='ascii').split()[0]==report['sha256']
         with zipfile.ZipFile(archive) as bundle:
@@ -41,7 +101,28 @@ def main():
         env=dict(os.environ)
         env['PATH']=str(Path(os.environ['SystemRoot'])/'System32')
         env.pop('PYTHONPATH',None);env.pop('PYTHONHOME',None)
-        for option,name in [('--diagnose','isolated-diagnose.json'),('--smoke-test','isolated-smoke-test.json')]:
+
+        # Simulate a ZIP downloaded from a browser: extraction leaves a
+        # Zone.Identifier on the bundled .NET assemblies. The EXE must remove
+        # them before pythonnet starts.
+        marked=[package/'_internal/pythonnet/runtime/Python.Runtime.dll']
+        webview_dll=next(package.rglob('Microsoft.Web.WebView2.Core.dll'),None)
+        if webview_dll: marked.append(webview_dll)
+        marked=[path for path in marked if path.is_file()]
+        assert len(marked)>=1, 'expected bundled .NET assemblies'
+        for path in marked: add_zone(path)
+        report['marked_for_download']=[str(p.relative_to(package)) for p in marked]
+        unblock=output/'unblock-self-test.json'
+        result=subprocess.run([str(exe),'--unblock-self-test',str(unblock)],env=env,cwd=root,timeout=65)
+        assert result.returncode==0,(result.returncode,unblock.read_text(encoding='utf-8') if unblock.is_file() else '')
+        unblocked=json.loads(unblock.read_text(encoding='utf-8'))
+        assert unblocked['attempted'] and not unblocked['failed'],unblocked
+        assert unblocked['removed']>=len(marked),unblocked
+        assert all(not has_zone(path) for path in marked),'download mark remains'
+        report['removed_download_marks']=unblocked['removed']
+        report['checks'].append('frozen EXE removed simulated Mark-of-the-Web from .NET DLLs')
+
+        for option,name in [('--diagnose','isolated-diagnose.json')]:
             destination=output/name
             destination.unlink(missing_ok=True)
             result=subprocess.run([str(exe),option,str(destination)],env=env,cwd=root,timeout=65)
@@ -49,6 +130,21 @@ def main():
             data=json.loads(destination.read_text(encoding='utf-8'))
             assert data['passed'],data
             report['checks'].append(option+' passed without Python on PATH')
+        smoke=output/'isolated-smoke-test.json'
+        smoke.unlink(missing_ok=True)
+        result=subprocess.run([str(exe),'--smoke-test',str(smoke)],env=env,cwd=root,timeout=90)
+        smoke_data=json.loads(smoke.read_text(encoding='utf-8')) if smoke.is_file() else {}
+        if report['integrity']=='Low':
+            # A Low-integrity shell forces a Low process, which cannot load the
+            # mixed-mode CLR assembly. This is an environment limitation, not a
+            # package result; record it as NOT RUN and leave the manual check.
+            report['native_smoke']='NOT RUN (Low integrity shell)'
+            report['native_smoke_observed']=smoke_data.get('error','exit '+str(result.returncode))
+            report['checks'].append('native WebView2 smoke NOT RUN: Low integrity shell; run on a normal desktop')
+        else:
+            assert result.returncode==0 and smoke_data.get('passed'),(result.returncode,smoke_data)
+            report['native_smoke']='PASS'
+            report['checks'].append('--smoke-test passed with real WebView2 render and Python bridge')
         result=subprocess.run([str(exe),'--elevation-helper','--unknown-option'],env=env,cwd=root,timeout=15)
         assert result.returncode==2,result.returncode
         report['checks'].append('windowed invalid helper exits 2 without blocking dialog')

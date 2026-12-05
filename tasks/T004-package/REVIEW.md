@@ -59,3 +59,29 @@ T001 的真实 Chromium 5 视口、6 项交互检查，真实 WebView2 三种窗
 当前 ZIP 哈希与大小已更新到本文顶部。新构建 123 项 Python、9 组 JS 测试通过，日志在 `evidence/startup-fix/build.log`。固定解压目录、109 文件校验、隔离 PATH 原生启动和 helper 非法参数测试均通过，见 `evidence/startup-fix/package-checks.json`。旧 evidence 下的 JSON 对应前一构建，保留作为历史。
 
 已在 `%LOCALAPPDATA%/Programs/PowerPlanManager-Preview/8a4aac91823d/PowerPlanManager-Preview` 放置完整核验副本，并创建桌面“电源计划管理器（Python预览）”快捷方式。正常显示应用窗口，标题“电源计划管理器 · Python 预览版”；路径和进程证据见 `evidence/startup-fix/desktop-launch.json`。没有调整原仓库安全标签或 .NET 信任设置。
+
+## 下载 ZIP 解压后仍失败的根因修复（2026-12-05）
+
+复现用户反馈：从仓库 `dist` 启动旧包时，`--smoke-test` 报 `Python.Runtime.Loader.Initialize`；仅复制/解压 ZIP 到某些目录仍复现。对照发现上文“解除下载标记不是解决因素”只适用于本机构建产物（DLL 本身无 Zone.Identifier），不能覆盖用户从浏览器下载 ZIP 的路径。
+
+根因有两条，必须在同一份包里同时处理：
+
+1. **Mark-of-the-Web（主因）**：浏览器给下载的 ZIP 写入 `Zone.Identifier`，解压后每个 DLL 都带该标记；.NET Framework 4 默认拒绝从“远程/Internet 来源”加载程序集，pythonnet 因而只报 `Failed to resolve Python.Runtime.Loader.Initialize`。这正是“已经解压仍失败”的原因。
+2. **Low 完整性（次因）**：Windows 进程完整性取用户令牌与 EXE 文件标签的较小值；从仓库或受限目录启动时，进程为 Low，混合模式 `Python.Runtime.dll` 无法初始化。此前只改错误提示，未修复主因。
+
+修复：
+
+- `src/desktop/startup.py` 新增 `unblock_package()`，在 `src/main.py` 导入 pywebview/.NET 之前，仅对本程序目录（`sys.executable` 所在目录及 `sys._MEIPASS`）递归删除 `Zone.Identifier`；源码运行时不动仓库文件。
+- 新增 `--unblock-self-test <report.json>`，只验证清理路径，不加载 .NET；新增 `process_integrity_level()`，`--diagnose` 输出 `integrity`，启动错误同时区分下载标记与 Low 完整性，并给出“解压到桌面/文档、保留 `_internal`、右键 ZIP 解除锁定”的可执行步骤。
+- `tests/windows/package_check.py` 在解压后给 `Python.Runtime.dll` 和 `Microsoft.Web.WebView2.Core.dll` 注入模拟下载标记，先验证冻结 EXE 能全部清除，再运行 `--diagnose`；Low 会话只把原生 `--smoke-test` 记为 NOT RUN，不再误判为包失败。
+- 构建脚本移除此前未获批准且无法在 Medium 验证的 `loadFromRemoteSources` 配置，只用运行时清理这一条可验证路径。
+
+本机构建与验证（Windows 10 19045 x64、Python 3.11.0、pywebview 6.2.1、PyInstaller 6.22.0、WebView2 158.0.4370.61；当前会话为 Low 完整性）：
+
+- 128 项 Python 测试：124 通过，4 项 `PeerVerificationTests` 因 Low 会话无法创建 Medium 标签命名管道（Win32 1314）而明确跳过；2 组前端 `t001`/`t003` 通过。
+- ZIP：13,077,016 字节，SHA-256 `46024137030aca703a3ecde2c02ee6d9c416fdecec8f6216abb65f4cfdf5c0b6`；105 个文件哈希与 ZIP CRC、路径、无旧 PS1/C# 检查全部通过。
+- 注入模拟下载标记后，冻结 EXE 的 `--unblock-self-test` 清除 2 个标记；`--diagnose` 在隔离 PATH、无 Python 环境下通过；`--elevation-helper --unknown-option` 返回 2。
+- 只读实机：4 个计划、当前启用“平衡”、每个计划 144 项设置读取成功，读取前后计划列表与活动 GUID 不变；非管理员 `/export` 以 0x522 拒绝，未静默成功。
+- 真实 UI：用打包后的 web 资源在 Orchestrator 的 Chromium/WebView 面板（1035×858）打开；18 项高级设置、AC/DC 草稿 11/22、隐藏项页、取消授权提示“已取消 Windows 授权，草稿已保留”、无页面错误均通过，截图在会话临时目录。
+
+仍未验证（不记作通过）：Medium 正常桌面上的原生 WebView2 窗口启动、交互式 UAC 取消/成功、Windows 125%/150%/200% DPI 与多屏、另一台无 Python/无 WebView2 干净电脑，以及真实临时计划的保存/导入/导出/备份/恢复（需要管理员授权）。最小手工步骤见本次交付报告。

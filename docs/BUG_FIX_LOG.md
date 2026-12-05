@@ -216,3 +216,11 @@
 - 修复：从 `98b6142` 恢复防闪烁实现与测试，保留 BUG-024，版本统一为 0.3.2；新增四项输入选项显隐回归及 GitHub 发布脚本，以提交、构建、附件上传和回下载校验共同约束交付。
 - 验证：核心 57、GUI 975、外观及输入 52、隐藏项 254 项检查通过；包内文件、解包回归、版本与默认 EXE 实际启动通过。未执行真实写入或人工目视闪烁验收。
 - 本地证据：`artifacts/build-0.3.2.log`；上传后的附件核对证据由发布脚本保存至 `artifacts/github-v0.3.2-*/verification.json`。远程状态以 GitHub Release 为准。
+
+## BUG-026：Python 便携包下载解压后仍报 Python.Runtime.Loader.Initialize
+
+- 发现：2026-12-05，用户反馈新版便携 EXE 解压后仍无法启动；`--diagnose` 通过、`--smoke-test` 失败。
+- 原因：浏览器给下载的 ZIP 写入 `Zone.Identifier`，解压把标记带到 `Python.Runtime.dll` 和 WebView2 程序集；.NET Framework 默认拒绝加载带 Internet 标记的程序集。另从仓库或受限目录启动会继承 Low 完整性，混合模式程序集同样无法初始化。此前只改错误提示，未处理下载标记。
+- 修复：`src/desktop/startup.py` 在导入 pywebview/.NET 前清理本程序目录的 `Zone.Identifier`；`src/main.py` 所有入口先执行；新增 `--unblock-self-test` 与完整性诊断，错误提示区分下载标记和 Low 完整性。未启用未获批准的 `loadFromRemoteSources` 配置。
+- 验证：128 项 Python 测试 124 通过、4 项因 Low 会话无法创建 Medium 标签管道而跳过；2 组前端测试通过；ZIP 105 文件清单/CRC 通过；模拟下载标记后冻结 EXE 清除 2 个标记，`--diagnose` 隔离 PATH 通过；只读实机 4 个计划、144 项设置读取前后不变；非管理员导出以 0x522 拒绝。原生 Medium WebView2、UAC 取消、真实 DPI 和真实写入仍未验证。
+- 状态：源码与本地便携包已修复下载标记主因；等待正常桌面上的原生启动、UAC、DPI 与真实临时计划生命周期验收。
