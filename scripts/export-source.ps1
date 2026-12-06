@@ -15,7 +15,8 @@ $publicDocuments = @(
     'docs/USER_GUIDE.md',
     'docs/RELEASE_NOTES_v0.3.1.md',
     'docs/RELEASE_NOTES_v0.3.2.md',
-    'docs/RELEASE_NOTES_v0.4.0.md'
+    'docs/RELEASE_NOTES_v0.4.0.md',
+    'docs/REQUIREMENTS_v0.4.0_GA.md'
 )
 $publicSourceDirectories = @('src','scripts','tests')
 $allowedExtensions = @('.ps1','.cs','.cmd','.py','.html','.css','.js','.mjs','.cjs')
