@@ -10,7 +10,7 @@ Windows 中文桌面工具，用于管理电源计划、编辑接通电源 / 使
 
 [下载已发布的 PowerShell v0.3.2](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases/latest) · [使用指南](docs/USER_GUIDE.md) · [发布说明](docs/RELEASE_NOTES_v0.3.2.md)
 
-GitHub 当前正式版仍是 PowerShell/WinForms v0.3.2。Python + WebView2 v0.4.0 已进入本地候选阶段，尚未发布；功能包括按需提权、参数编辑、备份恢复及启动诊断。参见 [候选说明与验证矩阵](docs/RELEASE_NOTES_v0.4.0.md)。普通完整性环境的原生启动复验、实际系统 DPI、交互式 UAC 取消及干净机器兼容性仍待验证。
+GitHub 当前正式版仍是 PowerShell/WinForms v0.3.2。Python + WebView2 v0.4.0 已进入本地候选阶段，尚未发布；功能包括按需提权、参数编辑、备份恢复及启动诊断。参见 [候选说明与验证矩阵](docs/RELEASE_NOTES_v0.4.0.md)。普通完整性环境的原生启动、125%/150% 系统缩放及真实计划操作流程已通过；交互式 UAC 同意/取消、隐藏属性写入恢复及干净机器兼容性仍待验证。
 
 ## 运行新版源码
 
@@ -72,12 +72,12 @@ pwsh -NoProfile -File scripts/publish-release.ps1
 
 预演校验 ZIP/内部文件清单/当前源码/源码 ZIP 是否一致；源码有改动就必须重建。全部实机验收通过、提交并推送相应 tag 后，显式 `-Publish` 才会通过已配置的 GitHub CLI 上传**草稿**；脚本不自动公开发布。
 
-旧版入口为 `src/PowerPlanManager.ps1`，测试与构建分别使用 `scripts/test.ps1`、`scripts/build.ps1`。
+主分支已移除旧版 PowerShell/WinForms 程序、启动器及配套测试和构建入口；旧实现保留在 Git 历史中。`scripts/` 下现用 PowerShell 环境检查、源码导出和发布工具继续保留。历史发行说明描述对应旧版本，不作为当前构建步骤。
 
 ## 项目结构
 
 ```text
-src/          源码（core、desktop、web 及旧版入口）
+src/          源码（core、desktop、web）
 tests/        自动回归与 Windows 实机检查
 scripts/      构建、测试和发布脚本
 docs/         公开使用指南与发布说明
