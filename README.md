@@ -1,20 +1,36 @@
 # 电源计划管理器
 
-Windows 中文桌面工具，用于管理电源计划、编辑接通电源 / 使用电池（AC/DC）设置，以及备份和恢复配置。
+面向 Windows 的中文桌面电源计划管理工具，支持直观管理电源方案、编辑接通电源 / 使用电池（AC/DC）高级参数，以及安全备份与恢复配置。
 
-- 计划切换、复制、重命名、删除及 `.pow` 导入导出。
-- 分类搜索、高级与隐藏参数管理、修改前备份。
-- 浅色 / 深色主题和外观偏好。
+## 主要功能
 
-## 下载与状态
+- **电源计划管理**：查看并切换启用计划，支持复制、重命名、删除，以及 `.pow` 文件导出、导入与从备份恢复为新计划。
+- **高级参数编辑**：按分类与关键字搜索电源设置，独立保留 AC/DC 多项修改草稿；保存前预览变更、自动备份并读回核对。
+- **隐藏项与按需提权**：支持查看、解除与恢复 Windows 隐藏电源设置属性；主程序以普通权限运行，仅在实际写入需要授权时按需请求同账户 Windows UAC。
+- **主题与外观偏好**：支持跟随系统、浅色、深色模式及多组强调色。
 
-[下载已发布的 PowerShell v0.3.2](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases/latest) · [使用指南](docs/USER_GUIDE.md) · [发布说明](docs/RELEASE_NOTES_v0.3.2.md)
+## 下载与版本状态
 
-GitHub 当前正式版仍是 PowerShell/WinForms v0.3.2。Python + WebView2 v0.4.0 已发布 Pre-release 预览版；功能包括按需提权、参数编辑、备份恢复及启动诊断。参见 [预览版说明与验证矩阵](docs/RELEASE_NOTES_v0.4.0.md)。普通完整性环境的原生启动、125%/150% 系统缩放及真实计划操作流程已通过；交互式 UAC 同意/取消、隐藏属性写入恢复及干净机器兼容性仍待正式版前验证。
+**[下载 v0.4.0 预览版 (Pre-release)](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases/tag/v0.4.0)** · **[v0.4.0 发布说明](docs/RELEASE_NOTES_v0.4.0.md)** · **[使用指南](docs/USER_GUIDE.md)** · [下载 v0.3.2 稳定版](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases/latest)（[v0.3.2 说明](docs/RELEASE_NOTES_v0.3.2.md)）
 
-## 运行新版源码
+- **v0.4.0（Pre-release 预览版）**：全新 Python + WebView2 桌面实现，主分支现已切换为该版本源码。普通完整性环境原生启动、125% / 150% 系统缩放、真实电源计划操作流程及自动化回归测试均已通过；交互式 UAC 弹窗同意/取消、隐藏属性真实写入恢复及干净无 Python 机器验证将在正式版前完成，详见 [v0.4.0 预览版说明与验证矩阵](docs/RELEASE_NOTES_v0.4.0.md)。
+- **v0.3.2（Latest 稳定版）**：旧版 PowerShell / WinForms 实现，仍可在 Releases 下载使用；对应源码保留在 Git 历史记录中。
 
-环境：Windows x64、Python 3.11、.NET Framework 4.8、WebView2 Runtime。在项目根目录执行：
+## 便携版使用说明（v0.4.0）
+
+1. **运行环境**：Windows 10 / 11 x64、.NET Framework 4.8、Microsoft Edge WebView2 Evergreen Runtime（无需安装 Python）。
+2. **完整解压运行**：将 `PowerPlanManager-v0.4.0-win-x64.zip` **完整解压**到桌面或文档等普通本地目录，保留同级 `_internal` 文件夹，以普通权限运行 `PowerPlanManager.exe`（请勿仅复制单文件或在压缩包内直接双击）。
+3. **下载校验与解除锁定**：程序当前未做代码签名。下载后建议先核对 `.zip.sha256`；若浏览器下载触发拦截提示，确认信任后可在 ZIP 文件“属性”中勾选“解除锁定”再解压。
+4. **本地数据目录**：自动备份（`Backups`）、隐藏属性备份（`VisibilityBackups`）、外观偏好（`appearance.json`）及启动诊断日志均保存在 `%LOCALAPPDATA%\PowerPlanManager`。
+5. **注意事项**：按需提权仅支持当前同一 Windows 账户授权；隐藏项显示属性对本机所有电源计划生效，且系统保存读回成功不代表底层硬件或厂商策略一定支持该设置。详细操作说明请参阅 [使用指南](docs/USER_GUIDE.md)。
+
+## 从源码运行与构建
+
+源码开发与构建需安装 Windows x64 版 Python 3.11、Node.js（用于前端测试与构建门禁）、.NET Framework 4.8 与 WebView2 Runtime。虚拟环境与构建产物默认置于仓库外的 `%LOCALAPPDATA%\PowerPlanManager-dev`。
+
+### 启动开发环境
+
+在普通 Windows 终端进入项目根目录执行：
 
 ```powershell
 $devRoot = Join-Path $env:LOCALAPPDATA 'PowerPlanManager-dev'
@@ -22,73 +38,41 @@ py -3.11 -m venv "$devRoot/venv"
 $python = Join-Path $devRoot 'venv/Scripts/python.exe'
 & $python -m pip install --upgrade pip
 & $python -m pip install -r requirements.txt
-# Python 入口不依赖 PowerShell 脚本执行策略。
 & $python -X utf8 scripts/dev_environment.py --allow-low-source
 if ($LASTEXITCODE -ne 0) { throw '环境预检未通过' }
 & $python src/main.py
 ```
 
-新建环境先升级 pip，避免 Python 3.11 自带旧 pip 在中文用户目录安装依赖时的编码错误。
+若仅需预览前端界面交互，也可直接在浏览器打开 `src/web/index.html` 查看模拟数据页面。
 
-直接打开 `src/web/index.html` 可体验模拟数据界面。桌面版会操作本机电源计划，写入时按需请求 Windows 授权；备份与偏好存放在 `%LOCALAPPDATA%\PowerPlanManager`。
-
-## 测试与构建
-
-前端测试及构建还需安装 Node.js。以下命令沿用上面的 `$python` 和 `$devRoot`，请在普通 Windows 终端运行。
+### 测试与打包
 
 ```powershell
-# Python 与前端回归
+# 运行 Python 与前端自动化回归测试
 & $python -X utf8 -m unittest discover -s tests/python -p "test_*.py"
 node tests/web/t001-ui-flow.test.mjs
 node tests/web/t003-elevation-ui.test.mjs
 
-# 构建 Python 便携包
+# 构建便携包（自动执行测试门禁，产物默认输出至 $devRoot/build/dist/）
 & $python -m pip install -r requirements-build.txt
 & $python -X utf8 scripts/build-python.py
-```
 
-ZIP 与 `.zip.sha256` 默认位于 `%LOCALAPPDATA%/PowerPlanManager-dev/build/dist/`，中间文件保留在 `build/work/run-*/`。可用 `--dist <目录>`、`--work <目录>` 指定仓库外的专用目录；路径不得位于源码、Python、系统目录或经过联接/符号链接。构建会先执行全量 Python 与两组 JS 测试，每次使用新的中间目录，成功后更新 ZIP。版本唯一来源为 `src/core/version.py`；EXE、窗口标题、诊断和 ZIP 使用同一版本。包内 `BUILD-INFO.json` 记录公开源码输入的哈希。
-
-完整解压并保留 `_internal` 文件夹。同机便携包检查（包括诊断和原生窗口冒烟，不写电源设置）：
-
-```powershell
-& $python -X utf8 tests/windows/package_check.py `
-  --zip "$devRoot/build/dist/PowerPlanManager-v0.4.0-win-x64.zip" `
-  --output-dir tasks/T005-environment/evidence/package
-```
-
-预检默认拒绝 Low 源码目录。PowerShell 7 也可运行 `pwsh -NoProfile -File scripts/dev-check.ps1 -AllowLowSource`（退出码相同）；若本机策略拒绝脚本，使用上面的 Python 入口，不需修改策略。Python 的 `--allow-low-source` / PowerShell 的 `-AllowLowSource` 仅允许读取这类源码，仍拒绝 Low/未知完整性的进程、解释器和构建目录；构建脚本也执行这些检查。不修改 Windows 完整性标签或安全策略。目录标签与进程完整性是不同属性，单凭源码目录为 Low，不能断言 `_ctypes` 或 EXE 一定加载失败。
-
-GitHub Actions 配置在 Windows runner 中安装固定依赖、执行同一构建测试门并上传 ZIP 和校验和。工作流在 push/PR 或手动触发时运行；本地新增文件不代表远端 CI 已通过。CI 构建不等于干净机器和交互式 UAC 验收。
-
-发布资产准备（默认不联网、不上传）：
-
-```powershell
-# PowerShell 7；使用本机既有策略，不要求修改执行策略
+# 导出公开源码包并执行离线发布资产一致性校验（需 PowerShell 7）
 pwsh -NoProfile -File scripts/export-source.ps1
 pwsh -NoProfile -File scripts/publish-release.ps1
-# publish-github.ps1 是同一入口；-WhatIf 也只校验并列出资产
 ```
 
-预演校验 ZIP/内部文件清单/当前源码/源码 ZIP 是否一致；源码有改动就必须重建。全部实机验收通过、提交并推送相应 tag 后，显式 `-Publish` 才会通过已配置的 GitHub CLI 上传**草稿**；脚本不自动公开发布。
-
-主分支已移除旧版 PowerShell/WinForms 程序、启动器及配套测试和构建入口；旧实现保留在 Git 历史中。`scripts/` 下现用 PowerShell 环境检查、源码导出和发布工具继续保留。历史发行说明描述对应旧版本，不作为当前构建步骤。
+版本唯一来源为 `src/core/version.py`；GitHub Actions 会在推送或 PR 时自动运行测试并构建便携包产物。
 
 ## 项目结构
 
 ```text
-src/          源码（core、desktop、web）
-tests/        自动回归与 Windows 实机检查
-scripts/      构建、测试和发布脚本
-docs/         公开使用指南与发布说明
-tasks/        本地内部任务记录，不提交
-dist/         发布产物，不提交
-artifacts/    构建和测试中间文件，不提交
-.local/       本地环境与归档，不提交
+src/          应用源码（core 业务逻辑、desktop 桌面端与桥接、web 前端界面）
+tests/        Python 单元测试、前端交互回归与 Windows 实机检查脚本
+scripts/      环境检查、便携包构建、源码导出与发布校验脚本
+docs/         使用指南与各版本发布说明
 ```
-
-内部需求、代理交接、认证排障和详细测试证据仅保留本地，不随源码上传或打包。Markdown 默认忽略，公开文档使用明确白名单；忽略规则不清除既有 Git 历史。
 
 ## 许可
 
-允许免费使用、修改和分享，**禁止收费销售**；对外分发修改版时须公开完整对应源码。详见自定义 [LICENSE](LICENSE)。
+允许免费使用、修改和分享，**禁止收费销售**；对外分发修改版时须同时公开完整对应源码。完整条款详见自定义 [LICENSE](LICENSE)。
