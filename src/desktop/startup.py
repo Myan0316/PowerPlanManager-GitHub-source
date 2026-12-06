@@ -20,6 +20,8 @@ import platform
 import stat
 import sys
 
+from core.version import VERSION
+
 RUNTIME_URL = 'https://developer.microsoft.com/microsoft-edge/webview2/'
 ZONE_IDENTIFIER = 'Zone.Identifier'
 ALLOWED_ASSEMBLIES = (
@@ -452,7 +454,7 @@ def webview2_version():
 def diagnose(unblock_result=None):
     from core import power_plans, elevation
     page = Path(__file__).resolve().parents[1] / 'web' / 'index.html'
-    result = dict(frozen=bool(getattr(sys,'frozen',False)), python=sys.version.split()[0],
+    result = dict(version=VERSION, frozen=bool(getattr(sys,'frozen',False)), python=sys.version.split()[0],
                   executable=sys.executable, windows=platform.platform(), elevated=elevation.is_process_elevated(),
                   integrity=process_integrity_level(), package_root=str(package_root()),
                   resources={name:(page.parent/name).is_file() for name in ['index.html','app.js','editor.js','management.js','styles.css']})
@@ -475,22 +477,23 @@ def save_report(path, result):
 
 def startup_error_message(error, integrity=None):
     detail = str(error)
-    if 'Python.Runtime' in detail or '0x80131515' in detail or 'FileLoadException' in detail:
+    if 'WebView2' in detail:
+        instruction = ('Microsoft Edge WebView2 Runtime 不可用或加载失败。请安装/修复 Evergreen Runtime，'
+                       '完整解压后重试：\nhttps://developer.microsoft.com/microsoft-edge/webview2/')
+    elif any(word in detail for word in ('Python.Runtime', '0x80131515', 'FileLoadException', '.NET', 'netfx', 'clr')):
         instruction = (
             'Python/.NET 桥接组件未能加载。最常见原因是 ZIP 从浏览器下载后被 Windows 标记，'
             '解压后 DLL 仍带有“来自 Internet”的阻止标记。\n'
             '1. 右键下载的 ZIP → 属性 → 勾选“解除锁定” → 确定，再完整解压。\n'
             '2. 将 ZIP 完整解压到仓库之外的新建普通本地文件夹（如桌面或文档），保留 _internal；'
             '不要只复制 EXE，也不要解压到源码仓库或带锁标的目录。\n'
-            '3. 首次启动会自动移除本程序文件的下载标记；若仍失败，请提供下面的错误详情。'
+            '3. 确认 Windows 已安装 .NET Framework 4.8；首次启动仅处理必要程序集的下载标记，若仍失败，请提供下面的错误详情。'
         )
-        if integrity == 'Low':
-            instruction += (
-                '\n当前进程运行在 Windows 低完整性级别，通常是因为从源码仓库或受限制目录启动。'
-                '请把整个解压文件夹复制到桌面或文档后重新运行。'
-            )
     else:
         instruction = '程序未能启动。请根据下面的具体错误检查运行环境，并保留完整便携包文件。'
+    if integrity == 'Low':
+        instruction += ('\n当前进程处于 Windows 低完整性级别。请从普通 Windows 终端运行，'
+                        '并将整个便携包解压到桌面或文档中的新建普通目录；不要只复制 EXE。')
     return instruction + '\n\n错误详情：\n' + detail
 
 

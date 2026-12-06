@@ -8,38 +8,69 @@ Windows 中文桌面工具，用于管理电源计划、编辑接通电源 / 使
 
 ## 下载与状态
 
-[下载正式版 v0.3.2](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases/latest) · [使用指南](docs/USER_GUIDE.md) · [发布说明](docs/RELEASE_NOTES_v0.3.2.md)
+[下载已发布的 PowerShell v0.3.2](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases/latest) · [使用指南](docs/USER_GUIDE.md) · [发布说明](docs/RELEASE_NOTES_v0.3.2.md)
 
-正式版使用 PowerShell/WinForms；开发中的新版采用 Python + WebView2，尚未发布。新版已接入 Python 后端、按需提权、参数编辑、备份恢复及启动诊断。当前为开发进度，尚未完成发布验收；普通完整性环境的原生启动复验、实际系统 DPI、交互式 UAC 取消及干净机器兼容性仍待验证。
+GitHub 当前正式版仍是 PowerShell/WinForms v0.3.2。Python + WebView2 v0.4.0 已进入本地候选阶段，尚未发布；功能包括按需提权、参数编辑、备份恢复及启动诊断。参见 [候选说明与验证矩阵](docs/RELEASE_NOTES_v0.4.0.md)。普通完整性环境的原生启动复验、实际系统 DPI、交互式 UAC 取消及干净机器兼容性仍待验证。
 
 ## 运行新版源码
 
 环境：Windows x64、Python 3.11、.NET Framework 4.8、WebView2 Runtime。在项目根目录执行：
 
 ```powershell
-python -m venv .local/venv
-.local/venv/Scripts/python.exe -m pip install -r requirements.txt
-.local/venv/Scripts/python.exe src/main.py
+$devRoot = Join-Path $env:LOCALAPPDATA 'PowerPlanManager-dev'
+py -3.11 -m venv "$devRoot/venv"
+$python = Join-Path $devRoot 'venv/Scripts/python.exe'
+& $python -m pip install --upgrade pip
+& $python -m pip install -r requirements.txt
+# Python 入口不依赖 PowerShell 脚本执行策略。
+& $python -X utf8 scripts/dev_environment.py --allow-low-source
+if ($LASTEXITCODE -ne 0) { throw '环境预检未通过' }
+& $python src/main.py
 ```
+
+新建环境先升级 pip，避免 Python 3.11 自带旧 pip 在中文用户目录安装依赖时的编码错误。
 
 直接打开 `src/web/index.html` 可体验模拟数据界面。桌面版会操作本机电源计划，写入时按需请求 Windows 授权；备份与偏好存放在 `%LOCALAPPDATA%\PowerPlanManager`。
 
 ## 测试与构建
 
-前端测试及构建还需安装 Node.js。
+前端测试及构建还需安装 Node.js。以下命令沿用上面的 `$python` 和 `$devRoot`，请在普通 Windows 终端运行。
 
 ```powershell
 # Python 与前端回归
-.local/venv/Scripts/python.exe -m unittest discover -s tests/python -p "test_*.py"
+& $python -X utf8 -m unittest discover -s tests/python -p "test_*.py"
 node tests/web/t001-ui-flow.test.mjs
 node tests/web/t003-elevation-ui.test.mjs
 
-# 构建 Python 便携预览包
-.local/venv/Scripts/python.exe -m pip install -r requirements-build.txt
-.local/venv/Scripts/python.exe -X utf8 scripts/build-python.py
+# 构建 Python 便携包
+& $python -m pip install -r requirements-build.txt
+& $python -X utf8 scripts/build-python.py
 ```
 
-产物位于 `dist/python-preview/`，运行时须完整解压并保留 `_internal` 文件夹。构建成功不代表启动问题已修复。
+ZIP 与 `.zip.sha256` 默认位于 `%LOCALAPPDATA%/PowerPlanManager-dev/build/dist/`，中间文件保留在 `build/work/run-*/`。可用 `--dist <目录>`、`--work <目录>` 指定仓库外的专用目录；路径不得位于源码、Python、系统目录或经过联接/符号链接。构建会先执行全量 Python 与两组 JS 测试，每次使用新的中间目录，成功后更新 ZIP。版本唯一来源为 `src/core/version.py`；EXE、窗口标题、诊断和 ZIP 使用同一版本。包内 `BUILD-INFO.json` 记录公开源码输入的哈希。
+
+完整解压并保留 `_internal` 文件夹。同机便携包检查（包括诊断和原生窗口冒烟，不写电源设置）：
+
+```powershell
+& $python -X utf8 tests/windows/package_check.py `
+  --zip "$devRoot/build/dist/PowerPlanManager-v0.4.0-win-x64.zip" `
+  --output-dir tasks/T005-environment/evidence/package
+```
+
+预检默认拒绝 Low 源码目录。PowerShell 7 也可运行 `pwsh -NoProfile -File scripts/dev-check.ps1 -AllowLowSource`（退出码相同）；若本机策略拒绝脚本，使用上面的 Python 入口，不需修改策略。Python 的 `--allow-low-source` / PowerShell 的 `-AllowLowSource` 仅允许读取这类源码，仍拒绝 Low/未知完整性的进程、解释器和构建目录；构建脚本也执行这些检查。不修改 Windows 完整性标签或安全策略。目录标签与进程完整性是不同属性，单凭源码目录为 Low，不能断言 `_ctypes` 或 EXE 一定加载失败。
+
+GitHub Actions 配置在 Windows runner 中安装固定依赖、执行同一构建测试门并上传 ZIP 和校验和。工作流在 push/PR 或手动触发时运行；本地新增文件不代表远端 CI 已通过。CI 构建不等于干净机器和交互式 UAC 验收。
+
+发布资产准备（默认不联网、不上传）：
+
+```powershell
+# PowerShell 7；使用本机既有策略，不要求修改执行策略
+pwsh -NoProfile -File scripts/export-source.ps1
+pwsh -NoProfile -File scripts/publish-release.ps1
+# publish-github.ps1 是同一入口；-WhatIf 也只校验并列出资产
+```
+
+预演校验 ZIP/内部文件清单/当前源码/源码 ZIP 是否一致；源码有改动就必须重建。全部实机验收通过、提交并推送相应 tag 后，显式 `-Publish` 才会通过已配置的 GitHub CLI 上传**草稿**；脚本不自动公开发布。
 
 旧版入口为 `src/PowerPlanManager.ps1`，测试与构建分别使用 `scripts/test.ps1`、`scripts/build.ps1`。
 

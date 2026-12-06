@@ -2,6 +2,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 import uuid
@@ -148,7 +149,7 @@ class EntryPointTests(unittest.TestCase):
             "--elevation-helper",
             "--pipe", "PowerPlanManager-Elevation-" + uuid.uuid4().hex,
             "--session", str(uuid.uuid4()),
-            "--expires", "9999999999",
+            "--expires", str(int(time.time()) + 60),
             "--parent-pid", str(identity["pid"]),
             "--parent-created", str(identity["created"]),
             "--operation", "activate",

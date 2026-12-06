@@ -811,7 +811,8 @@ def _helper_command(config: SessionConfig, pipe_name: str, session_id: str,
         value = getattr(config, field)
         if field == "operation" or value is None:
             continue
-        arguments.extend(["--" + field.replace("_", "-"), value])
+        # The equals form preserves names beginning with a dash as data.
+        arguments.append("--" + field.replace("_", "-") + "=" + value)
     source_root = str(Path(__file__).resolve().parents[1])
     frozen = bool(getattr(sys, "frozen", False))
     executable = sys.executable

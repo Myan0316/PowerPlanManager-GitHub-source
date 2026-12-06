@@ -7,12 +7,12 @@ from desktop.startup import diagnose, save_report
 
 def run(output):
     import webview
-    from desktop.api import PlanApi
+    from desktop.window import create_main_window
+    from core.version import TITLE
     result=diagnose()
     if not result['passed']:
         save_report(output,result); return 1
-    window=webview.create_window('PowerPlanManager startup check',str(Path(__file__).resolve().parents[1]/'web/index.html'),
-                                 js_api=PlanApi(),width=940,height=620,hidden=True)
+    window=create_main_window(hidden=True)
     def expired():
         result.update(passed=False,error='native startup timed out')
         save_report(output,result); os._exit(124)
@@ -26,7 +26,10 @@ def run(output):
                 time.sleep(.1)
             else: raise RuntimeError('Python bridge did not return plans')
             result['native']={'renderer':webview.guilib.renderer,'dpi':int(window.native.DeviceDpi),
-                              'title':window.evaluate_js("document.querySelector('#name').textContent")}
+                              'title':window.evaluate_js("document.querySelector('#name').textContent"),
+                              'window_title':str(window.native.Text)}
+            if result['native']['window_title'] != TITLE:
+                raise RuntimeError('Native window title/version mismatch')
         except Exception as error: result.update(passed=False,error=str(error))
         finally: window.destroy()
     try: webview.start(verify,gui='edgechromium')

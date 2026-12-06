@@ -50,12 +50,12 @@ function buildFixture(document) {
         make(document, "th", {text: "使用电池"})
       ])]),
       make(document, "tbody", {}, [
-        make(document, "tr", {}, [
+        make(document, "tr", {id: "display-row"}, [
           make(document, "th", {}, [tool("display", "关闭屏幕")]),
           make(document, "td", {id: "display-ac", text: "—"}),
           make(document, "td", {id: "display-dc", text: "—"})
         ]),
-        make(document, "tr", {}, [
+        make(document, "tr", {id: "sleep-row"}, [
           make(document, "th", {}, [tool("sleep", "进入睡眠")]),
           make(document, "td", {id: "sleep-ac", text: "—"}),
           make(document, "td", {id: "sleep-dc", text: "—"})
@@ -425,6 +425,25 @@ await test("AC01 主页区分当前启用与正在查看，保留全部入口", 
   assert.equal(document.getElementById("active-plan").textContent, "高性能");
   assert.doesNotMatch(document.getElementById("plans").children[0].textContent, /当前启用/);
   assert.match(document.getElementById("plans").children[1].textContent, /当前启用/);
+});
+
+await test("PARITY 常用项缺失时隐藏，单侧可读和从不仍保留", async () => {
+  const plan = state.plans.find(p => p.id === context.__t.selected);
+  const original = clone(plan.timeouts);
+  try {
+    plan.timeouts.display = {ac: null, dc: null};
+    plan.timeouts.sleep = {ac: 0, dc: null};
+    await context.update();
+    assert.equal(document.getElementById("display-row").hidden, true);
+    assert.equal(document.getElementById("sleep-row").hidden, false);
+    assert.equal(document.getElementById("sleep-ac").textContent, "从不");
+    assert.equal(document.getElementById("sleep-dc").textContent, "无法读取");
+    assert.equal(document.querySelector('[data-tool="display"]').disabled, true);
+  } finally {
+    plan.timeouts = original;
+    await context.update();
+  }
+  assert.equal(document.getElementById("display-row").hidden, false);
 });
 
 await test("AC02 高级设置使用分类导航、分组列表和详情，未知分类回退 GUID", async () => {

@@ -108,6 +108,9 @@ def parse_helper_args(argv: list[str]) -> HelperConfig:
     parser.add_argument("--setting-id")
     parser.add_argument("--staging-id")
     namespace = parser.parse_args(argv)
+    now = time.time()
+    if not now <= namespace.expires <= now + elevation.SESSION_TTL_SECONDS:
+        raise argparse.ArgumentTypeError("授权会话已过期或超过允许的最长有效期。")
     session = elevation.SessionConfig(
         operation=namespace.operation,
         plan_id=namespace.plan_id,

@@ -43,6 +43,8 @@ function render() {
   el("name").textContent = plan?.name ?? "等待计划列表";
   el("guid").textContent = plan?.id ?? "—";
   for (const setting of ["display", "sleep"]) {
+    const values = plan?.timeouts[setting];
+    el(setting + "-row").hidden = !values || (values.ac == null && values.dc == null);
     for (const source of ["ac", "dc"]) {
       el(setting + "-" + source).textContent = plan ? duration(plan.timeouts[setting][source]) : "—";
     }

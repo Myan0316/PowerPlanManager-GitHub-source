@@ -70,6 +70,11 @@ fs.mkdirSync(out,{recursive:true});
     const save=await page.evaluate(()=>window.testState.saves.at(-1));assert.equal(save.ac,'10');assert.equal(save.dc,'22');
     await page.locator('#search').focus();await page.keyboard.press('Tab');assert.equal(await page.evaluate(()=>document.activeElement.id),'hidden-settings');
     report.checks.push('AC/DC and two drafts','empty search disables save','visibility return preserves drafts','cancelled save retains drafts','single save keeps other draft','keyboard Tab navigation');
+    await page.emulateMedia({forcedColors:'active'});
+    const selectedBorder = await page.locator('.category-choice[aria-pressed=true]').evaluate(el=>getComputedStyle(el).borderTopWidth);
+    assert.equal(selectedBorder,'2px');
+    await page.screenshot({path:path.join(out,'forced-colors.png')});
+    report.checks.push('forced colors selection remains outlined');
     assert.deepEqual(report.errors,[]);report.passed=true;
   } catch(e){report.passed=false;report.failure=e.stack;process.exitCode=1;}
   finally{fs.writeFileSync(path.join(out,'results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));await browser.close();}

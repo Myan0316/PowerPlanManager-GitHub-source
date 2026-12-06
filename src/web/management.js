@@ -156,7 +156,7 @@ async function tool(action) {
     body.append(pre);
     return runAction(async () => {
       const data = (await api.operation("snapshot", {id: plan.id})).value;
-      pre.textContent = data.RawOutput;
+      pre.textContent = (data.Version ? "电源计划管理器 v" + data.Version + "\n\n" : "") + data.RawOutput;
       return data.SettingsError;
     });
   }
@@ -178,7 +178,9 @@ async function tool(action) {
 function updateTools(plan) {
   for (const button of document.querySelectorAll("[data-tool]")) {
     const action = button.dataset.tool;
-    button.disabled = !api?.operation || busy || (!plan && !["files","appearance"].includes(action))
+    const missingCommon = ["display", "sleep"].includes(action) &&
+      (plan?.timeouts[action]?.ac == null && plan?.timeouts[action]?.dc == null);
+    button.disabled = missingCommon || !api?.operation || busy || (!plan && !["files","appearance"].includes(action))
       || (action === "delete" && (plan?.active || plans.length <= 1));
     if (!api?.operation) button.title = "请打开桌面版使用此功能";
     else button.removeAttribute("title");

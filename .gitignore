@@ -57,3 +57,5 @@ node_modules/
 !/docs/USER_GUIDE.md
 !/docs/RELEASE_NOTES_v0.3.1.md
 !/docs/RELEASE_NOTES_v0.3.2.md
+
+!/docs/RELEASE_NOTES_v0.4.0.md

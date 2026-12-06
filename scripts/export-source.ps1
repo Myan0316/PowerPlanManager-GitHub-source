@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param()
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -9,12 +9,13 @@ $stage = Join-Path $artifactRoot ('source-export-' + [guid]::NewGuid().ToString(
 [void][IO.Directory]::CreateDirectory($outputRoot)
 
 # Explicit public source roots; do not include Git history, task notes or local evidence.
-$publicRootFiles = @('LICENSE','.gitignore','.gitattributes','.editorconfig','requirements.txt','requirements-build.txt')
+$publicRootFiles = @('LICENSE','.gitignore','.gitattributes','.editorconfig','requirements.txt','requirements-build.txt','.github/workflows/ci.yml')
 $publicDocuments = @(
     'README.md',
     'docs/USER_GUIDE.md',
     'docs/RELEASE_NOTES_v0.3.1.md',
-    'docs/RELEASE_NOTES_v0.3.2.md'
+    'docs/RELEASE_NOTES_v0.3.2.md',
+    'docs/RELEASE_NOTES_v0.4.0.md'
 )
 $publicSourceDirectories = @('src','scripts','tests')
 $allowedExtensions = @('.ps1','.cs','.cmd','.py','.html','.css','.js','.mjs','.cjs')

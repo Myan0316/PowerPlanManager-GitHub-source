@@ -1,44 +1,40 @@
-﻿[CmdletBinding()]
-param([string]$ReleasePath)
+﻿[CmdletBinding(SupportsShouldProcess)]
+param(
+    [string]$ReleasePath,
+    [string]$SourceZip,
+    [string]$Python = (Join-Path $env:LOCALAPPDATA 'PowerPlanManager-dev\venv\Scripts\python.exe'),
+    [switch]$Publish
+)
 $ErrorActionPreference = 'Stop'
-$projectDirectory = Split-Path -Parent $PSScriptRoot
-$outputDirectory = Join-Path $projectDirectory 'dist'
-$sourceDirectory = Join-Path $projectDirectory 'src'
-if (-not $ReleasePath) { $ReleasePath = Join-Path $outputDirectory '电源计划管理器_0.3.2.exe' }
-$releaseHash = (Get-FileHash -LiteralPath $ReleasePath -Algorithm SHA256).Hash
-$archiveDirectory = Join-Path $projectDirectory ('artifacts\release-archive\' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N'))
-$projectPrefix = [IO.Path]::GetFullPath($projectDirectory).TrimEnd('\') + '\'
-foreach ($target in @($outputDirectory,$archiveDirectory)) {
-    if (-not [IO.Path]::GetFullPath($target).StartsWith($projectPrefix,[StringComparison]::OrdinalIgnoreCase)) { throw 'Publication path escaped the project directory.' }
+$projectRoot = Split-Path -Parent $PSScriptRoot
+$checkArgs = @('-X', 'utf8', (Join-Path $PSScriptRoot 'release_check.py'))
+if ($ReleasePath) { $checkArgs += @('--zip', $ReleasePath) }
+if ($SourceZip) { $checkArgs += @('--source-zip', $SourceZip) }
+$manifestText = & $Python @checkArgs
+if ($LASTEXITCODE -ne 0) { throw 'Release asset validation failed; nothing was uploaded.' }
+$manifest = ($manifestText -join "`n") | ConvertFrom-Json
+$manifest | ConvertTo-Json -Depth 6
+# All validation above is local. Even -Publish -WhatIf must not contact GitHub.
+if (-not $Publish -or $WhatIfPreference) { return }
+if (-not $PSCmdlet.ShouldProcess($manifest.tag, 'Upload verified assets to a GitHub draft release')) { return }
+Push-Location $projectRoot
+try {
+    $status = @(git status --porcelain)
+    if ($LASTEXITCODE -ne 0 -or $status.Count -gt 0) { throw 'Commit and push the reviewed source before uploading.' }
+    $commit = git rev-parse HEAD
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot determine source commit.' }
+    $tagCommit = git rev-parse ($manifest.tag + '^{commit}')
+    if ($LASTEXITCODE -ne 0 -or $tagCommit -ne $commit) { throw 'The local release tag must point to HEAD.' }
+    $origin = git remote get-url origin
+    if ($LASTEXITCODE -ne 0 -or $origin -notmatch '^(?:https://github\.com/|git@github\.com:)(?<owner>[^/]+)/(?<repo>[^/]+?)(?:\.git)?$') { throw 'Expected a GitHub origin.' }
+    $repository = $Matches.owner + '/' + $Matches.repo
+    $remoteTag = @(git ls-remote --exit-code origin ('refs/tags/' + $manifest.tag) ('refs/tags/' + $manifest.tag + '^{}'))
+    if ($LASTEXITCODE -ne 0 -or -not @($remoteTag | Where-Object { $_ -match ('^' + [regex]::Escape($commit) + '\s') }).Count) { throw 'Push the reviewed tag before uploading.' }
+    [void](Get-Command gh -ErrorAction Stop)
+    $assets = @($manifest.assets | ForEach-Object { $_.path })
+    & gh release create $manifest.tag @assets --repo $repository --verify-tag --draft --title $manifest.title --notes-file $manifest.notes
+    if ($LASTEXITCODE -ne 0) { throw 'Draft creation/upload failed; inspect GitHub before retrying.' }
+    Write-Output 'Uploaded a draft. Review the assets and acceptance results before publishing it publicly.'
+} finally {
+    Pop-Location
 }
-[void][IO.Directory]::CreateDirectory($archiveDirectory)
-
-function Publish-File {
-    param([string]$Source,[string]$Destination)
-    $expected = (Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash
-    if ([IO.File]::Exists($Destination) -and (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash -eq $expected) { return }
-    $pending = Join-Path $outputDirectory ([guid]::NewGuid().ToString('N') + '.pending')
-    $old = Join-Path $archiveDirectory ([IO.Path]::GetFileName($Destination))
-    $movedOld = $false
-    try {
-        [IO.File]::Copy($Source,$pending,$false)
-        if ((Get-FileHash -LiteralPath $pending -Algorithm SHA256).Hash -ne $expected) { throw 'Staged release checksum mismatch.' }
-        if ([IO.File]::Exists($Destination)) { [IO.File]::Move($Destination,$old); $movedOld = $true }
-        [IO.File]::Move($pending,$Destination)
-    } catch {
-        if ($movedOld -and -not [IO.File]::Exists($Destination)) { [IO.File]::Move($old,$Destination) }
-        throw
-    } finally { if ([IO.File]::Exists($pending)) { [IO.File]::Delete($pending) } }
-}
-
-# Keep the default name and source entry in sync with the tested versioned EXE.
-# A running old process remains untouched; users must close and reopen it.
-$canonical = Join-Path $outputDirectory '电源计划管理器.exe'
-Publish-File -Source $ReleasePath -Destination $canonical
-Publish-File -Source (Join-Path $sourceDirectory 'PowerPlan.Core.ps1') -Destination (Join-Path $outputDirectory 'PowerPlan.Core.ps1')
-Publish-File -Source (Join-Path $sourceDirectory 'PowerPlan.UI.ps1') -Destination (Join-Path $outputDirectory 'PowerPlan.UI.ps1')
-Publish-File -Source (Join-Path $sourceDirectory 'PowerPlanManager.ps1') -Destination (Join-Path $outputDirectory '电源计划管理器.ps1')
-[IO.File]::WriteAllText((Join-Path $outputDirectory '电源计划管理器.exe.sha256.txt'), ($releaseHash + "  电源计划管理器.exe`r`n"),(New-Object Text.UTF8Encoding($true)))
-if ((Get-FileHash -LiteralPath $canonical -Algorithm SHA256).Hash -ne $releaseHash) { throw 'Default EXE differs from versioned EXE.' }
-Write-Output ('PASS: default EXE and versioned EXE are identical: ' + $releaseHash)
-Write-Output ('Previous publication archived at: ' + $archiveDirectory)

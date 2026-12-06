@@ -121,13 +121,14 @@ def main():
                 assert Path(name).suffix.lower() not in {'.ps1','.cs'}
             bundle.extractall(root)
         report['checks'].append('ZIP SHA256, CRC, contained paths, no legacy PS1/C#')
-        package=root/'PowerPlanManager-Preview'
+        package=root/'PowerPlanManager'
         manifest=json.loads((package/'SHA256.json').read_text(encoding='utf-8'))
         actual={str(p.relative_to(package)).replace('\\','/') for p in package.rglob('*') if p.is_file() and p.name!='SHA256.json'}
         assert actual==set(manifest)
         for name,expected in manifest.items(): assert hashlib.sha256((package/name).read_bytes()).hexdigest()==expected,name
         report['manifest_files']=len(manifest);report['checks'].append('all extracted files match manifest')
-        exe=package/'PowerPlanManager-Preview.exe';report['exe']=str(exe)
+        report['version']=json.loads((package/'BUILD-INFO.json').read_text(encoding='utf-8'))['version']
+        exe=package/'PowerPlanManager.exe';report['exe']=str(exe)
         env=dict(os.environ)
         env['PATH']=str(Path(os.environ['SystemRoot'])/'System32')
         env.pop('PYTHONPATH',None);env.pop('PYTHONHOME',None)
@@ -159,6 +160,7 @@ def main():
             assert result.returncode==0,(option,result.returncode)
             data=json.loads(destination.read_text(encoding='utf-8'))
             assert data['passed'],data
+            assert data['version']==report['version'],data
             report['checks'].append(option+' passed without Python on PATH')
         smoke=output/'isolated-smoke-test.json'
         smoke.unlink(missing_ok=True)

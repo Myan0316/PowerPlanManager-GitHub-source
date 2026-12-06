@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import uuid
 from pathlib import Path
 
@@ -37,14 +38,20 @@ def save_appearance(mode, accent, path=None):
     target = Path(path) if path is not None else appearance_file()
     target.parent.mkdir(parents=True, exist_ok=True)
     pending = target.with_name(target.name + "." + uuid.uuid4().hex + ".tmp")
+    backup_pending = pending.with_suffix(".bak.tmp")
     value = {"Mode": mode, "Accent": accent}
     try:
         pending.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+        if target.exists():
+            # Complete the previous-version backup before replacing preferences.
+            # A failed backup leaves the currently saved preference untouched.
+            shutil.copyfile(target, backup_pending)
+            os.replace(backup_pending, target.with_name(target.name + ".bak"))
         os.replace(pending, target)
     finally:
-        if pending.exists():
+        for temporary in (pending, backup_pending):
             try:
-                pending.unlink()
+                temporary.unlink(missing_ok=True)
             except OSError:
                 pass
     return value

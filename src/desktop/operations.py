@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 from core import appearance, plans, settings, visibility
+from core.version import VERSION
 
 SYSTEM32 = Path(os.environ["SystemRoot"]) / "System32"
 
@@ -41,6 +42,7 @@ def _snapshot(plan_id, include_hidden):
         if not reason:
             reason = settings.read_only_reason(setting, setting["DcValue"])
         setting["ReadOnlyReason"] = reason or ""
+    data["Version"] = VERSION
     return data
 
 

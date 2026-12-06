@@ -124,3 +124,12 @@ dialog[open] { transition: none; }
 [data-dark=true] .draft-status[data-count="0"] { background: transparent; color: #b7c6bf; }
 [data-dark=true] .notice { background: #3a3423; border-color: #7c6a3c; }
 [data-dark=true] .category-nav button[aria-pressed=true] { background: color-mix(in srgb,var(--accent) 28%,#242b30); }
+
+@media (forced-colors: active) {
+  button[aria-pressed=true], [data-dark=true] button[aria-pressed=true] {
+    border: 2px solid Highlight;
+    outline: 2px solid Highlight;
+    outline-offset: -3px;
+  }
+  button:focus-visible { outline: 3px dashed Highlight; outline-offset: 2px; }
+}
