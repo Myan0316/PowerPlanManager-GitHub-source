@@ -1,4 +1,5 @@
 import ctypes
+from ctypes import wintypes
 import importlib.util
 import os
 from pathlib import Path
@@ -186,6 +187,27 @@ class StartupTests(unittest.TestCase):
         startup._assert_final_path(expected, same)
         with self.assertRaisesRegex(OSError, 'does not match whitelist candidate'):
             startup._assert_final_path(expected, r'C:\Pkg\unrelated.dll')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows 8.3 short path normalization')
+    def test_unblock_package_accepts_8dot3_short_root_path(self):
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.GetShortPathNameW.argtypes = [
+            ctypes.wintypes.LPCWSTR, ctypes.wintypes.LPWSTR, ctypes.wintypes.DWORD
+        ]
+        kernel.GetShortPathNameW.restype = ctypes.wintypes.DWORD
+        with tempfile.TemporaryDirectory(prefix='longpackagefolder_') as folder:
+            allowed = _make_all(folder)
+            for target in allowed:
+                _add_zone(target)
+            buf = ctypes.create_unicode_buffer(32768)
+            length = kernel.GetShortPathNameW(folder, buf, len(buf))
+            short_folder = buf.value if length else folder
+            result = startup.unblock_package(short_folder, force=True)
+            self.assertEqual(3, result['checked'])
+            self.assertEqual(3, result['removed'])
+            self.assertEqual([], result['failed'])
+            for target in allowed:
+                self.assertFalse(_has_zone(target))
 
     def test_unblock_path_errors_are_kept_and_other_paths_continue(self):
         with tempfile.TemporaryDirectory() as folder:

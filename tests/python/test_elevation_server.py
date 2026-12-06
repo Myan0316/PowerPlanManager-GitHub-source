@@ -1,6 +1,7 @@
 import ctypes
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -526,7 +527,32 @@ class PeerVerificationTests(unittest.TestCase):
             elevation._kernel32.LocalFree(descriptor)
         identity = elevation.current_identity()
         self.assertIn("(ML;;NW;;;ME)", sddl)
-        self.assertIn(identity["sid"], sddl)
+        dacl_part = sddl.split("S:", 1)[0]
+        match = re.fullmatch(r"D:P\(A;;FA;;;([^()]+)\)", dacl_part)
+        self.assertIsNotNone(match, sddl)
+        advapi32.ConvertStringSidToSidW.argtypes = [
+            wintypes.LPCWSTR, ctypes.POINTER(wintypes.LPVOID)
+        ]
+        advapi32.ConvertStringSidToSidW.restype = wintypes.BOOL
+        advapi32.ConvertSidToStringSidW.argtypes = [
+            wintypes.LPVOID, ctypes.POINTER(wintypes.LPWSTR)
+        ]
+        advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+        psid = wintypes.LPVOID()
+        self.assertTrue(advapi32.ConvertStringSidToSidW(
+            match.group(1), ctypes.byref(psid)
+        ))
+        try:
+            sid_text = wintypes.LPWSTR()
+            self.assertTrue(advapi32.ConvertSidToStringSidW(
+                psid, ctypes.byref(sid_text)
+            ))
+            try:
+                self.assertEqual(identity["sid"], sid_text.value)
+            finally:
+                elevation._kernel32.LocalFree(sid_text)
+        finally:
+            elevation._kernel32.LocalFree(psid)
         self.assertNotIn("WD", sddl)
         self.assertNotIn("AU", sddl)
         self.assertNotIn("BU", sddl)

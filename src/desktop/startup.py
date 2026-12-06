@@ -98,6 +98,10 @@ def _kernel():
             wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD
         ]
         _kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+        _kernel32.GetLongPathNameW.argtypes = [
+            wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD
+        ]
+        _kernel32.GetLongPathNameW.restype = wintypes.DWORD
         _kernel32.SetFileInformationByHandle.argtypes = [
             wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD
         ]
@@ -243,6 +247,25 @@ def _final_path(handle, path):
     return os.path.abspath(value)
 
 
+def _long_path(value):
+    """Expand 8.3 short names on Windows without resolving reparse points."""
+    if os.name != 'nt':
+        return value
+    buffer = ctypes.create_unicode_buffer(32768)
+    prefixed = value if value.startswith('\\\\?\\') else (
+        '\\\\?\\UNC\\' + value[2:] if value.startswith('\\\\') else '\\\\?\\' + value
+    )
+    length = _kernel().GetLongPathNameW(prefixed, buffer, len(buffer))
+    if not length or length >= len(buffer):
+        return value
+    expanded = buffer.value
+    if expanded.startswith('\\\\?\\UNC\\'):
+        return '\\\\' + expanded[8:]
+    if expanded.startswith('\\\\?\\'):
+        return expanded[4:]
+    return expanded
+
+
 def _normalize_path(path):
     """Normalize a Windows path for exact path equality, not prefix admission."""
     value = os.fspath(path)
@@ -250,7 +273,7 @@ def _normalize_path(path):
         value = '\\\\' + value[8:]
     elif value.startswith('\\\\?\\'):
         value = value[4:]
-    return os.path.normcase(os.path.abspath(value))
+    return os.path.normcase(_long_path(os.path.abspath(value)))
 
 
 def _assert_final_path(expected, final):

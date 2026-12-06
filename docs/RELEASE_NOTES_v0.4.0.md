@@ -1,6 +1,6 @@
-# v0.4.0 发布候选说明
+# v0.4.0 预览版说明（Pre-release）
 
-当前状态：本地发布候选，尚未发布到 GitHub；仍有必须完成的实机验收。版本号为 v0.4.0，不表示发布验收已经完成。
+当前状态：GitHub Pre-release 预览版（最新正式版仍为 v0.3.2）；核心流程与自动化回归已通过，仍有少量实机验收待正式版前完成。
 
 新版由 Python + WebView2 实现，便携包无需安装 Python。请完整解压 PowerPlanManager-v0.4.0-win-x64.zip 并运行 PowerPlanManager.exe，保留 _internal 文件夹。要求 Windows 10/11 x64、.NET Framework 4.8、WebView2 Evergreen Runtime。
 
@@ -16,7 +16,7 @@
 
 | 项目 | 当前结论 |
 |---|---|
-| Python 自动测试、两组 JS | 160 项 Python 与两组 JS 已通过；包含环境、草稿保护、helper 边界与发布资产校验 |
+| Python 自动测试、两组 JS | 161 项 Python 与两组 JS 已通过；包含环境、8.3 短路径、草稿保护、helper 边界与发布资产校验 |
 | Chromium / 原生 WebView2 模拟桥接与草稿流程 | 已通过，包含窄窗口与高对比度；不代表真实 DPI 或真实 UAC |
 | 本机 Windows 10、Medium、隔离 PATH 的便携诊断/原生启动 | v0.4.0 候选已通过；非管理员、实际标题含 v0.4.0，EXE 文件/产品版本均为 0.4.0 |
 | 干净系统无 Python，浏览器下载 ZIP/MOTW | 未验证，发布阻塞项 |
@@ -26,7 +26,7 @@
 | 候选包真实计划全流程 | 已通过：复制、改名、AC/DC 保存、导出、导入、备份恢复为新计划及删除；3 个临时计划均未启用且已清理，原有计划和全部参数保持不变 |
 | 缺少 WebView2 / .NET 的干净机器 | 实机未验证；错误提示已做自动回归 |
 | Windows 11 | 未验证 |
-| GitHub Actions | 配置静态校验通过，尚未 push/远端运行 |
+| GitHub Actions | Windows 远端环境测试与便携包构建已纳入推送验证 |
 
 ## 已知限制
 

@@ -10,7 +10,7 @@ Windows 中文桌面工具，用于管理电源计划、编辑接通电源 / 使
 
 [下载已发布的 PowerShell v0.3.2](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases/latest) · [使用指南](docs/USER_GUIDE.md) · [发布说明](docs/RELEASE_NOTES_v0.3.2.md)
 
-GitHub 当前正式版仍是 PowerShell/WinForms v0.3.2。Python + WebView2 v0.4.0 已进入本地候选阶段，尚未发布；功能包括按需提权、参数编辑、备份恢复及启动诊断。参见 [候选说明与验证矩阵](docs/RELEASE_NOTES_v0.4.0.md)。普通完整性环境的原生启动、125%/150% 系统缩放及真实计划操作流程已通过；交互式 UAC 同意/取消、隐藏属性写入恢复及干净机器兼容性仍待验证。
+GitHub 当前正式版仍是 PowerShell/WinForms v0.3.2。Python + WebView2 v0.4.0 已发布 Pre-release 预览版；功能包括按需提权、参数编辑、备份恢复及启动诊断。参见 [预览版说明与验证矩阵](docs/RELEASE_NOTES_v0.4.0.md)。普通完整性环境的原生启动、125%/150% 系统缩放及真实计划操作流程已通过；交互式 UAC 同意/取消、隐藏属性写入恢复及干净机器兼容性仍待正式版前验证。
 
 ## 运行新版源码
 
