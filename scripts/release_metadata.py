@@ -14,7 +14,8 @@ PUBLIC_ROOT = ('LICENSE', '.gitignore', '.gitattributes', '.editorconfig',
                '.github/workflows/ci.yml', 'docs/USER_GUIDE.md',
                'docs/RELEASE_NOTES_v0.3.1.md', 'docs/RELEASE_NOTES_v0.3.2.md',
                f'docs/RELEASE_NOTES_v{VERSION}.md',
-               'docs/REQUIREMENTS_v0.4.0_GA.md')
+               'docs/REQUIREMENTS_v0.4.0_GA.md',
+               'docs/REQUIREMENTS_v0.5.0.md')
 SOURCE_EXTENSIONS = {'.ps1', '.cs', '.cmd', '.py', '.html', '.css', '.js', '.mjs', '.cjs'}
 
 
