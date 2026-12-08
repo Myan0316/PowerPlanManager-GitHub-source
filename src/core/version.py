@@ -1,0 +1,6 @@
+"""Single source for the Python application's release identity."""
+VERSION = "0.4.0"
+PRODUCT_NAME = "PowerPlanManager"
+DISPLAY_NAME = "电源计划管理器"
+TITLE = f"{DISPLAY_NAME} v{VERSION}"
+ARCHIVE_NAME = f"{PRODUCT_NAME}-v{VERSION}-win-x64"

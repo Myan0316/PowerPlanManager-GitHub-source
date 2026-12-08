@@ -1,8 +1,10 @@
 // Dialogs keep the target plan fixed while an operation is in progress.
 let working = false;
 let dirty = false;
+let draftCount = 0;
 let returnToEditor;
-function setDirty(value) {
+function setDirty(value, count = value ? 1 : 0) {
+  draftCount = value ? Math.max(Number(count) || 0, 1) : 0;
   if (dirty === value) return;
   dirty = value;
   api?.mark_draft?.(value);
@@ -46,10 +48,13 @@ async function runAction(action) {
   if (working) return;
   working = true;
   const dialog = el("panel");
+  const body = el("panel-body");
+  const main = document.querySelector("main");
   const status = dialog.open ? el("panel-message") : el("message");
-  status.textContent = "处理中…";
-  el("panel-body").inert = true;
-  document.querySelector("main").inert = true;
+  status.textContent = "处理中…如出现 Windows 授权窗口，请确认后再继续。";
+  body.setAttribute("aria-busy", "true");
+  body.inert = true;
+  main.inert = true;
   try {
     const message = await action();
     status.textContent = message || "";
@@ -57,8 +62,9 @@ async function runAction(action) {
     status.textContent = error.message || String(error);
   } finally {
     working = false;
-    el("panel-body").inert = false;
-    document.querySelector("main").inert = false;
+    body.removeAttribute("aria-busy");
+    body.inert = false;
+    main.inert = false;
   }
 }
 
@@ -72,7 +78,9 @@ function openPanel(title, template) {
   return body;
 }
 function allowClose() {
-  return !working && (!dirty || confirm("放弃未保存的设置？"));
+  if (working) return false;
+  if (!dirty) return true;
+  return confirm("还有 " + draftCount + " 项待保存修改，放弃这些草稿？\n选择“取消”可返回继续编辑。");
 }
 function installCloseHandlers() {
   const panel = document.getElementById("panel");
@@ -85,7 +93,12 @@ function installCloseHandlers() {
   panel.addEventListener("cancel", close);
   panel.querySelector("form").onsubmit = close;
   panel.addEventListener("close", () => { setDirty(false); });
-  window.addEventListener("beforeunload", e => { if (dirty || working) e.preventDefault(); });
+  window.addEventListener("beforeunload", e => {
+    if (dirty || working) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
 }
 installCloseHandlers();
 
@@ -143,7 +156,7 @@ async function tool(action) {
     body.append(pre);
     return runAction(async () => {
       const data = (await api.operation("snapshot", {id: plan.id})).value;
-      pre.textContent = data.RawOutput;
+      pre.textContent = (data.Version ? "电源计划管理器 v" + data.Version + "\n\n" : "") + data.RawOutput;
       return data.SettingsError;
     });
   }
@@ -165,7 +178,9 @@ async function tool(action) {
 function updateTools(plan) {
   for (const button of document.querySelectorAll("[data-tool]")) {
     const action = button.dataset.tool;
-    button.disabled = !api?.operation || busy || (!plan && !["files","appearance"].includes(action))
+    const missingCommon = ["display", "sleep"].includes(action) &&
+      (plan?.timeouts[action]?.ac == null && plan?.timeouts[action]?.dc == null);
+    button.disabled = missingCommon || !api?.operation || busy || (!plan && !["files","appearance"].includes(action))
       || (action === "delete" && (plan?.active || plans.length <= 1));
     if (!api?.operation) button.title = "请打开桌面版使用此功能";
     else button.removeAttribute("title");
