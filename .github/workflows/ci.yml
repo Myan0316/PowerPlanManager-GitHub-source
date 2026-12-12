@@ -5,10 +5,14 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   test-and-build:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
+    outputs:
+      portable-artifact-id: ${{ steps.portable.outputs.artifact-id }}
+      portable-uploaded: ${{ steps.portable.outcome == 'success' }}
     defaults:
       run:
         shell: pwsh
@@ -35,16 +39,308 @@ jobs:
         run: |
           $python = (Get-Command python).Source
           ./scripts/dev-check.ps1 -Python $python -Dist "$env:RUNNER_TEMP/ppm-dist" -Work "$env:RUNNER_TEMP/ppm-work"
+          $tokens = $null
+          $parseErrors = $null
+          foreach ($script in @('tests/windows/clean_machine_acceptance.ps1', 'scripts/run-acceptance.ps1', 'scripts/publish-release.ps1')) {
+            [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $script), [ref]$tokens, [ref]$parseErrors) | Out-Null
+            if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+          }
+      - name: Test Chromium layouts
+        run: |
+          $layoutRoot = Join-Path $env:RUNNER_TEMP 'ppm-layout'
+          npm install --prefix $layoutRoot --no-save --ignore-scripts --no-audit --no-fund playwright@1.66.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:NODE_PATH = Join-Path $layoutRoot 'node_modules'
+          node tests/web/browser-layout.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test and build portable ZIP
         run: |
           python -X utf8 scripts/build-python.py --dist "$env:RUNNER_TEMP/ppm-dist" --work "$env:RUNNER_TEMP/ppm-work"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify portable and source consistency
+        run: |
+          ./scripts/export-source.ps1 -Python (Get-Command python).Source
+          $archives = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-dist" -Filter '*.zip' -File)
+          if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
+          python -X utf8 scripts/release_check.py --zip $archives[0].FullName --source-zip dist/PowerPlanManager-GitHub-source.zip |
+            Tee-Object -FilePath "$env:RUNNER_TEMP/ppm-dist/release-validation.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload layout evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Chromium-layout-evidence
+          path: tasks/T001-ui-flow/evidence/browser-final
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Upload portable ZIP and checksum
+        id: portable
         uses: actions/upload-artifact@v4
         with:
           name: PowerPlanManager-windows-x64
           path: |
             ${{ runner.temp }}/ppm-dist/*.zip
             ${{ runner.temp }}/ppm-dist/*.zip.sha256
+            ${{ runner.temp }}/ppm-dist/release-validation.json
+            dist/PowerPlanManager-GitHub-source.zip
           if-no-files-found: error
+          retention-days: 14
+      - name: Verify native Windows startup and cleanup
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-dist" -Filter '*.zip' -File)
+          if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
+          python -X utf8 tests/windows/native_ci.py --zip $archives[0].FullName --output-dir "$env:RUNNER_TEMP/ppm-native-evidence"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify local acceptance entry rejects the wrong build hash
+        if: ${{ !cancelled() && steps.portable.outcome == 'success' }}
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-dist" -Filter '*.zip' -File)
+          if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
+          $controller = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
+          & $controller -NoProfile -File scripts/run-acceptance.ps1 -Zip $archives[0].FullName -ExpectedSha256 ('0' * 64) -EvidenceDirectory "$env:RUNNER_TEMP/ppm-entry-negative" -Mode Automated
+          $entryExit = $LASTEXITCODE
+          $reports = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-entry-negative" -Filter acceptance-summary.json -Recurse -File | Where-Object {$_.Directory.Name -ne 'share'})
+          if ($entryExit -ne 1 -or $reports.Count -ne 1) { throw 'Wrong-hash entry must return one FAILED report and exit 1.' }
+          $entryResult = Get-Content -LiteralPath $reports[0].FullName -Raw | ConvertFrom-Json
+          if ($entryResult.status -ne 'FAILED' -or $entryResult.phases.soak.status -ne 'NOT_REQUESTED') { throw 'Wrong-hash entry reported an invalid outcome.' }
+          foreach ($phaseName in @('power','desktop','distribution')) {
+            $phase = $entryResult.phases.$phaseName
+            if ($phase.status -ne 'SKIPPED' -or $phase.started_utc -or $null -ne $phase.exit_code) { throw 'Wrong-hash entry started an acceptance phase.' }
+          }
+          foreach ($directoryName in @('power','desktop','distribution','soak','venv')) {
+            if (Test-Path -LiteralPath (Join-Path $reports[0].Directory.FullName $directoryName)) { throw 'Wrong-hash entry created a phase or dependency directory.' }
+          }
+          if ($entryResult.sharing.status -ne 'CREATED') { throw 'Wrong-hash diagnostic sharing package was not created.' }
+          Write-Output 'The local entry rejected the wrong SHA-256 before running acceptance phases.'
+          exit 0
+      - name: Verify local entry setup and sharing with the real hosted soak limit
+        if: ${{ !cancelled() && steps.portable.outcome == 'success' }}
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'This entry check requires the actual GitHub-hosted time limit.' }
+          $archives = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-dist" -Filter '*.zip' -File)
+          if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
+          $checksum = (Get-Content -LiteralPath ($archives[0].FullName + '.sha256') -Raw).Trim() -split '\s+'
+          if ($checksum.Count -ne 2 -or $checksum[1] -ne $archives[0].Name) { throw 'Portable checksum identity is invalid.' }
+          $entryRoot = Join-Path $env:RUNNER_TEMP 'ppm-entry-positive'
+          if (Test-Path -LiteralPath $entryRoot) { throw 'The positive entry check requires a fresh directory.' }
+          $sourceRoot = Join-Path $entryRoot '中文 空格 源码'
+          $evidenceRoot = Join-Path $entryRoot 'evidence'
+          Expand-Archive -LiteralPath dist/PowerPlanManager-GitHub-source.zip -DestinationPath $sourceRoot
+          $controller = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
+          & $controller -NoProfile -File (Join-Path $sourceRoot 'scripts/run-acceptance.ps1') -Zip $archives[0].FullName -ExpectedSha256 $checksum[0] -Python (Get-Command python).Source -EvidenceDirectory $evidenceRoot -Mode Soak
+          $entryExit = $LASTEXITCODE
+          $reports = @(Get-ChildItem -LiteralPath $evidenceRoot -Filter acceptance-summary.json -Recurse -File | Where-Object {$_.Directory.Name -ne 'share'})
+          if ($entryExit -ne 2 -or $reports.Count -ne 1) { throw 'The valid entry must finish with one report and the explicit hosted-limit exit 2.' }
+          $runDirectory = $reports[0].Directory.FullName
+          $venvPython = Join-Path $runDirectory 'venv/Scripts/python.exe'
+          if (-not (Test-Path -LiteralPath $venvPython -PathType Leaf)) { throw 'The valid entry did not create its external venv.' }
+          $verify = @'
+          import hashlib, importlib.metadata, json, os, sys, zipfile
+          from pathlib import Path
+          import pywinauto, webview
+          from PIL import Image
+
+          run, source, portable = map(Path, sys.argv[1:4])
+          expected_sha = sys.argv[4].lower()
+          assert Path(sys.prefix).resolve() == (run / 'venv').resolve() and sys.prefix != sys.base_prefix, 'External venv is not active.'
+          assert importlib.metadata.version('pywinauto') == '0.6.9' and importlib.metadata.version('Pillow') == '13.0.0', 'Acceptance dependencies differ.'
+          result = json.loads((run / 'acceptance-summary.json').read_text(encoding='utf-8-sig'))
+          preflight = result['preflight']
+          actual_sha = hashlib.sha256(portable.read_bytes()).hexdigest()
+          with zipfile.ZipFile(portable) as bundle:
+              build = json.loads(bundle.read('PowerPlanManager/BUILD-INFO.json'))
+          assert result['mode'] == 'Soak' and result['status'] == 'BLOCKED' and not result.get('error'), 'The valid entry failed before the expected environment block.'
+          assert result['version'] == build['version'], 'The entry tested another version.'
+          assert actual_sha == expected_sha == result['zip_sha256'] == result['expected_zip_sha256'] == preflight['final_zip_hash'], 'ZIP identity changed.'
+          assert preflight['approved_zip_hash'] == 'PASS' and preflight['python']['status'] == 'PASS', 'Hash/Python preflight failed.'
+          assert preflight['python']['bits'] == 64 and preflight['python']['version'].startswith('3.11.'), 'The controller Python is incompatible.'
+          for name in ('source_and_controller', 'final_source_snapshot'):
+              check = preflight[name]
+              assert check['status'] == 'PASS' and check['exact_source_snapshot'] is True, 'Complete source-byte matching failed.'
+              assert check['version'] == build['version'] and check['input_count'] == len(build['inputs']), 'Source identity differs.'
+          assert preflight['disposable_write_controller'] == 'PASS', 'The phase was skipped for controller permissions.'
+          assert preflight['dependencies']['status'] == 'PASS' and preflight['dependencies']['venv_outside_source'] is True, 'Real dependency setup did not complete.'
+          for name in ('power', 'desktop', 'distribution'):
+              phase = result['phases'][name]
+              assert phase['status'] == 'NOT_REQUESTED' and not phase.get('started_utc') and not (run / name).exists(), 'An unrelated acceptance phase ran.'
+          phase = result['phases']['soak']
+          assert phase['status'] == 'BLOCKED' and phase['exit_code'] == 2 and phase['started_utc'] and phase['finished_utc'], 'The real soak phase was not invoked and collected.'
+          soak = json.loads((run / 'soak/resource-soak.json').read_text(encoding='utf-8'))
+          expected_message = 'GitHub-hosted jobs have a six-hour limit; run the eight-hour soak on the test PC or one self-hosted runner.'
+          assert soak['status'] == soak['full_p1_02_acceptance'] == 'BLOCKED' and soak['exception_type'] == 'Blocked' and soak['message'] == expected_message, 'Unexpected soak failure or block.'
+          assert soak['requested_seconds'] == soak['required_seconds'] == 28800 and soak['sample_seconds'] == 900, 'The real eight-hour request was shortened.'
+          assert soak['samples'] == [] and soak['power'] == {} and soak['ui'] == {}, 'Sampling or power-plan work started.'
+          assert not {'instance', 'continuity', 'collection_status', 'application_token', 'hidden_attributes_before_sha256'} & soak.keys(), 'A native soak instance or system-state work started.'
+          assert {p.name for p in (run / 'soak').iterdir()} == {'resource-soak.json'}, 'Unexpected private state or measurements were created.'
+          assert result['full_rc2_acceptance'] == 'NOT_TESTED' and result['merge_or_release_authorized_by_this_script'] is False, 'The entry incorrectly approved acceptance.'
+          shared_names = {'acceptance-summary.json', 'manual-evidence-template.json', 'soak/resource-soak.json', 'sharing-manifest.json'}
+          assert result['sharing']['status'] == 'CREATED' and set(result['sharing']['files']) == shared_names and len(result['sharing']['files']) == len(shared_names), 'Sharing file whitelist differs.'
+          shares = list(run.glob('PowerPlanManager-acceptance-evidence-*.zip'))
+          assert len(shares) == 1 and not list(run.glob('*.pending')), 'The sharing ZIP was not completed atomically.'
+          with zipfile.ZipFile(shares[0]) as bundle:
+              assert len(bundle.namelist()) == len(shared_names) and set(bundle.namelist()) == shared_names, 'Sharing ZIP contains unexpected files.'
+              assert bundle.read('acceptance-summary.json') == (run / 'acceptance-summary.json').read_bytes(), 'Shared summary differs from the final entry result.'
+              assert json.loads(bundle.read('soak/resource-soak.json')) == soak, 'Shared soak result differs from the observed hosted limit.'
+              manifest = json.loads(bundle.read('sharing-manifest.json'))
+              assert manifest['version'] == build['version'] and manifest['zip_sha256'] == expected_sha, 'Sharing manifest build identity differs.'
+              records = manifest['files']
+              assert len(records) == len(shared_names) - 1 and {x['path'] for x in records} == shared_names - {'sharing-manifest.json'}, 'Manifest coverage differs.'
+              for record in records:
+                  assert hashlib.sha256(bundle.read(record['path'])).hexdigest() == record['sha256'], 'Sharing manifest checksum mismatch.'
+              for name in shared_names:
+                  content = bundle.read(name)
+                  assert content == (run / 'share' / name).read_bytes(), 'Sharing ZIP differs from its share files.'
+                  text = content.decode('utf-8-sig')
+                  for path in (str(source), str(run), str(portable), sys.prefix, os.environ.get('USERPROFILE', '')):
+                      if path:
+                          assert all(form not in text for form in (path, path.replace('\\', '/'), json.dumps(path)[1:-1])), 'A known private path leaked into the sharing package.'
+              manual = json.loads(bundle.read('manual-evidence-template.json'))
+              assert manual['overall'] == 'NOT_TESTED' and len(manual['cases']) == 10 and all(x['status'] == x['retest_status'] == 'NOT_TESTED' for x in manual['cases']), 'Manual evidence was marked as tested.'
+          print('Local entry setup, real hosted-limit result and sharing-package integrity verified. Eight-hour acceptance remains BLOCKED.')
+          '@
+          $verify | & $venvPython -I -B -X utf8 - $runDirectory $sourceRoot $archives[0].FullName $checksum[0]
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          exit 0
+      - name: Upload native Windows evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Native-Windows-evidence
+          path: ${{ runner.temp }}/ppm-native-evidence/native-ci.json
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Install native acceptance tooling
+        id: acceptance_tools
+        if: ${{ !cancelled() && steps.portable.outcome == 'success' }}
+        run: |
+          python -m pip install --disable-pip-version-check pywinauto==0.6.9 Pillow==13.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise real disposable power plans
+        id: power_acceptance
+        if: ${{ !cancelled() && steps.portable.outcome == 'success' }}
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-dist" -Filter '*.zip' -File)
+          if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
+          python -X utf8 tests/windows/power_acceptance.py --zip $archives[0].FullName --output-dir "$env:RUNNER_TEMP/ppm-power-evidence" --allow-disposable-ci-writes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Download this build through real Chrome
+        if: ${{ !cancelled() && steps.portable.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PPM_ARTIFACT_ID: ${{ steps.portable.outputs.artifact-id }}
+        run: |
+          $env:NODE_PATH = Join-Path $env:RUNNER_TEMP 'ppm-layout/node_modules'
+          node tests/windows/browser_download.cjs "$env:RUNNER_TEMP/ppm-distribution-evidence"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify download marks and runtime failure behavior
+        if: ${{ !cancelled() && steps.acceptance_tools.outcome == 'success' }}
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-dist" -Filter '*.zip' -File)
+          if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
+          python -X utf8 tests/windows/distribution_acceptance.py --zip $archives[0].FullName --output-dir "$env:RUNNER_TEMP/ppm-distribution-evidence" --download-report "$env:RUNNER_TEMP/ppm-distribution-evidence/browser-download.json"
+          $distributionExit = $LASTEXITCODE
+          $distributionResult = Get-Content -LiteralPath "$env:RUNNER_TEMP/ppm-distribution-evidence/distribution-acceptance.json" -Raw | ConvertFrom-Json
+          if ($distributionExit -eq 2 -and $distributionResult.implemented_checks_status -eq 'PASS') {
+            # This job only gates implemented native checks. The complete RC2
+            # matrix, including a clean VM, UAC and hardware evidence, remains
+            # an explicit separate merge/release requirement.
+            Write-Warning 'Native distribution subcases passed. Full RC2 acceptance remains BLOCKED pending external evidence.'
+          } elseif ($distributionExit -ne 0) { exit $distributionExit }
+          exit 0
+      - name: Upload native acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Native-acceptance-evidence
+          path: |
+            ${{ runner.temp }}/ppm-power-evidence/power-acceptance.json
+            ${{ runner.temp }}/ppm-distribution-evidence/distribution-acceptance.json
+            ${{ runner.temp }}/ppm-distribution-evidence/browser-download.json
+            ${{ runner.temp }}/ppm-distribution-evidence/*.png
+            ${{ runner.temp }}/ppm-entry-negative/*/acceptance-summary.json
+            ${{ runner.temp }}/ppm-entry-positive/evidence/*/acceptance-summary.json
+            ${{ runner.temp }}/ppm-entry-positive/evidence/*/share/sharing-manifest.json
+            ${{ runner.temp }}/ppm-entry-positive/evidence/*/soak/resource-soak.json
+          if-no-files-found: ignore
+          retention-days: 14
+  desktop-acceptance:
+    needs: test-and-build
+    # A fresh runner may collect independent desktop evidence after power
+    # restoration failed elsewhere; that earlier job still fails the workflow.
+    if: ${{ !cancelled() && needs.test-and-build.outputs.portable-uploaded == 'true' && needs.test-and-build.outputs.portable-artifact-id != '' }}
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Download this run's validated portable and source ZIPs
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.test-and-build.outputs.portable-artifact-id }}
+          path: ${{ runner.temp }}/ppm-acceptance-assets
+      - name: Verify downloaded portable checksum and matching source inputs
+        run: |
+          $files = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-acceptance-assets" -Recurse -File)
+          $sources = @($files | Where-Object {$_.Name -eq 'PowerPlanManager-GitHub-source.zip'})
+          $archives = @($files | Where-Object {$_.Extension -eq '.zip' -and $_.Name -ne 'PowerPlanManager-GitHub-source.zip'})
+          if ($sources.Count -ne 1 -or $archives.Count -ne 1) { throw 'Expected exactly one portable ZIP and one source ZIP from this run.' }
+          $checksums = @($files | Where-Object {$_.Name -eq ($archives[0].Name + '.sha256')})
+          if ($checksums.Count -ne 1 -or $checksums[0].DirectoryName -ne $archives[0].DirectoryName) { throw 'Expected exactly one checksum beside the portable ZIP.' }
+          python -X utf8 scripts/release_check.py --zip $archives[0].FullName --source-zip $sources[0].FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "PPM_ACCEPTANCE_ZIP=$($archives[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Install native desktop acceptance tooling
+        run: |
+          python -m pip install --disable-pip-version-check -r requirements.txt pywinauto==0.6.9 Pillow==13.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise packaged desktop and tray for 20 cycles
+        id: desktop_acceptance
+        run: |
+          python -X utf8 tests/windows/desktop_acceptance.py --zip "$env:PPM_ACCEPTANCE_ZIP" --output-dir "$env:RUNNER_TEMP/ppm-desktop-evidence" --cycles 20
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Validate continuous resource collector with a three-minute probe
+        if: ${{ !cancelled() && steps.desktop_acceptance.outcome == 'success' }}
+        run: |
+          python -X utf8 tests/windows/resource_soak.py --zip "$env:PPM_ACCEPTANCE_ZIP" --output-dir "$env:RUNNER_TEMP/ppm-soak-evidence" --allow-disposable-ci-writes --hours 0.05 --sample-seconds 20
+          $probeExit = $LASTEXITCODE
+          $probe = Get-Content -LiteralPath "$env:RUNNER_TEMP/ppm-soak-evidence/resource-soak.json" -Raw | ConvertFrom-Json
+          if ($probeExit -ne 2 -or $probe.status -ne 'INCOMPLETE' -or $probe.collection_status -ne 'COMPLETED' -or $probe.power.restoration_status -ne 'PASS' -or $probe.samples.Count -lt 10) {
+            throw 'Resource collector probe did not complete or restore its power-plan copies.'
+          }
+          if (@($probe.samples | Where-Object {-not $_.complete}).Count -or @($probe.measurement_errors).Count) {
+            throw 'Resource collector probe has missing native measurements.'
+          }
+          Write-Warning 'The three-minute collector probe completed. This is not the required eight-hour acceptance.'
+          exit 0
+      - name: Collect read-only source tray diagnostics after desktop failure
+        if: ${{ !cancelled() && steps.desktop_acceptance.outcome == 'failure' }}
+        run: |
+          python -X utf8 tests/windows/tray_diagnostic.py --zip "$env:PPM_ACCEPTANCE_ZIP" --output-dir "$env:RUNNER_TEMP/ppm-tray-diagnostic"
+          $diagnosticExit = $LASTEXITCODE
+          if (-not (Test-Path -LiteralPath "$env:RUNNER_TEMP/ppm-tray-diagnostic/tray-diagnostic.json" -PathType Leaf)) { throw 'The read-only source tray diagnostic did not produce its public report.' }
+          Write-Warning 'This read-only source diagnostic is not packaged GUI acceptance. The desktop acceptance failure remains unresolved.'
+          exit $diagnosticExit
+      - name: Upload native desktop evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Native-desktop-evidence
+          path: |
+            ${{ runner.temp }}/ppm-desktop-evidence/desktop-acceptance.json
+            ${{ runner.temp }}/ppm-desktop-evidence/round-??-draft.png
+            ${{ runner.temp }}/ppm-desktop-evidence/round-??-failure.png
+            ${{ runner.temp }}/ppm-soak-evidence/resource-soak.json
+            ${{ runner.temp }}/ppm-soak-evidence/resource-samples.csv
+            ${{ runner.temp }}/ppm-soak-evidence/resource-timeline.jsonl
+            ${{ runner.temp }}/ppm-tray-diagnostic/tray-diagnostic.json
+          if-no-files-found: ignore
           retention-days: 14

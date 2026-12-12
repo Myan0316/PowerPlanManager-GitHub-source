@@ -1,5 +1,5 @@
 ﻿[CmdletBinding()]
-param()
+param([string]$Python = 'python')
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $artifactRoot = Join-Path $projectRoot 'artifacts'
@@ -8,71 +8,26 @@ $stage = Join-Path $artifactRoot ('source-export-' + [guid]::NewGuid().ToString(
 [void][IO.Directory]::CreateDirectory($stage)
 [void][IO.Directory]::CreateDirectory($outputRoot)
 
-# Explicit public source roots; do not include Git history, task notes or local evidence.
-$publicRootFiles = @('LICENSE','.gitignore','.gitattributes','.editorconfig','requirements.txt','requirements-build.txt','.github/workflows/ci.yml')
-$publicDocuments = @(
-    'README.md',
-    'docs/USER_GUIDE.md',
-    'docs/RELEASE_NOTES_v0.3.1.md',
-    'docs/RELEASE_NOTES_v0.3.2.md',
-    'docs/RELEASE_NOTES_v0.4.0.md',
-    'docs/REQUIREMENTS_v0.4.0_GA.md',
-    'docs/REQUIREMENTS_v0.5.0.md'
-)
-$publicSourceDirectories = @('src','scripts','tests')
-$allowedExtensions = @('.ps1','.cs','.cmd','.py','.html','.css','.js','.mjs','.cjs')
-
+# Share the exact whitelist (including versioned documents) with the build.
+# release_metadata validates file types and all parent directories for links.
+$listed = & $Python -X utf8 (Join-Path $PSScriptRoot 'release_metadata.py') --source-files
+if ($LASTEXITCODE -ne 0) { throw 'Could not read the public build inputs.' }
 $files = New-Object 'System.Collections.Generic.List[string]'
-
-function Get-RelativePath([string]$path) {
-    return $path.Substring($projectRoot.Length + 1)
-}
+foreach ($name in @($listed | ConvertFrom-Json)) { $files.Add([string]$name) }
+if (-not $files.Count) { throw 'The public build input list is empty.' }
 
 function Assert-NotReparsePoint([string]$path) {
     $item = Get-Item -LiteralPath $path -Force
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-        throw ('Source export does not follow reparse points: ' + (Get-RelativePath $path))
+        throw ('Source export does not follow reparse points: ' + $path)
     }
     return $item
-}
-
-foreach ($name in $publicRootFiles) {
-    $path = Join-Path $projectRoot $name
-    if (-not [IO.File]::Exists($path)) { throw ('Required public file is missing: ' + $name) }
-    [void](Assert-NotReparsePoint $path)
-    $files.Add($name)
-}
-
-$docsRoot = Join-Path $projectRoot 'docs'
-if (-not [IO.Directory]::Exists($docsRoot)) { throw 'Required public docs directory is missing.' }
-[void](Assert-NotReparsePoint $docsRoot)
-foreach ($name in $publicDocuments) {
-    $path = Join-Path $projectRoot $name
-    if (-not [IO.File]::Exists($path)) { throw ('Required public document is missing: ' + $name) }
-    [void](Assert-NotReparsePoint $path)
-    $files.Add($name)
-}
-
-foreach ($directory in $publicSourceDirectories) {
-    $directoryPath = Join-Path $projectRoot $directory
-    if (-not [IO.Directory]::Exists($directoryPath)) { throw ('Required public source directory is missing: ' + $directory) }
-    [void](Assert-NotReparsePoint $directoryPath)
-    $entries = @(Get-ChildItem -LiteralPath $directoryPath -Recurse -Force)
-    if (@($entries | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count -gt 0) {
-        throw 'Source export does not follow reparse points.'
-    }
-    foreach ($file in ($entries | Where-Object { -not $_.PSIsContainer })) {
-        if ($file.DirectoryName.Split([IO.Path]::DirectorySeparatorChar) -contains '__pycache__') { continue }
-        $relativePath = Get-RelativePath $file.FullName
-        if ($file.Extension -ieq '.md') { throw ('Markdown is not permitted in public source directory: ' + $relativePath) }
-        if ($file.Extension -notin $allowedExtensions) { throw ('Unexpected source file type: ' + $relativePath) }
-        $files.Add($relativePath)
-    }
 }
 
 $manifest = New-Object 'System.Collections.Generic.List[string]'
 foreach ($relativePath in ($files | Sort-Object)) {
     $source = Join-Path $projectRoot $relativePath
+    [void](Assert-NotReparsePoint $source)
     $destination = Join-Path $stage $relativePath
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
     [IO.File]::Copy($source,$destination,$false)

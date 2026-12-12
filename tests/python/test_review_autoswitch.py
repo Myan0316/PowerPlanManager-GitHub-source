@@ -1,0 +1,230 @@
+"""Write-result and shutdown regressions; no real power-plan writes."""
+
+import copy
+import sys
+import threading
+import types
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import support
+from core import app_settings, hardware, power_plans, system
+from desktop.api import PlanApi
+from desktop.autoswitch import (
+    AutoSwitcher, AutoSwitchDenied, AutoSwitchUnconfirmed, activate_unprivileged,
+)
+from desktop.tray import Tray
+
+A, B = support.PLAN_A, support.PLAN_B
+C = "33333333-3333-4333-8333-333333333333"
+
+
+class UnprivilegedResultTests(unittest.TestCase):
+    def test_success_reads_back_without_elevation(self):
+        with patch.object(system, "powercfg") as command, \
+                patch.object(power_plans, "get_active_plan_id", return_value=B), \
+                patch("core.privileged.open_session") as elevate:
+            activate_unprivileged(B)
+        command.assert_called_once_with("/setactive", B)
+        elevate.assert_not_called()
+
+    def test_post_write_failure_and_mismatch_are_unknown(self):
+        for result in (ValueError("cannot read active GUID"), A):
+            with self.subTest(result=result), patch.object(system, "powercfg"), \
+                    patch.object(power_plans, "get_active_plan_id") as read:
+                if isinstance(result, Exception):
+                    read.side_effect = result
+                else:
+                    read.return_value = result
+                with self.assertRaises(AutoSwitchUnconfirmed) as caught:
+                    activate_unprivileged(B)
+                self.assertTrue(caught.exception.unconfirmed)
+
+    def test_timeout_is_unknown_even_if_access_flag_is_also_present(self):
+        error = system.PowerCfgError("timeout", unconfirmed=True, access_denied=True)
+        with patch.object(system, "powercfg", side_effect=error), \
+                patch.object(power_plans, "get_active_plan_id") as read:
+            with self.assertRaises(AutoSwitchUnconfirmed):
+                activate_unprivileged(B)
+        read.assert_not_called()
+
+    def test_clear_permission_denials_are_not_unknown_and_never_elevate(self):
+        for flags in ({"access_denied": True}, {"policy_denied": True}):
+            with self.subTest(flags=flags), patch.object(
+                    system, "powercfg", side_effect=system.PowerCfgError("denied", **flags)), \
+                    patch("core.privileged.open_session") as elevate:
+                with self.assertRaises(AutoSwitchDenied) as caught:
+                    activate_unprivileged(B)
+                self.assertFalse(caught.exception.unconfirmed)
+                elevate.assert_not_called()
+
+
+class DesktopLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(hardware, "Monitor"))
+        self.enterContext(patch.object(app_settings, "read_settings",
+                                      return_value=copy.deepcopy(app_settings.DEFAULT)))
+        self.api = PlanApi()
+        self.switch = self.api._switcher
+        self.switch._list_processes = lambda: {"game.exe"}
+        self.switch.configure({"Enabled": True, "Processes": ["game.exe"], "TargetPlan": B})
+        self.tray = Tray(None, self.api)
+        self.tray.form = Mock()
+        self.tray._send = Mock()
+        forms = types.ModuleType("System.Windows.Forms")
+        forms.CloseReason = SimpleNamespace(UserClosing="user")
+        self.enterContext(patch.dict(sys.modules, {"System.Windows.Forms": forms}))
+
+    def arguments(self, cancel=False):
+        return SimpleNamespace(Cancel=cancel, CloseReason="user")
+
+    def test_unknown_background_result_blocks_frontend_until_reconciled(self):
+        self.switch._get_active = lambda: power_plans.get_active_plan_id()
+        with patch.object(system, "powercfg"), patch.object(
+                power_plans, "get_active_plan_id", side_effect=[A, ValueError("unreadable")]):
+            self.switch.tick()
+        self.assertTrue(self.switch.status()["paused"])
+        self.assertTrue(self.api._unknown_state)
+        with patch.object(power_plans, "activate") as activate:
+            with self.assertRaises(RuntimeError):
+                self.api.activate(C)
+        activate.assert_not_called()
+
+    def test_explicit_background_denial_does_not_freeze_frontend(self):
+        self.switch._get_active = lambda: A
+        with patch.object(system, "powercfg", side_effect=system.PowerCfgError(
+                "denied", access_denied=True)):
+            self.switch.tick()
+        self.assertTrue(self.switch.status()["paused"])
+        self.assertFalse(self.api._unknown_state)
+        with patch.object(power_plans, "activate", return_value=[]) as activate:
+            self.api.activate(C)
+        activate.assert_called_once_with(C)
+
+    def test_final_close_rechecks_work_started_during_draft_confirmation(self):
+        entered, proceed = threading.Event(), threading.Event()
+        writes = []
+        def read():
+            entered.set()
+            if not proceed.wait(3):
+                raise RuntimeError("test barrier timeout")
+            return A
+        self.switch._get_active = read
+        self.switch._set_active = lambda plan: writes.append((plan, self.api._closing))
+        self.assertTrue(self.api._can_close())  # before pywebview's draft prompt
+        worker = threading.Thread(target=self.switch.tick)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(3))
+            args = self.arguments()
+            self.tray._closing(None, args)  # after the user confirms the prompt
+            self.assertTrue(args.Cancel)
+            self.assertFalse(self.api._closing)
+            self.tray._send.assert_called_once()
+        finally:
+            proceed.set()
+            worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual([(B, False)], writes)
+        args = self.arguments()
+        self.tray._closing(None, args)
+        self.assertFalse(args.Cancel)
+        self.assertTrue(self.api._closing)
+        self.switch.tick()
+        self.assertEqual([(B, False)], writes)
+
+    def test_cancelled_draft_prompt_does_not_mark_closing(self):
+        with patch.object(self.api, "_begin_close", wraps=self.api._begin_close) as begin:
+            self.tray._closing(None, self.arguments(cancel=True))
+        begin.assert_not_called()
+        self.assertFalse(self.api._closing)
+        with self.api._background_guard() as allowed:
+            self.assertTrue(allowed)
+
+    def test_hide_to_tray_does_not_stop_background(self):
+        self.api._settings["CloseAction"] = "tray"
+        args = self.arguments()
+        with patch.object(self.api, "_begin_close", wraps=self.api._begin_close) as begin:
+            self.tray._closing(None, args)
+        self.assertTrue(args.Cancel)
+        self.tray.form.Hide.assert_called_once()
+        begin.assert_not_called()
+        self.assertFalse(self.api._closing)
+        self.switch._get_active = lambda: A
+        self.switch._set_active = Mock()
+        self.switch.tick()
+        self.switch._set_active.assert_called_once_with(B)
+
+    def test_explicit_tray_exit_finishes_instead_of_hiding(self):
+        self.api._settings["CloseAction"] = "tray"
+        self.tray.exiting = True
+        args = self.arguments()
+        self.tray._closing(None, args)
+        self.assertFalse(args.Cancel)
+        self.assertTrue(self.api._closing)
+        self.tray.form.Hide.assert_not_called()
+
+    def test_shutdown_orders_closing_after_existing_guarded_operation(self):
+        entered, proceed = threading.Event(), threading.Event()
+        writes = []
+        def read():
+            entered.set()
+            if not proceed.wait(3):
+                raise RuntimeError("test barrier timeout")
+            return A
+        self.switch._get_active = read
+        self.switch._set_active = lambda plan: writes.append(self.api._closing)
+        worker = threading.Thread(target=self.switch.tick)
+        self.switch._thread = worker
+        worker.start()
+        self.assertTrue(entered.wait(3))
+        shutdown = threading.Thread(target=self.api._shutdown)
+        shutdown.start()
+        try:
+            # The shared guard owns the operation: shutdown cannot mark the
+            # window closed while its pending write is still permitted.
+            self.assertFalse(self.api._closing)
+        finally:
+            proceed.set()
+            worker.join(3)
+            shutdown.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(shutdown.is_alive())
+        self.assertNotIn(True, writes)
+        self.assertTrue(self.api._closing)
+
+
+class StopOrderingTests(unittest.TestCase):
+    def test_stop_suppresses_a_write_waiting_for_readback_and_retains_live_worker(self):
+        entered, proceed = threading.Event(), threading.Event()
+        def read():
+            entered.set()
+            if not proceed.wait(3):
+                raise RuntimeError("test barrier timeout")
+            return A
+        write = Mock()
+        switch = AutoSwitcher(list_processes=lambda: {"game.exe"}, get_active=read,
+                              set_active=write)
+        switch.configure({"Enabled": True, "Processes": ["game.exe"], "TargetPlan": B})
+        worker = threading.Thread(target=switch.tick)
+        switch._thread = worker
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(3))
+            switch.stop(timeout=0)
+            self.assertIs(worker, switch._thread)
+            switch.start()
+            self.assertIs(worker, switch._thread)
+            self.assertTrue(switch._stop.is_set())
+        finally:
+            proceed.set()
+            worker.join(3)
+        self.assertFalse(worker.is_alive())
+        write.assert_not_called()
+        switch.stop()
+        self.assertIsNone(switch._thread)
+
+
+if __name__ == "__main__":
+    unittest.main()

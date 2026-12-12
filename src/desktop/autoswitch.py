@@ -34,7 +34,15 @@ DENIED_MESSAGE = (
 
 
 class AutoSwitchDenied(RuntimeError):
-    """The unprivileged switch was refused or could not be confirmed."""
+    """The unprivileged switch was refused without an unknown write result."""
+
+    unconfirmed = False
+
+
+class AutoSwitchUnconfirmed(AutoSwitchDenied):
+    """A write may have happened; every writer must wait for reconciliation."""
+
+    unconfirmed = True
 
 
 def activate_unprivileged(plan_id):
@@ -48,14 +56,25 @@ def activate_unprivileged(plan_id):
     try:
         system.powercfg("/setactive", guid)
     except system.PowerCfgError as error:
+        if error.unconfirmed:
+            raise AutoSwitchUnconfirmed(
+                "自动切换的执行结果未确认。请在主窗口刷新并核对当前计划；"
+                "确认前已暂停新的电源写入。"
+            ) from error
         if error.access_denied or error.policy_denied:
             raise AutoSwitchDenied(DENIED_MESSAGE) from error
         raise
-    actual = power_plans.get_active_plan_id()
+    try:
+        actual = power_plans.get_active_plan_id()
+    except Exception as error:
+        raise AutoSwitchUnconfirmed(
+            "自动切换后无法读回当前计划，结果未确认。"
+            "请在主窗口刷新核对；确认前已暂停新的电源写入。"
+        ) from error
     if actual != guid:
-        raise AutoSwitchDenied(
-            "系统未确认电源计划切换结果（可能受策略限制），自动切换已暂停。"
-            "程序不会在后台请求管理员授权；可在“自动切换”设置中手动恢复。"
+        raise AutoSwitchUnconfirmed(
+            "自动切换后读回的活动计划与目标不一致，结果未确认。"
+            "请在主窗口刷新核对；确认前已暂停新的电源写入。"
         )
 
 
@@ -79,6 +98,7 @@ class AutoSwitcher:
         self._config = dict(app_settings.DEFAULT_AUTOSWITCH)
         self._lock = threading.RLock()       # protects state fields
         self._tick_lock = threading.Lock()   # serialises evaluations
+        self._write_lock = threading.Lock()  # orders stop against the final write
         self._stop = threading.Event()
         self._thread = None
         self._paused = False
@@ -102,6 +122,7 @@ class AutoSwitcher:
             LOG.exception("auto-switch notify callback failed")
 
     def _pause(self, error):
+        unconfirmed = bool(getattr(error, "unconfirmed", False))
         if isinstance(error, AutoSwitchDenied):
             message = str(error)
         else:
@@ -110,8 +131,25 @@ class AutoSwitcher:
             already = self._paused
             self._paused = True
             self._reset_round()
-        if not already:
-            self._emit({"type": "paused", "message": message})
+        if not already or unconfirmed:
+            event = {"type": "paused", "message": message,
+                     "unconfirmed": unconfirmed}
+            if unconfirmed:
+                event["recovery"] = {"kind": "active"}
+            self._emit(event)
+
+    def _write_active(self, plan_id):
+        """Do not issue a pending switch after stop has been accepted.
+
+        The desktop operation guard serialises this with foreground writes
+        and final window-close acceptance. This additional lock gives stop()
+        the same ordering when the engine is used without a desktop window.
+        """
+        with self._write_lock:
+            if self._stop.is_set():
+                return False
+            self._set_active(plan_id)
+            return True
 
     # -------------------------------------------------------------- public API
     def configure(self, auto_settings, *, restore_on_disable=False):
@@ -148,8 +186,7 @@ class AutoSwitcher:
                 try:
                     current = self._get_active()
                     if current == set_plan and restore_plan != current:
-                        self._set_active(restore_plan)
-                        switched = True
+                        switched = self._write_active(restore_plan)
                 except Exception as error:
                     self._pause(error)
                     return
@@ -204,7 +241,8 @@ class AutoSwitcher:
         try:
             with self._tick_lock:
                 with self._lock:
-                    if not self._config["Enabled"] or self._paused:
+                    if (not self._config["Enabled"] or self._paused
+                            or self._stop.is_set()):
                         return
                 with self._guard() as acquired:
                     if not acquired:
@@ -278,7 +316,8 @@ class AutoSwitcher:
         switched = False
         if previous != target:
             try:
-                self._set_active(target)
+                if not self._write_active(target):
+                    return
             except Exception as error:
                 self._pause(error)
                 return
@@ -322,7 +361,8 @@ class AutoSwitcher:
                 return
             if restore_plan != current:
                 try:
-                    self._set_active(restore_plan)
+                    if not self._write_active(restore_plan):
+                        return
                 except Exception as error:
                     self._pause(error)
                     return
@@ -352,11 +392,18 @@ class AutoSwitcher:
                 break
 
     def stop(self, timeout=20.0):
-        self._stop.set()
-        thread = self._thread
+        with self._write_lock:
+            self._stop.set()
+        with self._lock:
+            thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout)
-        self._thread = None
+        with self._lock:
+            # A timed-out worker still owns its round. Retain its reference so
+            # start() cannot clear the stop event and launch a second worker.
+            if self._thread is thread and (thread is None or not thread.is_alive()):
+                self._thread = None
 
 
-__all__ = ["AutoSwitcher", "AutoSwitchDenied", "activate_unprivileged", "DENIED_MESSAGE"]
+__all__ = ["AutoSwitcher", "AutoSwitchDenied", "AutoSwitchUnconfirmed",
+           "activate_unprivileged", "DENIED_MESSAGE"]

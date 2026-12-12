@@ -300,21 +300,23 @@ function behaviorPanel() {
 function showHardware(data) {
   const panel = el("monitor");
   const lines = [];
-  function line(title, readings) {
+  function line(title, readings, className = "") {
     const available = readings.filter(([, value]) => value != null);
     if (!available.length) return;
-    const row = element("div");
+    const row = element("div", "", className);
     row.append(element("strong", title));
-    for (const [label, value, unit = "", decimals = 0] of available) {
+    for (const [label, value, unit = "", decimals = 0, noteClass = ""] of available) {
       const text = typeof value === "number" ? value.toFixed(decimals) : value;
-      row.append(element("span", label + text + unit, value === data.thermalNote ? "thermal-note" : ""));
+      row.append(element("span", label + text + unit,
+        noteClass || (value === data.thermalNote ? "thermal-note" : "")));
     }
     lines.push(row);
   }
   line("CPU", [["占用 ", data.cpu, "%"], ["平均 ", data.mean, " GHz", 2],
     ["最高 ", data.peak, " GHz", 2], ["基准 ", data.base, " GHz", 2]]);
-  data.gpu.forEach((gpu, i) => line("GPU " + i, [["占用 ", gpu.usage, "%"],
-    ["", gpu.clock, " MHz"], ["", gpu.temperature, " ℃"], ["", gpu.watts, " W", 1]]));
+  data.gpu.forEach((gpu, i) => line(gpu.name || "GPU " + i, [["占用 ", gpu.usage, "%"],
+    ["", gpu.clock, " MHz"], ["", gpu.temperature, " ℃"], ["", gpu.watts, " W", 1],
+    ["", gpu.note, "", 0, "hardware-note"]], "hardware-gpu"));
   line("供电", [["", data.power], ["电量 ", data.battery, "%"],
     [data.rate > 0 ? "充电 " : "放电 ", data.rate == null ? null : Math.abs(data.rate), " W", 1],
     ["热区 ", data.thermal, " ℃", 1], ["", data.thermalNote]]);
@@ -323,34 +325,55 @@ function showHardware(data) {
 }
 
 let monitorTimer;
-let sampling = false;
+let monitorSession;
+let monitorStart;
+let monitorGeneration = 0;
+let monitorRunning;
+let samplingGeneration;
 function monitorVisible() {
   return window.desktopVisible !== false && !document.hidden && api?.hardware_status;
 }
 
-async function sampleHardware() {
-  if (sampling || !monitorVisible()) return;
-  sampling = true;
+async function sampleHardware(generation = monitorGeneration) {
+  if (monitorSession == null || generation !== monitorGeneration ||
+      samplingGeneration === generation || !monitorVisible()) return;
+  samplingGeneration = generation;
   try {
-    const data = await api.hardware_status();
-    if (data && monitorVisible()) showHardware(data);
+    const data = await api.hardware_status(generation, monitorSession);
+    if (data && generation === monitorGeneration && monitorVisible()) showHardware(data);
   } catch {
-    el("monitor").hidden = true;
+    if (generation === monitorGeneration && monitorVisible()) el("monitor").hidden = true;
   } finally {
-    sampling = false;
-    if (monitorVisible()) monitorTimer = setTimeout(sampleHardware, 1800);
+    if (samplingGeneration === generation) samplingGeneration = undefined;
+    if (generation === monitorGeneration && monitorVisible()) {
+      monitorTimer = setTimeout(() => sampleHardware(generation), 1800);
+    }
   }
 }
 
 function syncMonitor() {
+  if (monitorSession == null) return;
+  const visible = !!monitorVisible();
+  if (visible === monitorRunning) return;
+  monitorRunning = visible;
+  monitorGeneration++;
   clearTimeout(monitorTimer);
-  if (monitorVisible()) sampleHardware();
-  else api?.pause_hardware?.().catch(() => {});
+  if (visible) sampleHardware(monitorGeneration);
+  else api?.pause_hardware?.(monitorGeneration, monitorSession).catch(() => {});
 }
 
 function startMonitor() {
+  if (monitorStart) return monitorStart;
   document.addEventListener("visibilitychange", syncMonitor);
-  syncMonitor();
+  monitorStart = (async () => {
+    try {
+      monitorSession = await api.begin_hardware();
+      if (monitorSession != null) syncMonitor();
+    } catch {
+      el("monitor").hidden = true;
+    }
+  })();
+  return monitorStart;
 }
 
 window.desktopEvent = async event => {

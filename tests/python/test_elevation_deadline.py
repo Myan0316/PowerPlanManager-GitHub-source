@@ -32,7 +32,8 @@ class RequestDeadlineTests(unittest.TestCase):
                 elevation_server._run_powercfg('/setactive',support.PLAN_A)
         self.assertTrue(caught.exception.unconfirmed)
         from core.privileged import _translate
-        api._note_error(_translate(caught.exception,False))
+        api._note_error(_translate(caught.exception,False), {'kind': 'active'})
+        self.assertEqual({'kind': 'active'}, api._pending_recovery)
         with self.assertRaisesRegex(RuntimeError,'结果未确认'):
             api._require_known_state()
 

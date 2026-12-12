@@ -10,6 +10,7 @@ import webview
 from core import app_settings, elevation, hardware, power_plans, processes
 from desktop.autoswitch import AutoSwitcher
 from desktop.operations import SYSTEM32, execute
+from desktop import recovery
 
 MUTATING_ACTIONS = {
     "copy", "rename", "delete", "save", "reveal", "restoreVisibility", "createPreset",
@@ -20,7 +21,13 @@ class PlanApi:
     def __init__(self):
         self._lock = threading.Lock()
         self._unknown_state = False
+        self._pending_recovery = None
         self._monitor = hardware.Monitor()
+        self._monitor_lock = threading.Lock()
+        self._monitor_issued_session = 0
+        self._monitor_session = 0
+        self._monitor_generation = -1
+        self._monitor_paused = False
         self._settings = app_settings.read_settings()
         self._switcher = AutoSwitcher(guard=self._background_guard, notify=self._notify)
         self._tray = None
@@ -36,6 +43,11 @@ class PlanApi:
                 self._lock.release()
 
     def _notify(self, event):
+        # AutoSwitcher calls this while holding the shared operation guard.
+        # Record uncertainty before notifying the UI; do not acquire that same
+        # non-reentrant lock again from the callback.
+        if event.get("unconfirmed"):
+            self._mark_unknown(event.get("recovery"))
         if self._tray and not self._closing:
             self._tray.post(event)
 
@@ -49,9 +61,14 @@ class PlanApi:
             self._switcher.stop()
 
     def _shutdown(self):
-        self._closing = True
+        # Normal window exits reserve closing in _begin_close(). This fallback
+        # also serialises shutdown with an already-running operation.
+        with self._lock:
+            self._closing = True
         self._switcher.stop()
-        self._monitor.close()
+        with self._monitor_lock:
+            self._monitor_paused = True
+            self._monitor.close()
 
     def behavior(self):
         return {"settings": self._settings, "status": self._switcher.status(),
@@ -70,15 +87,58 @@ class PlanApi:
             self._configure()
             return self._settings
 
-    def hardware_status(self):
-        if not self._closing:
+    def begin_hardware(self):
+        """Give a new renderer its own sequence without revoking the old one yet."""
+        with self._monitor_lock:
+            if self._closing:
+                return None
+            self._monitor_issued_session += 1
+            return self._monitor_issued_session
+
+    def _monitor_request(self, generation, session):
+        # Called only while holding the independent monitor lifecycle lock.
+        if any(type(value) is not int or value < 0 for value in (generation, session)):
+            raise ValueError("采样代次无效。")
+        if (self._closing or session < self._monitor_session
+                or session > self._monitor_issued_session):
+            return False
+        if session > self._monitor_session:
+            self._monitor_session = session
+            self._monitor_generation = -1
+            self._monitor_paused = False
+        return generation >= self._monitor_generation
+
+    def hardware_status(self, generation=0, session=0):
+        # This lock is independent of power writes. Check again after taking
+        # it: an older bridge request may arrive after hide or final shutdown.
+        with self._monitor_lock:
+            if (not self._monitor_request(generation, session)
+                    or (generation == self._monitor_generation and self._monitor_paused)):
+                return None
+            self._monitor_generation = generation
+            self._monitor_paused = False
             return self._monitor.sample()
 
-    def pause_hardware(self):
-        self._monitor.close()
+    def pause_hardware(self, generation=0, session=0):
+        with self._monitor_lock:
+            if not self._monitor_request(generation, session):
+                return
+            self._monitor_generation = generation
+            self._monitor_paused = True
+            self._monitor.close()
 
     def _can_close(self):
         return not self._lock.locked()
+
+    def _begin_close(self):
+        """Reserve the final exit after the native draft prompt has accepted."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            self._closing = True
+            return True
+        finally:
+            self._lock.release()
 
     @contextmanager
     def _exclusive(self):
@@ -88,6 +148,8 @@ class PlanApi:
                 "不要重复点击。"
             )
         try:
+            if self._closing:
+                raise RuntimeError("程序正在退出，本次请求未执行。")
             yield
         finally:
             self._lock.release()
@@ -99,17 +161,30 @@ class PlanApi:
                 "实际状态，再继续操作。"
             )
 
-    def _note_error(self, error):
+    def _mark_unknown(self, target):
+        self._pending_recovery = target
+        self._unknown_state = True
+
+    def _note_error(self, error, target):
         if isinstance(error, elevation.ElevationError) and error.unconfirmed:
-            self._unknown_state = True
+            self._mark_unknown(getattr(error, "recovery_target", target))
 
     def _clear_unknown(self):
         self._unknown_state = False
+        self._pending_recovery = None
 
     def list_plans(self):
         with self._exclusive():
             plans = power_plans.list_plans()
-            self._clear_unknown()
+            if self._unknown_state:
+                try:
+                    recovery.verify(self._pending_recovery, plans)
+                except Exception as error:
+                    raise RuntimeError(
+                        "上次写操作的结果仍未确认，新的写入和自动切换继续暂停。"
+                        "请在目标计划或隐藏项中核对实际状态后再次刷新。\n" + str(error)
+                    ) from error
+                self._clear_unknown()
             return plans
 
     def mark_draft(self, pending):
@@ -131,7 +206,7 @@ class PlanApi:
                 self._switcher.note_manual_switch(plan_id)
                 return result
             except Exception as error:
-                self._note_error(error)
+                self._note_error(error, {"kind": "active"})
                 raise
 
     def operation(self, action, values):
@@ -145,16 +220,23 @@ class PlanApi:
         with self._exclusive():
             if action in MUTATING_ACTIONS:
                 self._require_known_state()
+            target = None
             try:
+                if action in MUTATING_ACTIONS:
+                    target = recovery.operation_target(action, values)
                 result = execute(action, **values)
                 if action == "createPreset":
-                    self._unknown_state = result["value"]["Unconfirmed"]
+                    if result["value"]["Unconfirmed"]:
+                        # Mark first so malformed recovery metadata also fails
+                        # closed instead of allowing another system write.
+                        self._mark_unknown(None)
+                        self._pending_recovery = recovery.preset_target(result["value"])
                     if result["value"]["Activated"]:
                         self._switcher.note_manual_switch(result["value"]["PlanId"])
                 return result
             except Exception as error:
                 if action in MUTATING_ACTIONS:
-                    self._note_error(error)
+                    self._note_error(error, target)
                 raise
 
     def plan_file(self, action, plan_id):
@@ -190,7 +272,7 @@ class PlanApi:
                     return None
                 return execute("import", path=str(path))
             except Exception as error:
-                self._note_error(error)
+                self._note_error(error, {"kind": "plans"})
                 raise
 
     def control_panel(self):

@@ -65,11 +65,14 @@ class PlanApiTests(unittest.TestCase):
             self.assertEqual({"value": {}},
                              self.api.operation("snapshot", {"id": es.PLAN_A}))
 
-    def test_unconfirmed_result_blocks_writes_until_refresh(self):
+    def test_unconfirmed_result_blocks_writes_until_target_refresh(self):
+        setting = {"GroupId": es.GROUP, "SettingId": es.SETTING,
+                   "AcValue": 60, "DcValue": 30, "Min": 0, "Max": 3600,
+                   "Increment": 5, "Choices": []}
         with patch.object(api_module, "execute",
                           side_effect=elevation.ElevationUnconfirmed("未知")):
             with self.assertRaises(elevation.ElevationUnconfirmed):
-                self.api.operation("save", {"id": es.PLAN_A})
+                self.api.operation("save", {"id": es.PLAN_A, "setting": setting})
         self.assertTrue(self.api._unknown_state)
         with patch.object(api_module, "execute") as execute:
             with self.assertRaisesRegex(RuntimeError, "结果未确认"):
@@ -80,8 +83,12 @@ class PlanApiTests(unittest.TestCase):
                 self.assertEqual({"value": {}},
                                  self.api.operation("snapshot",
                                                     {"id": es.PLAN_A}))
-        with patch.object(api_module.power_plans, "list_plans", return_value=[]):
-            self.assertEqual([], self.api.list_plans())
+        listed = [{"id": es.PLAN_A, "active": True}]
+        with patch.object(api_module.power_plans, "list_plans", return_value=listed), \
+                patch.object(api_module.power_plans, "get_active_plan_id", return_value=es.PLAN_A), \
+                patch.object(api_module.recovery.settings, "snapshot", return_value={
+                    "PlanId": es.PLAN_A, "SettingsError": "", "Settings": [setting]}):
+            self.assertEqual(listed, self.api.list_plans())
         self.assertFalse(self.api._unknown_state)
         with patch.object(api_module, "execute", return_value={"value": {}}):
             self.api.operation("copy", {"id": es.PLAN_A, "name": "x"})

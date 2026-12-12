@@ -1,0 +1,180 @@
+"""Read-only source tray diagnosis; natural loaded callback, never GUI acceptance.
+Only properties are observed; python.exe's icon is not the final EXE's icon.
+"""
+import argparse
+import hashlib
+import importlib.metadata
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import threading
+import time
+import traceback
+
+import native_ci as native
+from desktop_acceptance import prepare_token
+from power_acceptance import require
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def error_record(error):
+    frames = [{"file": Path(f.filename).name, "function": f.name, "line": f.lineno}
+              for f in traceback.extract_tb(error.__traceback__)[-12:]]
+    result = {"exception_type": type(error).__name__, "frames": frames,
+              "message_sha256": hashlib.sha256(str(error).encode("utf-8", "replace")).hexdigest()}
+    for name in ("winerror", "errno", "HResult"):
+        value = getattr(error, name, None)
+        if isinstance(value, int): result[name] = value
+    if isinstance(error, (AttributeError, ImportError)):
+        name = getattr(error, "name", None)
+        if isinstance(name, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]{0,120}", name): result["name"] = name
+    if isinstance(error, AttributeError): result["object_type"] = type(getattr(error, "obj", None)).__name__
+    inner = getattr(error, "InnerException", None)
+    if inner is not None: result["inner_exception_type"] = type(inner).__name__
+    if any(f["file"] in {"tray.py", "tray_diagnostic.py"} for f in frames):
+        from core.version import TITLE
+        message = (str(error).splitlines() or [""])[0].replace(TITLE, "<application-title>")
+        message = re.sub(r"(?:https?|file)://\S+", "<url>", message, flags=re.I)
+        message = re.sub(r"(?:[A-Za-z]:[\\/]|\\\\|/)[^\r\n\"'<>]*", "<path>", message)
+        result["detail"] = re.sub(r"\b0x[0-9a-fA-F]+\b", "<address>", message)[:400]
+    return result
+
+
+def source_child(output):
+    result = {"status": "FAILED", "diagnostic_only": True, "acceptance_pass": False,
+              "logs": [], "snapshots": [], "notification_area_registration": "NOT_VERIFIED",
+              "icon_source": "source interpreter, not the packaged EXE"}
+    class Capture(logging.Handler):
+        def emit(self, record):
+            try:
+                if record.exc_info and record.exc_info[1] is not None and len(result["logs"]) < 30:
+                    result["logs"].append({"logger": record.name, **error_record(record.exc_info[1])})
+            except Exception as error:
+                result["capture_error_type"] = type(error).__name__
+    capture = Capture()
+    logger = logging.getLogger("pywebview")
+    logger.addHandler(capture)
+    window = api = watchdog = None
+    try:
+        win = native.Win32()
+        caller = win.process_token()
+        require(native.medium_gate(caller, caller["_user_sid"]), "Source child must already be Medium.")
+        require(output.name == "source-tray.private.json" and not output.exists(), "Unexpected diagnostic output.")
+        for key in ("LOCALAPPDATA", "APPDATA", "TEMP", "TMP"):
+            require(Path(os.environ[key]).resolve().is_relative_to(output.parent.resolve()), "Profile is not isolated.")
+        require(not (Path(os.environ["LOCALAPPDATA"]) / "PowerPlanManager").exists(), "Profile is not fresh.")
+        result["dependencies"] = {name: importlib.metadata.version(name) for name in ("pywebview", "pythonnet")}
+        require(result["dependencies"] == {"pywebview": "6.2.1", "pythonnet": "3.2.1"}, "Dependency versions differ.")
+        from desktop.api import PlanApi
+        from desktop.window import create_main_window
+        from core.version import TITLE
+        import webview
+        logger.addHandler(capture)  # Keep capture even if an import configured the logger.
+        api = PlanApi()
+        require(not api._settings["AutoSwitch"]["Enabled"] and api._settings["CloseAction"] == "exit", "Unsafe preferences.")
+        result["fresh_default_auto_off"] = True
+        window = create_main_window(api=api)
+        def expired():
+            result.update(status="FAILED", timeout=True)
+            native.save(output, result, output.parent)
+            os._exit(124)
+        watchdog = threading.Timer(35, expired)
+        watchdog.daemon = True
+        watchdog.start()
+        def observe():
+            try:
+                window.events.loaded.wait(15)
+                require(window.events.loaded.is_set(), "The real loaded event did not occur.")
+                from System import Action  # CLR is initialized by the real GUI before loaded.
+                for delay in (0.25, 1.0, 2.0):
+                    time.sleep(delay)
+                    def snapshot():
+                        form, tray = window.native, api._tray
+                        icon = tray.icon if tray else None
+                        result["snapshots"].append({"loaded": window.events.loaded.is_set(),
+                            "form_disposed": bool(form.IsDisposed), "form_icon_present": form.Icon is not None,
+                            "form_icon_handle_nonzero": bool(form.Icon and form.Icon.Handle.ToInt64()),
+                            "tray_object_present": tray is not None, "notify_icon_present": icon is not None,
+                            "notify_icon_image_present": bool(icon is not None and icon.Icon is not None),
+                            "notify_icon_visible": bool(icon is not None and icon.Visible),
+                            "notify_icon_text_matches_title": bool(icon is not None and str(icon.Text) == TITLE),
+                            "notify_icon_menu_present": bool(icon is not None and icon.ContextMenuStrip is not None)})
+                    window.native.Invoke(Action(snapshot))
+                result["status"] = "OBSERVED"
+            except Exception as error:
+                result["observation_error"] = error_record(error)
+            finally:
+                window.destroy()
+        webview.start(observe, gui="edgechromium")
+    except Exception as error:
+        result.update(status="BLOCKED" if isinstance(error, native.Blocked) else "FAILED", error=error_record(error))
+    finally:
+        if watchdog: watchdog.cancel()
+        if api:
+            try: api._shutdown()
+            except Exception as error: result.update(status="FAILED", shutdown_error=error_record(error))
+        logger.removeHandler(capture)
+        native.save(output, result, output.parent)
+    return 0 if result["status"] == "OBSERVED" else 2 if result["status"] == "BLOCKED" else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--zip", type=Path)
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--source-child", type=Path, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.source_child:
+        if args.zip or args.output_dir: parser.error("Child mode cannot be combined with controller arguments.")
+        target = args.source_child.resolve()
+        if target.name != "source-tray.private.json" or target.exists() or target.is_relative_to(ROOT):
+            parser.error("Child report must be a fresh fixed-name file outside source.")
+        return source_child(target)
+    if not args.zip or not args.output_dir: parser.error("--zip and --output-dir are required.")
+    output = args.output_dir.resolve()
+    if output.is_relative_to(ROOT) or ROOT.is_relative_to(output): parser.error("Evidence must be outside source.")
+    output.mkdir(parents=True, exist_ok=True)
+    result = {"status": "BLOCKED", "diagnostic_only": True, "acceptance_pass": False,
+              "evidence_kind": "production-source startup; real loaded event; not final EXE GUI acceptance"}
+    win = token = child = base = before = None
+    try:
+        win = native.Win32()
+        base = Path(tempfile.mkdtemp(prefix="ppm-tray-private-", dir=output))
+        _, build, digest = native.extract_archive(args.zip.resolve(strict=True), base / "package")
+        from release_metadata import source_snapshot
+        require(build["inputs"] == source_snapshot(), "Final ZIP source snapshot differs.")
+        result.update(zip_sha256=digest, source_hashes_match=True)
+        token, user, _, inherit = prepare_token(win)
+        before = native.power_state()
+        child_output = base / "source-tray.private.json"
+        child = native.Child(win, token, user, [sys.executable, "-B", str(Path(__file__).resolve()),
+            "--source-child", str(child_output)], native.isolated_environment(base / "profile"), ROOT, inherit_token=inherit)
+        result["child_exit_code"] = child.wait(45)
+        require(child.clean_naturally(), "Source diagnostic did not cleanly exit.")
+        result["source"] = json.loads(child_output.read_text(encoding="utf-8"))
+        result["status"] = result["source"]["status"]
+        child.record["status"] = result["status"]
+        require(result["status"] != "OBSERVED" or result["child_exit_code"] == 0, "Observation exit was not successful.")
+    except Exception as error:
+        result.update(status="BLOCKED" if isinstance(error, native.Blocked) else "FAILED", error=error_record(error))
+    finally:
+        try:
+            if child: child.close(); result["instance"] = child.record
+            if before is not None:
+                result["power_state_unchanged"] = native.power_state() == before
+                require(result["power_state_unchanged"], "Read-only source diagnosis changed observed power state.")
+            require(not child or not child.record["forced_cleanup"], "Source diagnostic needed forced cleanup.")
+        except Exception as error:
+            result.update(status="FAILED", cleanup_error=error_record(error))
+        if win: win.close(token)
+        native.save(output / "tray-diagnostic.json", result, base)
+    return 0 if result["status"] == "OBSERVED" else 2 if result["status"] == "BLOCKED" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

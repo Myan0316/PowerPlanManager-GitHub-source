@@ -78,6 +78,10 @@ class MockPowerCfg:
         self._ac_writes = 0
         self._dc_writes = 0
 
+    def native_plan_name(self, plan_id):
+        """Independent Unicode name boundary; never call the real Windows API."""
+        return self.plans[plan_id]["name"]
+
     def __call__(self, *arguments, **options):
         arguments = tuple(str(argument) for argument in arguments)
         self.calls.append(arguments)

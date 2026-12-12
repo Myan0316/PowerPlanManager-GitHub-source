@@ -19,6 +19,7 @@ class PlanTests(unittest.TestCase):
         for patcher in (
             patch.dict(os.environ, {"LOCALAPPDATA": self.temp.name}),
             patch.object(power_plans, "read_timeouts", return_value={}),
+            patch.object(power_plans, "_read_plan_name", side_effect=self.fake.native_plan_name),
             patch.object(system, "powercfg", self.fake),
         ):
             patcher.start()
@@ -55,6 +56,29 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(support.PLAN_A, self.fake.active)
         self.assertIn("/duplicatescheme", self.fake.verbs())
         self.assertIn("/changename", self.fake.verbs())
+
+    def test_unicode_copy_uses_native_names_when_cli_replaces_characters(self):
+        def lossy_output(*arguments, **options):
+            output = self.fake(*arguments, **options)
+            if arguments[0] == "/list":
+                return output.encode("cp1252", errors="replace").decode("cp1252")
+            return output
+
+        name = "PPM 验收 (中文) performance"
+        with patch.object(system, "powercfg", side_effect=lossy_output):
+            created = plans.copy_plan(support.PLAN_A, name)
+            listed = {item["id"]: item for item in power_plans.list_plans()}
+        self.assertEqual(name, created["name"])
+        self.assertEqual(name, listed[created["id"]]["name"])
+        self.assertEqual("平衡 (默认)", listed[support.PLAN_A]["name"])
+        self.assertEqual(1, self.fake.verbs().count("/duplicatescheme"))
+        self.assertEqual(1, self.fake.verbs().count("/changename"))
+
+    def test_native_name_read_failure_does_not_fall_back_to_cli(self):
+        with patch.object(power_plans, "_read_plan_name", side_effect=OSError("native name unavailable")):
+            with self.assertRaisesRegex(OSError, "native name unavailable"):
+                power_plans.list_plans()
+        self.assertEqual([], self.fake.writes())
 
     def test_copy_failure_reports_generated_guid_and_keeps_state(self):
         self.fake.fail_duplicate = True

@@ -323,6 +323,15 @@ function openEditor(plan, target) {
     });
   };
   el("save-setting").onclick = () => runAction(saveCurrent);
+  const refresh = actionButton("刷新并核对（保留草稿）", async () => {
+    // Only list_plans reconciles an unknown write. Keep the editor open and
+    // preserve each draft's original baseline for the next expected-value check.
+    await api.list_plans();
+    const notice = await load(false);
+    return notice || "已刷新并核对实际状态，未保存的草稿已保留。";
+  });
+  refresh.id = "refresh-settings";
+  el("save-setting").parentNode.append(refresh);
   el("visibility").onclick = () => {
     const body = el("panel-body");
     const contents = document.createDocumentFragment();
