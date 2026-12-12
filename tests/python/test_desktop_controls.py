@@ -78,6 +78,29 @@ class DesktopControlTests(unittest.TestCase):
         desktop.DesktopUI.close_request(self.ui)
         self.ui.win.user.PostMessageW.assert_called_once_with(self.ui.hwnd, 0x0112, 0xF060, 0)
 
+    def test_collapsed_picker_reopens_once_before_selection(self):
+        self.ui.record = {}
+        item = Mock()
+        item.rectangle.return_value = Mock(left=0, top=0, right=30, bottom=20)
+        self.ui.matches.side_effect = [[self.control], [item]]
+        self.control.is_expanded.side_effect = [False, False, False, True, False]
+        self.control.selected_text.return_value = "B"
+        with patch.object(desktop.time, "monotonic", side_effect=range(20)), patch.object(desktop.time, "sleep"):
+            desktop.DesktopUI.select(self.ui, "target", "B")
+        self.assertEqual(self.control.expand.call_count, 2)
+        item.click_input.assert_called_once_with()
+        self.assertTrue(self.ui.record["selectors"][0]["reopened"])
+
+    def test_overflow_reopens_only_when_gone_and_no_matching_icon(self):
+        self.ui.record = {}
+        self.ui.tray_containers_seen = set()
+        self.ui.tray_roots.side_effect = [[Mock()], []]
+        item = Mock()
+        self.ui.tray_entries.side_effect = [[], [], [], [], [("NotifyIconOverflowWindow", item)]]
+        with patch.object(desktop.time, "monotonic", side_effect=range(20)), patch.object(desktop.time, "sleep"):
+            self.assertIs(desktop.DesktopUI.tray_icon(self.ui), item)
+        self.ui.invoke.assert_called_once_with(self.ui.overflow_button.return_value)
+
     def test_panel_title_alone_does_not_allow_close(self):
         self.ui.text_present.return_value = True
         self.ui.control.side_effect = desktop.native.Blocked("still loading")

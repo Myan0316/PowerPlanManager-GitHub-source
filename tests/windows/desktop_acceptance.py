@@ -290,9 +290,18 @@ class DesktopUI:
         # for the exact owned descendant rather than using that synchronous
         # WinForms/Qt shortcut or guessing a keyboard index.
         control.expand()
+        retry_after = time.monotonic() + 1.5
 
         def find_option():
+            nonlocal control
             if not control.is_expanded():
+                if not entry.get("reopened") and time.monotonic() >= retry_after:
+                    current = self.matches(label, "ComboBox")
+                    if len(current) == 1 and current[0].is_enabled():
+                        control = current[0]
+                        if not control.is_expanded():
+                            entry["reopened"] = True
+                            control.expand()
                 return None
             options = self.matches(value, "ListItem", parent=control, visible=False)
             entry["matching_option_count"] = len(options)
@@ -852,7 +861,24 @@ class DesktopUI:
             match = unique()
             if match is None:
                 self.show_tray_overflow(timeout, self.child)
-                match = wait_for(unique, "this application's notification icon", timeout, self.child)
+                retry_after = time.monotonic() + 1.5
+                reopened = False
+
+                def in_overflow():
+                    nonlocal reopened
+                    item = unique()
+                    if (not reopened and self.record["last_icon_match_count"] == 0
+                            and time.monotonic() >= retry_after
+                            and not any(root.element_info.class_name in OVERFLOW_CLASSES
+                                        for root in self.tray_roots())):
+                        button = self.overflow_button()
+                        if button is not None:
+                            reopened = True
+                            self.record["overflow_reopened_before_lookup"] = True
+                            self.invoke(button)
+                    return item
+
+                match = wait_for(in_overflow, "this application's notification icon", timeout, self.child)
             container, item = match
             self.tray_containers_seen.add(container)
             self.record["tray_icon_containers_observed"] = sorted(self.tray_containers_seen)
