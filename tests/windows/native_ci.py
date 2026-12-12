@@ -148,6 +148,7 @@ class Win32:
             (self.kernel, "OpenProcess", [DWORD, BOOL, DWORD], HANDLE),
             (self.kernel, "QueryFullProcessImageNameW", [HANDLE, DWORD, C.c_wchar_p, LPDWORD], BOOL),
             (self.kernel, "GetProcessTimes", [HANDLE, PTR, PTR, PTR, PTR], BOOL),
+            (self.kernel, "CreateProcessW", [C.c_wchar_p, C.c_wchar_p, PTR, PTR, BOOL, DWORD, PTR, C.c_wchar_p, C.POINTER(STARTUPINFO), C.POINTER(PROCESS_INFORMATION)], BOOL),
             (self.advapi, "OpenProcessToken", [HANDLE, DWORD, C.POINTER(HANDLE)], BOOL),
             (self.advapi, "GetTokenInformation", [HANDLE, C.c_int, PTR, DWORD, LPDWORD], BOOL),
             (self.advapi, "SetTokenInformation", [HANDLE, C.c_int, PTR, DWORD], BOOL),
@@ -437,7 +438,8 @@ def public_token(description, expected_user):
 
 
 class Child:
-    def __init__(self, win, token, expected_user, command, environment, directory):
+    def __init__(self, win, token, expected_user, command, environment, directory,
+                 *, inherit_token=False):
         self.win, self.job, self.process, self.thread = win, None, None, None
         self.observed = {}
         self.timeline = []
@@ -446,6 +448,10 @@ class Child:
                        "forced_cleanup": False, "cleanup_seconds": None,
                        "resumed": False}
         try:
+            if inherit_token and not medium_gate(win.process_token(), expected_user):
+                raise Blocked("CreateProcessW inheritance requires an already verified same-account Medium controller.")
+            self.record["launch_mode"] = ("inherit_verified_medium" if inherit_token
+                                          else "restricted_token")
             self.job = win.check(win.kernel.CreateJobObjectW(None, None), "CreateJobObjectW")
             limits = JOB_EXTENDED_LIMIT()
             limits.BasicLimitInformation.LimitFlags = 0x2000
@@ -460,10 +466,13 @@ class Child:
                 key + "=" + value for key, value in sorted(environment.items(),
                                                             key=lambda item: item[0].upper())) + "\0\0")
             info = PROCESS_INFORMATION()
-            win.check(win.advapi.CreateProcessAsUserW(
-                token, command[0], command_line, None, None, False,
-                0x4 | 0x400 | 0x08000000, block, str(directory),
-                C.byref(startup), C.byref(info)), "CreateProcessAsUserW")
+            arguments = (command[0], command_line, None, None, False,
+                         0x4 | 0x400 | 0x08000000, block, str(directory),
+                         C.byref(startup), C.byref(info))
+            if inherit_token:
+                win.check(win.kernel.CreateProcessW(*arguments), "CreateProcessW")
+            else:
+                win.check(win.advapi.CreateProcessAsUserW(token, *arguments), "CreateProcessAsUserW")
             self.process, self.thread = info.hProcess, info.hThread
             self.pid = int(info.dwProcessId)
             win.check(win.kernel.AssignProcessToJobObject(

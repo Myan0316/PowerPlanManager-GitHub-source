@@ -5,10 +5,11 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   test-and-build:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     defaults:
       run:
         shell: pwsh
@@ -35,6 +36,10 @@ jobs:
         run: |
           $python = (Get-Command python).Source
           ./scripts/dev-check.ps1 -Python $python -Dist "$env:RUNNER_TEMP/ppm-dist" -Work "$env:RUNNER_TEMP/ppm-work"
+          $tokens = $null
+          $parseErrors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'tests/windows/clean_machine_acceptance.ps1'), [ref]$tokens, [ref]$parseErrors) | Out-Null
+          if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
       - name: Test Chromium layouts
         run: |
           $layoutRoot = Join-Path $env:RUNNER_TEMP 'ppm-layout'
@@ -64,6 +69,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
       - name: Upload portable ZIP and checksum
+        id: portable
         uses: actions/upload-artifact@v4
         with:
           name: PowerPlanManager-windows-x64
@@ -86,5 +92,57 @@ jobs:
         with:
           name: Native-Windows-evidence
           path: ${{ runner.temp }}/ppm-native-evidence/native-ci.json
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Install native acceptance tooling
+        id: acceptance_tools
+        if: ${{ !cancelled() && steps.portable.outcome == 'success' }}
+        run: |
+          python -m pip install --disable-pip-version-check pywinauto==0.6.9 Pillow==13.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise real disposable power plans
+        id: power_acceptance
+        if: ${{ !cancelled() && steps.portable.outcome == 'success' }}
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-dist" -Filter '*.zip' -File)
+          if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
+          python -X utf8 tests/windows/power_acceptance.py --zip $archives[0].FullName --output-dir "$env:RUNNER_TEMP/ppm-power-evidence" --allow-disposable-ci-writes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise packaged desktop and tray for 20 cycles
+        if: ${{ !cancelled() && steps.acceptance_tools.outcome == 'success' && steps.power_acceptance.outcome == 'success' }}
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-dist" -Filter '*.zip' -File)
+          if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
+          python -X utf8 tests/windows/desktop_acceptance.py --zip $archives[0].FullName --output-dir "$env:RUNNER_TEMP/ppm-desktop-evidence" --cycles 20
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Download this build through real Chrome
+        if: ${{ !cancelled() && steps.portable.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PPM_ARTIFACT_ID: ${{ steps.portable.outputs.artifact-id }}
+        run: |
+          $env:NODE_PATH = Join-Path $env:RUNNER_TEMP 'ppm-layout/node_modules'
+          node tests/windows/browser_download.cjs "$env:RUNNER_TEMP/ppm-distribution-evidence"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify download marks and runtime failure behavior
+        if: ${{ !cancelled() && steps.acceptance_tools.outcome == 'success' }}
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-dist" -Filter '*.zip' -File)
+          if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
+          python -X utf8 tests/windows/distribution_acceptance.py --zip $archives[0].FullName --output-dir "$env:RUNNER_TEMP/ppm-distribution-evidence" --download-report "$env:RUNNER_TEMP/ppm-distribution-evidence/browser-download.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload native acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Native-acceptance-evidence
+          path: |
+            ${{ runner.temp }}/ppm-power-evidence/power-acceptance.json
+            ${{ runner.temp }}/ppm-desktop-evidence/desktop-acceptance.json
+            ${{ runner.temp }}/ppm-desktop-evidence/*.png
+            ${{ runner.temp }}/ppm-distribution-evidence/distribution-acceptance.json
+            ${{ runner.temp }}/ppm-distribution-evidence/browser-download.json
+            ${{ runner.temp }}/ppm-distribution-evidence/*.png
           if-no-files-found: ignore
           retention-days: 14
