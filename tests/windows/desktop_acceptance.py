@@ -349,19 +349,43 @@ class DesktopUI:
     def set_text(self, label, value, numeric=False):
         control = self.control(label, ("Spinner", "Edit") if numeric else "Edit")
         control.set_focus()
-        # Real input events are needed for the editor's draft bookkeeping.
-        control.type_keys("^a{BACKSPACE}" + str(value) + "{TAB}",
-                          with_spaces=True, pause=0.015)
+        wait_for(control.has_keyboard_focus, "keyboard focus: " + label, child=self.child)
+
+        def send(keys):
+            if not control.has_keyboard_focus():
+                raise native.Blocked("Lost keyboard focus: " + label)
+            control.type_keys(keys, with_spaces=True, pause=0.03, set_foreground=False)
+
+        # Never retry keystrokes on a stale or unfocused provider.
+        send("^a")
+        # Allow the WebView renderer to apply the selection. A number provider
+        # need not expose an empty intermediate value through RangeValue.
+        time.sleep(0.2)
+        send(str(value))
+        wait_for(lambda: self.input_value(control, numeric) == str(value),
+                 "typed value: " + label, child=self.child)
+        send("{TAB}")
         wait_for(lambda: self.input_value(control, numeric) == str(value),
                  "keyboard edit read-back through UIA: " + label, child=self.child)
         return control
 
     def checkbox(self, label, wanted):
         control = self.control(label, "CheckBox")
-        if bool(control.get_toggle_state()) != wanted:
-            control.toggle()
-        if bool(control.get_toggle_state()) != wanted:
-            raise AssertionError("Checkbox did not retain requested state: " + label)
+        state = control.get_toggle_state()
+        if state not in (0, 1):
+            raise native.Blocked("Indeterminate checkbox: " + label)
+        if state == int(wanted):
+            return
+        control.toggle()
+
+        def confirmed():
+            # Chromium can replace the provider or report its previous state
+            # after Toggle returns. Observe the live control, never toggle twice.
+            matches = self.matches(label, "CheckBox")
+            return (len(matches) == 1 and matches[0].is_enabled()
+                    and matches[0].get_toggle_state() == int(wanted))
+
+        wait_for(confirmed, "checkbox read-back: " + label, child=self.child)
 
     def configure(self, mode, plans, environment):
         self.test_plan_names.update(plan["name"] for plan in plans.copies)
@@ -955,7 +979,10 @@ class DesktopUI:
         return wanted
 
     def close_request(self):
-        self.win.check(self.win.user.PostMessageW(self.hwnd, 0x0010, 0, 0), "WM_CLOSE")
+        # Use the title-bar close command. A bare WM_CLOSE can bypass the
+        # WinForms UserClosing reason needed for the close-to-tray preference.
+        self.win.check(self.win.user.PostMessageW(self.hwnd, 0x0112, 0xF060, 0),
+                       "WM_SYSCOMMAND / SC_CLOSE")
 
     def answer_confirmation(self, accept, fragment="有未保存的设置"):
         def find():
@@ -1031,12 +1058,12 @@ class DesktopUI:
         if mode["close"] == "tray":
             wait_for(lambda: not self.win.user.IsWindowVisible(self.hwnd),
                      "close-to-tray hide", child=self.child)
-            self.record["accepted_close_hid_to_tray"] = True
             self.tray_action("显示主窗口")
             wait_for(lambda: self.win.user.IsWindowVisible(self.hwnd),
                      "tray restore", child=self.child)
             if self.numeric_value("接通电源值") != wanted:
                 raise AssertionError("Hiding and restoring lost the unsaved draft.")
+            self.record["accepted_close_hid_to_tray"] = True
             self.record["tray_restore_preserved_draft"] = True
             # A real tray exit still has to ask about this unsaved draft.
             self.tray_action("彻底退出")

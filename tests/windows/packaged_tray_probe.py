@@ -1,0 +1,110 @@
+"""Observe the packaged tray on a normal desktop without writing power plans.
+
+This is a diagnostic, never a replacement for desktop_acceptance.py.
+"""
+import argparse
+import hashlib
+from pathlib import Path
+import sys
+import tempfile
+import time
+
+import desktop_acceptance as desktop
+import native_ci as native
+
+
+def observe(archive, expected, output, draft_close):
+    report = {"diagnostic_only": True, "acceptance_pass": False, "status": "BLOCKED",
+              "draft_close": draft_close}
+    run = Path(tempfile.mkdtemp(prefix="tray-probe-", dir=output))
+    child = ui = before = None
+    try:
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        if digest != expected.lower():
+            raise ValueError("Expected ZIP SHA-256 does not match.")
+        win = native.Win32()
+        token = win.process_token()
+        user = token["_user_sid"]
+        if not native.medium_gate(token, user) or not win.desktop_state()["interactive_window_station"]:
+            raise native.Blocked("Requires an ordinary interactive Medium desktop.")
+        report["token"] = native.public_token(token, user)
+        exe, build, actual = native.extract_archive(archive, run)
+        if actual != digest:
+            raise ValueError("ZIP changed during extraction.")
+        report.update(zip_sha256=actual, version=build["version"])
+        sys.path.insert(0, str(desktop.ROOT / "src"))
+        from core.version import TITLE, VERSION
+        if build["version"] != VERSION:
+            raise native.Blocked("Use the probe for the same product version.")
+        before = native.power_state()
+        child = native.Child(win, None, user, [str(exe)],
+                             native.isolated_environment(run / "profile"), run, inherit_token=True)
+        report["instance"] = child.record
+        ui = desktop.DesktopUI(win, child, exe, TITLE, report, run)
+        ui.ready()
+        ui.notification_area_diagnostic("before_lookup")
+        ui.open_tray_menu()
+        report["tray_icon_observed"] = True
+        report["owned_menu_observed"] = True
+        ui.invoke(ui.menu_item("显示主窗口"))
+        if draft_close:
+            # Only change the isolated profile. Never select a plan or save an edit.
+            ui.click("自动切换与托盘")
+            ui.select("点击主窗口关闭按钮时", "最小化到系统托盘" if draft_close == "tray" else "直接退出程序")
+            ui.checkbox("启用进程自动切换", False)
+            ui.set_text("触发进程名（用逗号分隔）", "ppm_probe_disabled.exe")
+            ui.click("保存设置")
+            desktop.wait_for(lambda: ui.text_present("设置已保存。"), "saved preferences", child=child)
+            ui.close_panel()
+            ui.exercise_close({"close": draft_close}, 1)
+            start = ui.exit_started
+        else:
+            start = time.monotonic()
+            ui.close_request()
+            if child.wait(10) != 0 or not child.clean_naturally(start):
+                raise AssertionError("Application did not exit naturally.")
+            ui.verify_tray_icon_removed(start)
+        if desktop.packaged_processes(win, exe) or time.monotonic() - start > 10:
+            raise AssertionError("Packaged process or icon cleanup exceeded ten seconds.")
+        report["status"] = "OBSERVED"
+    except Exception as error:
+        report.update(status="BLOCKED" if isinstance(error, native.Blocked) else "FAILED",
+                      error_type=type(error).__name__, error=str(error))
+    finally:
+        try:
+            if child:
+                try:
+                    if ui and ui.hwnd and not child.exited() and ui.hwnd in {
+                            hwnd for hwnd, _ in win.windows(child.sample(), TITLE)}:
+                        ui.close_request()
+                        child.wait(10)
+                        child.clean_naturally()
+                finally:
+                    child.close()
+        except Exception as error:
+            report.update(status="FAILED", cleanup_error_type=type(error).__name__)
+        try:
+            if before is not None:
+                report["power_state_unchanged"] = native.power_state() == before
+                if not report["power_state_unchanged"] or (child and child.record.get("forced_cleanup")):
+                    report["status"] = "FAILED"
+        except Exception as error:
+            report.update(status="FAILED", power_check_error_type=type(error).__name__)
+        finally:
+            native.save(run / "packaged-tray.json", report, run)
+    print(run.name, report["status"])
+    return {"OBSERVED": 0, "BLOCKED": 2, "FAILED": 1}[report["status"]]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--zip", type=Path, required=True)
+    parser.add_argument("--expected-sha256", required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--draft-close", choices=("exit", "tray"))
+    args = parser.parse_args()
+    output = args.output_dir.resolve()
+    if output.is_relative_to(desktop.ROOT) or desktop.ROOT.is_relative_to(output):
+        parser.error("Use a separate evidence directory outside the repository.")
+    output.mkdir(parents=True, exist_ok=True)
+    sys.exit(observe(args.zip.resolve(strict=True), args.expected_sha256, output, args.draft_close))

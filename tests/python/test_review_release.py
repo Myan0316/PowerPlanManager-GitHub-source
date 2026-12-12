@@ -93,6 +93,22 @@ class PublicSourceListTests(unittest.TestCase):
             release_metadata.public_source_files()
 
 
+class ReleaseVersionTests(unittest.TestCase):
+    def test_candidate_and_stable_windows_versions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            resource = Path(directory) / "version.txt"
+            for suffix, revision in (("-rc2", 2), ("-rc3", 3), ("", 0)):
+                version = "0.5.0" + suffix
+                with self.subTest(version=version):
+                    release_metadata.write_version_resource(resource, version, "PowerPlanManager", "电源计划管理器")
+                    text = resource.read_text(encoding="utf-8")
+                    for key in ("filevers", "prodvers"):
+                        self.assertIn(f"{key}=(0, 5, 0, {revision})", text)
+                    for key in ("FileVersion", "ProductVersion"):
+                        self.assertIn(f"StringStruct('{key}', '{version}')", text)
+                    self.assertIn(f"flags={2 if revision else 0},", text)
+
+
 class SourceExporterIntegrationTests(unittest.TestCase):
     def test_cli_matches_real_build_inputs_and_current_version_documents(self):
         result = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "scripts/release_metadata.py"),
