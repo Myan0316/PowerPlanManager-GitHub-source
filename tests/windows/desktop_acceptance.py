@@ -959,13 +959,20 @@ class DesktopUI:
                  "real window activation of disposable plan A", child=self.child)
         self.assert_tray_active(plans, 0)
         self.record["tray_and_window_active_plan_synchronized"] = True
-        for command, title in (("从预设创建", "从预设创建电源计划"),
-                               ("待机体检", "待机与唤醒体检")):
+        self.exercise_tray_panels()
+
+    def exercise_tray_panels(self):
+        for command, title, ready in (("从预设创建", "从预设创建电源计划", "创建独立计划"),
+                                      ("待机体检", "待机与唤醒体检", "重新体检")):
             self.tray_action(command)
             wait_for(lambda: self.text_present(title), "panel opened from tray: " + command,
                      child=self.child)
+            # The heading and close button precede the asynchronous content.
+            # Observe readiness only. Never invoke the preset creation action.
+            self.control(ready, "Button", timeout=45)
             self.close_panel()
             self.control("高级设置", "Button")
+            self.record.setdefault("tray_panels_verified", []).append(command)
         self.record["tray_preset_and_diagnostics_opened"] = True
 
     def draft(self):

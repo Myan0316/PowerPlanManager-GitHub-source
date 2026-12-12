@@ -56,6 +56,8 @@ def observe(archive, expected, output, draft_close):
             ui.click("保存设置")
             desktop.wait_for(lambda: ui.text_present("设置已保存。"), "saved preferences", child=child)
             ui.close_panel()
+            ui.control("高级设置", "Button")
+            ui.exercise_tray_panels()
             ui.exercise_close({"close": draft_close}, 1)
             start = ui.exit_started
         else:

@@ -77,3 +77,12 @@ class DesktopControlTests(unittest.TestCase):
     def test_close_uses_system_command_for_owned_window(self):
         desktop.DesktopUI.close_request(self.ui)
         self.ui.win.user.PostMessageW.assert_called_once_with(self.ui.hwnd, 0x0112, 0xF060, 0)
+
+    def test_panel_title_alone_does_not_allow_close(self):
+        self.ui.text_present.return_value = True
+        self.ui.control.side_effect = desktop.native.Blocked("still loading")
+        with self.assertRaises(desktop.native.Blocked):
+            desktop.DesktopUI.exercise_tray_panels(self.ui)
+        self.ui.control.assert_called_once_with("创建独立计划", "Button", timeout=45)
+        self.ui.close_panel.assert_not_called()
+        self.ui.invoke.assert_not_called()
