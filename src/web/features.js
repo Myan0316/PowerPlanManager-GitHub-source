@@ -1,0 +1,387 @@
+function element(tag, text = "", className = "") {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  node.className = className;
+  return node;
+}
+
+function field(parent, title, control) {
+  const label = element("label", title);
+  label.append(control);
+  parent.append(label);
+  return control;
+}
+
+function checkbox(parent, title, checked = false) {
+  const label = element("label");
+  const box = element("input");
+  box.type = "checkbox";
+  box.checked = checked;
+  label.append(box, " " + title);
+  parent.append(label);
+  return box;
+}
+
+function selector(parent, title, entries, current) {
+  const select = field(parent, title, element("select"));
+  select.append(...entries.map(([id, text]) => option(id, text)));
+  if (current != null) select.value = current;
+  return select;
+}
+
+function planOptions() {
+  return plans.map(p => [p.id, p.name + (plans.some(q => p !== q && q.name === p.name)
+    ? " · " + p.id.slice(0, 8) : "")]);
+}
+
+function formatted(setting, value) {
+  if (value == null) return "—";
+  const choice = setting.Choices?.find(c => c.Value === value);
+  if (choice?.Name) return choice.Name + " (" + value + ")";
+  if (isTimeSetting(setting) || /^(秒|seconds?)$/i.test(setting.Unit)) {
+    const time = value === 0 && !isTimeSetting(setting) ? "0 秒" : duration(value);
+    return time + " (" + value + ")";
+  }
+  return String(value) + (setting.Unit || "");
+}
+
+function recipeRow(parent, item) {
+  const row = element("section", "", "recipe-row");
+  const info = element("div");
+  const check = checkbox(info, item.Category + " · " + item.Name, item.Selected);
+  info.append(element("small", item.Description), element("p", item.Note || "可正常应用", "muted"));
+  row.append(info);
+  parent.append(row);
+  if (!item.Ac || !item.Dc) {
+    check.disabled = true;
+    return () => null;
+  }
+  const controls = {};
+  for (const side of ["Ac", "Dc"]) {
+    const title = (side === "Ac" ? "接通电源" : "使用电池") + " · " +
+      formatted(item, item[side].Current) + " →";
+    let input;
+    if (item.Choices.length) {
+      input = selector(row, title, item.Choices.map(c => [c.Value, formatted(item, c.Value)]),
+        item[side].Target);
+    } else {
+      input = field(row, title, element("input"));
+      Object.assign(input, {type: "number", required: true, min: item.Min, max: item.Max,
+        step: item.Increment, value: item[side].Target});
+      input.after(element("small", item.Min + "–" + item.Max + (item.Unit || "") + " · 步长 " + item.Increment));
+    }
+    if (item[side].Note === "保持基底") input.after(element("small", "默认保持基底"));
+    input.oninput = () => { check.checked = true; };
+    controls[side] = input;
+  }
+  return () => {
+    if (!check.checked) return null;
+    const result = {GroupId: item.GroupId, SettingId: item.SettingId, Name: item.Name};
+    for (const [side, input] of Object.entries(controls)) {
+      if (!input.checkValidity()) throw Error(item.Name + " 的目标值不符合本机范围或步长。");
+      const value = Number(input.value);
+      if (value !== item[side].Current) result[side] = value;
+    }
+    return result;
+  };
+}
+
+function presetPanel() {
+  const body = openPanel("从预设创建电源计划");
+  return runAction(async () => {
+    const presets = (await api.operation("presets", {})).value;
+    const fields = element("div", "", "fields");
+    const mode = selector(fields, "场景", presets.map(p => [p.Id, p.Name]));
+    const base = selector(fields, "基底计划", planOptions());
+    const name = field(fields, "新计划名称", element("input"));
+    name.maxLength = 128;
+    const summary = element("p");
+    const list = element("div");
+    const actions = element("div", "", "actions");
+    const activate = checkbox(actions, "创建后立即启用");
+    let readers;
+    const create = actionButton("创建独立计划", async () => {
+      const items = readers.map(read => read()).filter(Boolean);
+      const result = (await api.operation("createPreset", {
+        id: base.value, name: name.value.trim(), items, activate: activate.checked
+      })).value;
+      create.disabled = true;
+      selected = result.PlanId;
+      const report = [result.Complete ? (result.Activated ? "已创建并启用" : "已创建") : "创建未完整完成",
+        "计划 GUID · " + result.PlanId, result.Error, ...result.Failed.map(f =>
+          f.Name + " " + f.Side + " · " + f.Error)];
+      if (result.Unconfirmed) report.push("结果未确认，请关闭面板并刷新核对。");
+      else await update();
+      return report.filter(Boolean).join("\n");
+    });
+    create.className = "primary";
+    actions.append(create);
+    body.append(fields, summary, list, actions);
+    async function preview(reset) {
+      create.disabled = true;
+      list.replaceChildren();
+      const preset = presets.find(p => p.Id === mode.value);
+      if (reset) {
+        base.value = preset.BaseId;
+        name.value = preset.Name;
+      }
+      summary.textContent = preset.Scene + "。 " + preset.Summary;
+      const data = (await api.operation("previewPreset", {preset: mode.value, id: base.value})).value;
+      readers = data.Items.map(item => recipeRow(list, item));
+      create.disabled = false;
+    }
+    mode.onchange = () => runAction(() => preview(true));
+    base.onchange = () => runAction(() => preview(false));
+    await preview(true);
+  });
+}
+
+function differences(left, right) {
+  const rows = new Map();
+  for (const [side, settings] of [["a", left], ["b", right]]) {
+    for (const s of settings) {
+      const key = settingKey(s).toLowerCase();
+      if (!rows.has(key)) rows.set(key, {setting: s});
+      rows.get(key)[side] = s;
+    }
+  }
+  return [...rows.values()].map(({setting, a, b}) => {
+    const only = !a || !b;
+    const ac = only || a.AcValue !== b.AcValue;
+    const dc = only || a.DcValue !== b.DcValue;
+    return {setting, a, b, only, ac, dc, diff: ac || dc};
+  });
+}
+
+function comparePanel() {
+  const body = openPanel("电源计划对比");
+  const fields = element("div", "", "fields");
+  const a = selector(fields, "计划 A", planOptions(), selected);
+  const b = selector(fields, "计划 B", planOptions(), plans.find(p => p.id !== selected).id);
+  const filter = selector(fields, "筛选", [["diff", "全部差异"], ["ac", "接通电源差异"],
+    ["dc", "使用电池差异"], ["all", "全部设置"]]);
+  const search = field(fields, "搜索", element("input"));
+  search.type = "search";
+  search.placeholder = "名称、分类或 GUID";
+  const hidden = checkbox(fields, "包含系统隐藏项", true);
+  const count = element("p");
+  const results = element("div");
+  body.append(fields, count, results);
+  let rows = [];
+  function draw() {
+    const term = search.value.trim().toLowerCase();
+    const visible = rows.filter(row => (filter.value === "all" || row[filter.value]) &&
+      matchesSetting(row.setting, term));
+    count.textContent = "共 " + rows.filter(r => r.diff).length + " 项差异 · 当前显示 " + visible.length + " 项";
+    results.replaceChildren(...visible.map(row => {
+      const line = element("div", "", "comparison");
+      const title = element("div", categoryName(row.setting), "muted");
+      title.append(element("strong", settingName(row.setting)));
+      if (row.only) title.append("仅单侧存在");
+      line.append(title);
+      for (const [label, value] of [["A", row.a], ["B", row.b]]) {
+        const col = element("div");
+        col.append(element("strong", "计划 " + label));
+        for (const side of ["Ac", "Dc"]) {
+          col.append(element("div", side.toUpperCase() + " · " + formatted(value, value?.[side + "Value"]),
+            row[side.toLowerCase()] ? "changed" : ""));
+        }
+        line.append(col);
+      }
+      return line;
+    }));
+  }
+  async function compare() {
+    rows = [];
+    draw();
+    if (a.value === b.value) return "请选择两个不同的电源计划。";
+    async function read(id) {
+      const data = (await api.operation("snapshot", {id, hidden: hidden.checked})).value;
+      if (data.SettingsError) throw Error(data.SettingsError);
+      return data.Settings;
+    }
+    rows = differences(await read(a.value), await read(b.value));
+    draw();
+  }
+  filter.onchange = search.oninput = draw;
+  a.onchange = b.onchange = hidden.onchange = () => runAction(compare);
+  return runAction(compare);
+}
+
+function diagnosticsPanel() {
+  const body = openPanel("待机与唤醒体检");
+  const titles = {a: "睡眠状态", lastwake: "上次唤醒", waketimers: "唤醒定时器", requests: "阻止睡眠的活动"};
+  function draw(reports) {
+    body.replaceChildren();
+    const raw = element("details");
+    raw.append(element("summary", "原始命令输出"));
+    for (const [command, title] of Object.entries(titles)) {
+      const report = reports[command];
+      body.append(element("h3", title), ...report.lines.map(line => element("div", line)));
+      if (report.admin) body.append(actionButton("授权查询" + title, async () => {
+        reports[command] = (await api.operation("adminReport", {command})).value;
+        draw(reports);
+      }));
+      raw.append(element("pre", "powercfg /" + command + "\n" + report.raw));
+    }
+    raw.append(actionButton("复制全部原文", async () => {
+      const content = [...raw.querySelectorAll("pre")].map(pre => pre.textContent).join("\n\n");
+      await navigator.clipboard.writeText(content);
+      return "已复制原始输出。";
+    }));
+    body.append(raw, actionButton("重新体检", load));
+  }
+  async function load() { draw((await api.operation("diagnostics", {})).value); }
+  return runAction(load);
+}
+
+function behaviorPanel() {
+  const body = openPanel("自动切换与托盘");
+  return runAction(async () => {
+    const {settings, apps, status} = await api.behavior();
+    const auto = settings.AutoSwitch;
+    const close = selector(body, "点击主窗口关闭按钮时",
+      [["exit", "直接退出程序"], ["tray", "最小化到系统托盘"]], settings.CloseAction);
+    const enabled = checkbox(body, "启用进程自动切换", auto.Enabled);
+    const names = field(body, "触发进程名（用逗号分隔）", element("input"));
+    names.placeholder = "cs2.exe, Premiere.exe";
+    names.value = auto.Processes.join(", ");
+    const parse = () => new Set(names.value.split(/[,，]/).map(n => n.trim().toLowerCase()).filter(Boolean));
+    const details = element("details");
+    details.append(element("summary", "从正在运行的桌面应用添加"));
+    const list = element("div", "", "app-list");
+    const boxes = new Map();
+    for (const app of apps) {
+      const box = checkbox(list, app.name + " · " + app.title, auto.Processes.includes(app.name));
+      boxes.set(app.name, box);
+      box.onchange = () => {
+        const items = parse();
+        if (box.checked) items.add(app.name);
+        else items.delete(app.name);
+        names.value = [...items].join(", ");
+      };
+    }
+    if (!apps.length) list.append(emptyState("未发现可添加的应用。"));
+    names.oninput = () => {
+      const items = parse();
+      for (const [name, box] of boxes) box.checked = items.has(name);
+    };
+    details.append(list);
+    body.append(details);
+    const grid = element("div", "", "fields");
+    const options = [["", "请选择计划"], ...planOptions()];
+    const target = selector(grid, "进程启动时启用", options, auto.TargetPlan);
+    const restore = selector(grid, "全部退出后", [["previous", "恢复触发前的计划"],
+      ["plan", "切换至指定计划"]], auto.Restore);
+    const fallback = selector(grid, "指定恢复计划", options, auto.RestorePlan);
+    restore.onchange = () => { fallback.parentElement.hidden = restore.value !== "plan"; };
+    restore.onchange();
+    const cooldown = field(grid, "回切冷却时间（秒）", element("input"));
+    Object.assign(cooldown, {type: "number", min: 3, max: 120, value: auto.CooldownSeconds});
+    body.append(grid);
+    const state = element("p", status.paused ? "自动切换已暂停，保存后可恢复。" :
+      (status.engaged ? "本轮触发进程 · " + status.process : ""), "muted");
+    const save = actionButton("保存设置", async () => {
+      const saved = await api.save_behavior({CloseAction: close.value, AutoSwitch: {
+        Enabled: enabled.checked, TargetPlan: target.value, Processes: [...parse()],
+        Restore: restore.value, RestorePlan: fallback.value, CooldownSeconds: Number(cooldown.value),
+        IntervalSeconds: auto.IntervalSeconds
+      }});
+      names.value = saved.AutoSwitch.Processes.join(", ");
+      state.textContent = "";
+      el("auto-message").textContent = saved.AutoSwitch.Enabled ? "已启用进程自动切换" : "";
+      return "设置已保存。";
+    });
+    save.className = "primary";
+    body.append(state, save);
+  });
+}
+
+function showHardware(data) {
+  const panel = el("monitor");
+  const lines = [];
+  function line(title, readings) {
+    const available = readings.filter(([, value]) => value != null);
+    if (!available.length) return;
+    const row = element("div");
+    row.append(element("strong", title));
+    for (const [label, value, unit = "", decimals = 0] of available) {
+      const text = typeof value === "number" ? value.toFixed(decimals) : value;
+      row.append(element("span", label + text + unit, value === data.thermalNote ? "thermal-note" : ""));
+    }
+    lines.push(row);
+  }
+  line("CPU", [["占用 ", data.cpu, "%"], ["平均 ", data.mean, " GHz", 2],
+    ["最高 ", data.peak, " GHz", 2], ["基准 ", data.base, " GHz", 2]]);
+  data.gpu.forEach((gpu, i) => line("GPU " + i, [["占用 ", gpu.usage, "%"],
+    ["", gpu.clock, " MHz"], ["", gpu.temperature, " ℃"], ["", gpu.watts, " W", 1]]));
+  line("供电", [["", data.power], ["电量 ", data.battery, "%"],
+    [data.rate > 0 ? "充电 " : "放电 ", data.rate == null ? null : Math.abs(data.rate), " W", 1],
+    ["热区 ", data.thermal, " ℃", 1], ["", data.thermalNote]]);
+  panel.replaceChildren(...lines);
+  panel.hidden = !lines.length;
+}
+
+let monitorTimer;
+let sampling = false;
+function monitorVisible() {
+  return window.desktopVisible !== false && !document.hidden && api?.hardware_status;
+}
+
+async function sampleHardware() {
+  if (sampling || !monitorVisible()) return;
+  sampling = true;
+  try {
+    const data = await api.hardware_status();
+    if (data && monitorVisible()) showHardware(data);
+  } catch {
+    el("monitor").hidden = true;
+  } finally {
+    sampling = false;
+    if (monitorVisible()) monitorTimer = setTimeout(sampleHardware, 1800);
+  }
+}
+
+function syncMonitor() {
+  clearTimeout(monitorTimer);
+  if (monitorVisible()) sampleHardware();
+  else api?.pause_hardware?.().catch(() => {});
+}
+
+function startMonitor() {
+  document.addEventListener("visibilitychange", syncMonitor);
+  syncMonitor();
+}
+
+window.desktopEvent = async event => {
+  if (event.type === "visibility") {
+    window.desktopVisible = event.visible;
+    syncMonitor();
+    return;
+  }
+  if (event.type === "open") {
+    if (working || busy) return;
+    if (el("panel").open) {
+      if (!allowClose()) return;
+      returnToEditor = null;
+      setDirty(false);
+      el("close-panel").textContent = "关闭";
+    }
+    return tool(event.tool);
+  }
+  if (event.type === "activate") {
+    if (working || busy) {
+      el("auto-message").textContent = "正在操作，请稍后从托盘重试。";
+      return;
+    }
+    selected = event.plan;
+    await update(true);
+    return;
+  }
+  el("auto-message").textContent = event.message;
+  if (event.plan && !busy) {
+    if (!plans.some(plan => plan.id === event.plan)) return update();
+    for (const plan of plans) plan.active = plan.id === event.plan;
+    render();
+  }
+};

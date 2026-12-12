@@ -55,6 +55,23 @@ class WriteSessionTests(unittest.TestCase):
     def session(self):
         return privileged.open_session("activate", plan_id=es.PLAN_B)
 
+    def test_preset_keeps_one_bound_helper_after_denial(self):
+        denied = elevation.PrimitiveDenied("拒绝访问", code="access_denied")
+        with patch.object(elevation_server, "execute_local", side_effect=denied) as direct, \
+                patch.object(elevation_server, "assert_unchanged"), \
+                privileged.open_session("preset", plan_id=support.PLAN_A,
+                                        new_id=support.PLAN_B, name="下载") as writer:
+            writer.duplicate(support.PLAN_A, support.PLAN_B)
+            writer.rename(support.PLAN_B, "下载", "平衡")
+            writer.set_plan_value(support.PLAN_B, support.GROUP, support.RANGE, "Ac", 300, 60, 30)
+            writer.set_active(support.PLAN_B, support.PLAN_A)
+        direct.assert_called_once()
+        self.assertEqual(1, len(FakeClient.instances))
+        client = FakeClient.instances[0]
+        self.assertTrue(client.closed)
+        self.assertEqual(["duplicate", "changename", "setvalue", "setactive"],
+                         [command for command, payload in client.calls])
+
     def test_direct_success_never_starts_helper(self):
         FakeClient.fail_on_construct = True
         with patch.object(elevation_server, "execute_local",

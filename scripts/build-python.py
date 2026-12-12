@@ -12,8 +12,8 @@ import tempfile
 
 from dev_environment import check_environment, default_dev_root, validate_output_path
 
-from core.version import VERSION, PRODUCT_NAME, DISPLAY_NAME, TITLE, ARCHIVE_NAME
 from release_metadata import source_snapshot, write_icon, write_version_resource
+from core.version import VERSION, PRODUCT_NAME, DISPLAY_NAME, TITLE, ARCHIVE_NAME
 
 ROOT=Path(__file__).resolve().parents[1]
 NAME=PRODUCT_NAME

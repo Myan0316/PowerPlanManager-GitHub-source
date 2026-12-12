@@ -14,7 +14,8 @@ ERROR_PRIVILEGE_NOT_HELD_ALT = 0x522
 
 PRIVILEGE_HINT = re.compile(
     r"(?i)0x522|所需的权限|所需的特权|access is denied|拒绝访问|"
-    r"privilege.*not held|client does not hold"
+    r"privilege.*not held|client does not hold|此命令需要管理员权限|"
+    r"this command requires administrator privileges"
 )
 POLICY_HINT = re.compile(
     r"(?i)(?:0x4ec|\b1260\b|access.*disabled.*policy|"

@@ -480,7 +480,7 @@ def diagnose(unblock_result=None):
     result = dict(version=VERSION, frozen=bool(getattr(sys,'frozen',False)), python=sys.version.split()[0],
                   executable=sys.executable, windows=platform.platform(), elevated=elevation.is_process_elevated(),
                   integrity=process_integrity_level(), package_root=str(package_root()),
-                  resources={name:(page.parent/name).is_file() for name in ['index.html','app.js','editor.js','management.js','styles.css']})
+                  resources={name:(page.parent/name).is_file() for name in ['index.html','app.js','editor.js','management.js','features.js','styles.css']})
     if unblock_result is not None:
         result['unblock'] = unblock_result
     try:

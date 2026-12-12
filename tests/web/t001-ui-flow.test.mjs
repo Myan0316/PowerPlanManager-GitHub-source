@@ -230,7 +230,7 @@ function visibilityEntries() {
       ParentHidden: false, Count: items.length, Error: "", Key: groupId + "/"
     });
     for (const item of items) {
-      const itemHidden = item === settings.hidden;
+      const itemHidden = item === settings.hidden && !state.revealed;
       entries.push({
         Name: item.Name, GroupName: name, Kind: "单个设置",
         Snapshot: {GroupId: item.GroupId, SettingId: item.SettingId, Exists: true, Kind: "DWord",
@@ -256,7 +256,7 @@ const api = {
       case "appearance":
         return {value: {Mode: "System", Accent: "System"}};
       case "snapshot": {
-        const list = (values.hidden ? allSettings : visibleSettings).map(clone);
+        const list = (values.hidden || state.revealed ? allSettings : visibleSettings).map(clone);
         return {value: {Settings: list, SettingsError: "", RawOutput: ""}};
       }
       case "save": {
@@ -289,7 +289,7 @@ const api = {
           throw new Error("该节点没有可解除的隐藏标志。");
         }
         if (entry.Kind === "整个分类") state.groupsHidden[entry.Snapshot.GroupId] = false;
-        else if (entry.Key === hiddenKey) state.records[entry.Key] = "C:\\Visibility\\revealed.json";
+        else if (entry.Key === hiddenKey) state.revealed = true;
         state.records[entry.Key] = "C:\\Visibility\\revealed.json";
         return {value: "C:\\Visibility\\revealed.json"};
       }
@@ -297,6 +297,7 @@ const api = {
         state.restoreCalls.push(clone(values));
         const groupId = values.snapshot.GroupId;
         if (values.snapshot.SettingId === "") state.groupsHidden[groupId] = true;
+        else if (groupId + "/" + values.snapshot.SettingId === hiddenKey) state.revealed = false;
         delete state.records[groupId + "/" + values.snapshot.SettingId];
         return {value: null};
       }
@@ -341,11 +342,11 @@ context.removeEventListener = () => {};
 context.dispatchEvent = () => true;
 context.pywebview = {api};
 
-const sourceFiles = ["management.js", "editor.js", "app.js"];
+const sourceFiles = ["management.js", "editor.js", "features.js", "app.js"];
 const source = sourceFiles.map(file => fs.readFileSync(path.join(root, "src/web", file), "utf8"))
   .join("\n;\n") + `
 ;globalThis.__t = {
-  openEditor, openVisibility,
+  openEditor, openVisibility, differences,
   get plans() { return plans; },
   get selected() { return selected; },
   get dirty() { return dirty; },
@@ -713,6 +714,38 @@ await test("AC08 控件为原生可聚焦元素，布局有窄窗口与滚动回
   }
   const index = fs.readFileSync(path.join(root, "src/web/index.html"), "utf8");
   assert.doesNotMatch(index, /tabindex\s*=\s*["']-1["']/);
+});
+
+await test("BUG-026 显示、恢复后返回编辑刷新可见项和分类计数，保留草稿", async () => {
+  await context.__t.openEditor(state.plans[0], "advanced");
+  const get = id => document.getElementById(id);
+  buttonByKey(get("setting-list"), maxKey).click();
+  setValue(fieldInput("ac-field"), "85");
+  const initial = get("category-nav").textContent;
+  for (const action of ["reveal", "restore-visibility"]) {
+    get("visibility").click();
+    await waitFor(() => !context.__t.working, "加载隐藏项");
+    buttonByKey(get("vis-list"), hiddenKey).click();
+    get(action).click();
+    await waitFor(() => !context.__t.working, "修改隐藏属性");
+    get("panel").querySelector("form").dispatchEvent({type: "submit"});
+    await waitFor(() => !context.__t.working, "返回编辑");
+    assert.equal(!!buttonByKey(get("setting-list"), hiddenKey), action === "reveal");
+    assert.equal(get("category-nav").textContent === initial, action !== "reveal");
+    assert.equal(fieldInput("ac-field").value, "85");
+    assert.equal(context.__t.draftCount, 1);
+  }
+});
+
+await test("计划对比按分类和设置联合匹配，识别单侧和 AC/DC 差异", () => {
+  const left = [settings.max, settings.sleep, settings.hidden];
+  const right = [{...settings.max, AcValue: 32}, {...settings.sleep, DcValue: 45},
+    {...settings.hidden, GroupId: groups.unknown.id + "-other"}];
+  const rows = context.__t.differences(left, right);
+  assert.equal(rows.length, 4);
+  assert.ok(rows[0].ac && !rows[0].dc);
+  assert.ok(!rows[1].ac && rows[1].dc);
+  assert.ok(rows[2].only && rows[3].only);
 });
 
 console.log(results.join("\n"));

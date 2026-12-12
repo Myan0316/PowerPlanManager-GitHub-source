@@ -4,25 +4,37 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>电源计划管理器</title>
 <link rel="stylesheet" href="styles.css">
-<header><strong>电源计划管理器</strong><span id="source"></span></header>
+<header>
+  <strong>电源计划管理器</strong>
+  <p class="active-plan">当前启用：<b id="active-plan">—</b></p>
+  <span id="source"></span>
+</header>
 <main>
-  <aside><div class="section"><h2>电源计划</h2><button id="refresh">刷新</button></div>
-    <p class="active-plan">当前启用：<strong id="active-plan">—</strong></p>
+  <aside>
+    <div class="section"><h2>电源计划</h2><button id="refresh">刷新</button></div>
     <nav aria-label="电源计划" id="plans"></nav>
-    <div class="tools"><button data-tool="files">备份与恢复</button><button data-tool="appearance">外观</button></div>
+    <div class="tools">
+      <button data-tool="preset">从预设创建</button><button data-tool="compare">计划对比</button>
+      <button data-tool="diagnostics">待机体检</button><button data-tool="files">备份与恢复</button>
+      <button data-tool="appearance">外观</button><button data-tool="behavior">自动切换与托盘</button>
+    </div>
+    <p role="status" id="auto-message"></p>
   </aside>
   <article>
-    <p class="eyebrow">正在查看</p>
-    <h1 id="name">正在读取…</h1>
-    <p id="state">—</p>
+    <div class="plan-heading">
+      <canvas id="wave" width="1000" height="300" aria-hidden="true"></canvas>
+      <h1 id="name">正在读取…</h1>
+      <p id="state">—</p>
+    </div>
     <table><caption>空闲时的电源设置</caption>
-      <thead><tr><th scope="col">操作</th><th scope="col">接通电源</th><th scope="col">使用电池</th></tr></thead>
+      <thead><tr><th scope="col">操作</th><th scope="col" class="plug">接通电源</th><th scope="col" class="battery">使用电池</th></tr></thead>
       <tbody>
         <tr id="display-row"><th scope="row"><button data-tool="display" title="调整关闭屏幕时间">关闭屏幕</button></th><td id="display-ac">—</td><td id="display-dc">—</td></tr>
         <tr id="sleep-row"><th scope="row"><button data-tool="sleep" title="调整进入睡眠时间">进入睡眠</button></th><td id="sleep-ac">—</td><td id="sleep-dc">—</td></tr>
       </tbody>
     </table>
     <div class="actions"><button id="activate" disabled>启用此计划</button><button data-tool="advanced">高级设置</button></div>
+    <section id="monitor" aria-label="实时硬件状态" hidden></section>
     <details><summary>计划管理与技术详情</summary><code id="guid">—</code>
       <div class="actions"><button data-tool="copy">复制为新计划</button><button data-tool="rename">重命名</button>
       <button data-tool="delete">删除计划</button><button data-tool="technical">技术详情</button></div>
@@ -79,5 +91,6 @@
 </template>
 <script src="management.js"></script>
 <script src="editor.js"></script>
+<script src="features.js"></script>
 <script src="app.js"></script>
 </html>

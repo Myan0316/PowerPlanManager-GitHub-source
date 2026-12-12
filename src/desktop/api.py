@@ -7,11 +7,12 @@ import winreg
 
 import webview
 
-from core import elevation, power_plans
+from core import app_settings, elevation, hardware, power_plans, processes
+from desktop.autoswitch import AutoSwitcher
 from desktop.operations import SYSTEM32, execute
 
 MUTATING_ACTIONS = {
-    "copy", "rename", "delete", "save", "reveal", "restoreVisibility",
+    "copy", "rename", "delete", "save", "reveal", "restoreVisibility", "createPreset",
 }
 
 
@@ -19,6 +20,62 @@ class PlanApi:
     def __init__(self):
         self._lock = threading.Lock()
         self._unknown_state = False
+        self._monitor = hardware.Monitor()
+        self._settings = app_settings.read_settings()
+        self._switcher = AutoSwitcher(guard=self._background_guard, notify=self._notify)
+        self._tray = None
+        self._closing = False
+
+    @contextmanager
+    def _background_guard(self):
+        acquired = self._lock.acquire(blocking=False)
+        try:
+            yield acquired and not self._unknown_state and not self._closing
+        finally:
+            if acquired:
+                self._lock.release()
+
+    def _notify(self, event):
+        if self._tray and not self._closing:
+            self._tray.post(event)
+
+    def _configure(self):
+        config = self._settings["AutoSwitch"]
+        self._switcher.configure(config)
+        if config["Enabled"]:
+            self._switcher.resume()
+            self._switcher.start()
+        else:
+            self._switcher.stop()
+
+    def _shutdown(self):
+        self._closing = True
+        self._switcher.stop()
+        self._monitor.close()
+
+    def behavior(self):
+        return {"settings": self._settings, "status": self._switcher.status(),
+                "apps": processes.desktop_apps()}
+
+    def save_behavior(self, settings):
+        with self._exclusive():
+            config = app_settings.validate_settings(settings)
+            auto = config["AutoSwitch"]
+            if auto["Enabled"]:
+                existing = {p["id"] for p in power_plans.list_plans()}
+                if auto["TargetPlan"] not in existing or (
+                        auto["Restore"] == "plan" and auto["RestorePlan"] not in existing):
+                    raise ValueError("所选计划已不存在，请刷新后重新选择。")
+            self._settings = app_settings.save_settings(config)
+            self._configure()
+            return self._settings
+
+    def hardware_status(self):
+        if not self._closing:
+            return self._monitor.sample()
+
+    def pause_hardware(self):
+        self._monitor.close()
 
     def _can_close(self):
         return not self._lock.locked()
@@ -70,7 +127,9 @@ class PlanApi:
         with self._exclusive():
             self._require_known_state()
             try:
-                return power_plans.activate(plan_id)
+                result = power_plans.activate(plan_id)
+                self._switcher.note_manual_switch(plan_id)
+                return result
             except Exception as error:
                 self._note_error(error)
                 raise
@@ -79,6 +138,7 @@ class PlanApi:
         allowed = {
             "copy", "rename", "delete", "snapshot", "save", "visibility",
             "reveal", "restoreVisibility", "appearance", "setAppearance",
+            "presets", "previewPreset", "createPreset", "diagnostics", "adminReport",
         }
         if action not in allowed:
             raise ValueError("未知操作")
@@ -86,9 +146,15 @@ class PlanApi:
             if action in MUTATING_ACTIONS:
                 self._require_known_state()
             try:
-                return execute(action, **values)
+                result = execute(action, **values)
+                if action == "createPreset":
+                    self._unknown_state = result["value"]["Unconfirmed"]
+                    if result["value"]["Activated"]:
+                        self._switcher.note_manual_switch(result["value"]["PlanId"])
+                return result
             except Exception as error:
-                self._note_error(error)
+                if action in MUTATING_ACTIONS:
+                    self._note_error(error)
                 raise
 
     def plan_file(self, action, plan_id):

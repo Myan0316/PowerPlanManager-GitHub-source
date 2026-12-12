@@ -1,0 +1,362 @@
+"""Process-triggered power plan auto-switch ("game mode auto gear").
+
+:class:`AutoSwitcher` is a small state machine driven by :meth:`tick`.  All
+side effects (process enumeration, reading/setting the active plan, user
+notifications, clock, operation lock) are injectable so the behaviour can be
+tested without touching the real system.
+
+Safety rules (REQUIREMENTS v0.5.0 F06 / section 2):
+
+* processes are only enumerated by name (Toolhelp snapshot); no handles are
+  opened on the target processes;
+* the default plan switch uses an unprivileged ``powercfg /setactive``; it
+  never elevates and therefore never shows a UAC prompt;
+* any failure to switch pauses the switcher (single notification, no retry
+  loop) until :meth:`resume` is called or the configuration is re-applied
+  with a fresh enable.
+"""
+
+import contextlib
+import logging
+import threading
+import time
+
+from core import app_settings, power_plans, system
+from core.validation import resolve_guid
+
+LOG = logging.getLogger(__name__)
+
+DENIED_MESSAGE = (
+    "当前系统策略或权限不允许以普通权限切换电源计划，自动切换已暂停。"
+    "为避免打断全屏操作，程序不会在后台请求管理员授权；"
+    "可在“自动切换”设置中手动恢复。"
+)
+
+
+class AutoSwitchDenied(RuntimeError):
+    """The unprivileged switch was refused or could not be confirmed."""
+
+
+def activate_unprivileged(plan_id):
+    """Set the active plan with plain user rights and confirm by read-back.
+
+    Never elevates.  Raises :class:`AutoSwitchDenied` when Windows refuses
+    the change (access/policy) or the read-back does not match; other
+    failures propagate unchanged.
+    """
+    guid = resolve_guid(plan_id)
+    try:
+        system.powercfg("/setactive", guid)
+    except system.PowerCfgError as error:
+        if error.access_denied or error.policy_denied:
+            raise AutoSwitchDenied(DENIED_MESSAGE) from error
+        raise
+    actual = power_plans.get_active_plan_id()
+    if actual != guid:
+        raise AutoSwitchDenied(
+            "系统未确认电源计划切换结果（可能受策略限制），自动切换已暂停。"
+            "程序不会在后台请求管理员授权；可在“自动切换”设置中手动恢复。"
+        )
+
+
+@contextlib.contextmanager
+def _always_free():
+    yield True
+
+
+class AutoSwitcher:
+    def __init__(self, *, list_processes=None, get_active=None, set_active=None,
+                 notify=None, clock=None, guard=None):
+        if list_processes is None:
+            from core import processes
+            list_processes = processes.process_names
+        self._list_processes = list_processes
+        self._get_active = get_active or power_plans.get_active_plan_id
+        self._set_active = set_active or activate_unprivileged
+        self._notify = notify
+        self._clock = clock or time.monotonic
+        self._guard = guard or _always_free
+        self._config = dict(app_settings.DEFAULT_AUTOSWITCH)
+        self._lock = threading.RLock()       # protects state fields
+        self._tick_lock = threading.Lock()   # serialises evaluations
+        self._stop = threading.Event()
+        self._thread = None
+        self._paused = False
+        self._reset_round()
+
+    # ------------------------------------------------------------------ state
+    def _reset_round(self):
+        self._engaged = False
+        self._process = None
+        self._previous = None
+        self._set_plan = None
+        self._overridden = False
+        self._cooldown_until = None
+
+    def _emit(self, event):
+        if self._notify is None:
+            return
+        try:
+            self._notify(dict(event))
+        except Exception:  # a broken UI callback must not stop the switcher
+            LOG.exception("auto-switch notify callback failed")
+
+    def _pause(self, error):
+        if isinstance(error, AutoSwitchDenied):
+            message = str(error)
+        else:
+            message = f"自动切换电源计划失败，已暂停自动挡（不会自动重试）：{error}"
+        with self._lock:
+            already = self._paused
+            self._paused = True
+            self._reset_round()
+        if not already:
+            self._emit({"type": "paused", "message": message})
+
+    # -------------------------------------------------------------- public API
+    def configure(self, auto_settings, *, restore_on_disable=False):
+        """Apply validated settings.
+
+        Disabling while engaged ends the round WITHOUT switching back by
+        default (the user may be mid-game; no surprise plan changes).  Pass
+        ``restore_on_disable=True`` to restore immediately according to the
+        restore policy (only if the user has not overridden this round).
+        Re-enabling (False -> True) clears a previous pause.
+        """
+        config = app_settings.validate_autoswitch(auto_settings)
+        with self._lock:
+            was_enabled = self._config["Enabled"]
+            self._config = config
+            engaged = self._engaged
+            if config["Enabled"] and not was_enabled:
+                self._paused = False
+        if not config["Enabled"] and engaged:
+            self.release(restore=restore_on_disable, reason="disabled")
+
+    def release(self, *, restore=False, reason="released"):
+        """End the current round now; optionally restore per policy."""
+        with self._tick_lock:
+            with self._lock:
+                if not self._engaged:
+                    return
+                overridden = self._overridden
+                restore_plan = self._restore_target()
+                set_plan = self._set_plan
+                self._reset_round()
+            switched = False
+            if restore and not overridden and restore_plan:
+                try:
+                    current = self._get_active()
+                    if current == set_plan and restore_plan != current:
+                        self._set_active(restore_plan)
+                        switched = True
+                except Exception as error:
+                    self._pause(error)
+                    return
+            if switched:
+                self._emit({"type": "restored", "plan": restore_plan, "switched": True,
+                            "message": "自动切换已关闭，已恢复原电源计划。"})
+            else:
+                self._emit({"type": "released", "reason": reason,
+                            "message": "自动切换本轮已结束，未更改当前电源计划。"})
+
+    def resume(self):
+        with self._lock:
+            self._paused = False
+
+    def note_manual_switch(self, plan_id):
+        """Called by the GUI/tray after the user switches plans manually."""
+        try:
+            plan = resolve_guid(plan_id)
+        except ValueError:
+            plan = None
+        with self._lock:
+            if not self._engaged or self._overridden or plan == self._set_plan:
+                return
+            self._overridden = True
+            process = self._process
+        self._emit({"type": "override", "plan": plan, "process": process,
+                    "message": "检测到手动切换计划，本轮自动切换将尊重你的选择，结束后不再回切。"})
+
+    def status(self):
+        with self._lock:
+            remaining = 0.0
+            if self._cooldown_until is not None:
+                remaining = max(0.0, self._cooldown_until - self._clock())
+            return {
+                "enabled": bool(self._config["Enabled"]),
+                "paused": self._paused,
+                "engaged": self._engaged,
+                "process": self._process,
+                "previous": self._previous,
+                "overridden": self._overridden,
+                "cooldownRemaining": round(remaining, 1),
+            }
+
+    # ---------------------------------------------------------------- engine
+    def _restore_target(self):
+        if self._config["Restore"] == "plan":
+            return self._config["RestorePlan"]
+        return self._previous
+
+    def tick(self):
+        """Run one evaluation; never raises."""
+        try:
+            with self._tick_lock:
+                with self._lock:
+                    if not self._config["Enabled"] or self._paused:
+                        return
+                with self._guard() as acquired:
+                    if not acquired:
+                        return
+                    self._evaluate()
+        except Exception:
+            LOG.exception("auto-switch tick failed")
+
+    def _evaluate(self):
+        with self._lock:
+            config = dict(self._config)
+        watched = set(config["Processes"])
+        try:
+            running = {name.lower() for name in self._list_processes()}
+        except Exception:
+            LOG.exception("process enumeration failed")
+            return
+        matched = sorted(watched & running)
+        now = self._clock()
+
+        with self._lock:
+            engaged = self._engaged
+        if not engaged:
+            if matched:
+                self._engage(matched[0], config["TargetPlan"])
+            return
+
+        # Engaged: detect manual override (another plan became active).
+        with self._lock:
+            check = not self._overridden
+            set_plan = self._set_plan
+        current = None
+        if check:
+            try:
+                current = self._get_active()
+            except Exception:
+                LOG.exception("reading the active plan failed")
+            if current is not None and current != set_plan:
+                with self._lock:
+                    self._overridden = True
+                    process = self._process
+                self._emit({"type": "override", "plan": current, "process": process,
+                            "message": "检测到手动切换计划，本轮自动切换将尊重你的选择，结束后不再回切。"})
+
+        if matched:
+            with self._lock:
+                self._cooldown_until = None
+                self._process = matched[0]
+            return
+        with self._lock:
+            if self._cooldown_until is None:
+                self._cooldown_until = now + config["CooldownSeconds"]
+                process = self._process
+                start_cooldown = True
+            else:
+                start_cooldown = False
+            due = now >= self._cooldown_until
+        if start_cooldown and not self._overridden:
+            self._emit({"type": "cooldown", "process": process,
+                        "seconds": config["CooldownSeconds"],
+                        "message": "触发进程已退出，冷却确认后将回切电源计划。"})
+        if due:
+            self._finish()
+
+    def _engage(self, process, target):
+        try:
+            previous = self._get_active()
+        except Exception:
+            LOG.exception("reading the active plan failed")
+            return
+        switched = False
+        if previous != target:
+            try:
+                self._set_active(target)
+            except Exception as error:
+                self._pause(error)
+                return
+            switched = True
+        with self._lock:
+            self._engaged = True
+            self._process = process
+            self._previous = previous
+            self._set_plan = target
+            self._overridden = False
+            self._cooldown_until = None
+        self._emit({"type": "engaged", "process": process, "plan": target,
+                    "previous": previous, "switched": switched,
+                    "message": f"检测到 {process}，已自动切换到目标电源计划。"})
+
+    def _finish(self):
+        with self._lock:
+            overridden = self._overridden
+            restore_plan = self._restore_target()
+            set_plan = self._set_plan
+            process = self._process
+        if overridden:
+            with self._lock:
+                self._reset_round()
+            self._emit({"type": "released", "reason": "override", "process": process,
+                        "message": "触发进程已退出；本轮已手动切换过计划，未自动回切。"})
+            return
+        switched = False
+        if restore_plan:
+            try:
+                current = self._get_active()
+            except Exception:
+                LOG.exception("reading the active plan failed")
+                return  # try again next tick; nothing was changed
+            if current != set_plan:
+                # Changed behind our back between ticks: respect it.
+                with self._lock:
+                    self._reset_round()
+                self._emit({"type": "released", "reason": "override", "process": process,
+                            "message": "触发进程已退出；当前计划已被手动更改，未自动回切。"})
+                return
+            if restore_plan != current:
+                try:
+                    self._set_active(restore_plan)
+                except Exception as error:
+                    self._pause(error)
+                    return
+                switched = True
+        with self._lock:
+            self._reset_round()
+        self._emit({"type": "restored", "plan": restore_plan, "process": process,
+                    "switched": switched,
+                    "message": "触发进程已全部退出，已恢复电源计划。"})
+
+    # ---------------------------------------------------------------- thread
+    def start(self):
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(
+                target=self._run, name="AutoSwitcher", daemon=True)
+            self._thread.start()
+
+    def _run(self):
+        while not self._stop.is_set():
+            self.tick()
+            with self._lock:
+                interval = self._config["IntervalSeconds"]
+            if self._stop.wait(interval):
+                break
+
+    def stop(self, timeout=20.0):
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
+        self._thread = None
+
+
+__all__ = ["AutoSwitcher", "AutoSwitchDenied", "activate_unprivileged", "DENIED_MESSAGE"]

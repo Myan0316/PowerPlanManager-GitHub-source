@@ -15,7 +15,8 @@ PUBLIC_ROOT = ('LICENSE', '.gitignore', '.gitattributes', '.editorconfig',
                'docs/RELEASE_NOTES_v0.3.1.md', 'docs/RELEASE_NOTES_v0.3.2.md',
                f'docs/RELEASE_NOTES_v{VERSION}.md',
                'docs/REQUIREMENTS_v0.4.0_GA.md',
-               'docs/REQUIREMENTS_v0.5.0.md')
+               'docs/REQUIREMENTS_v0.5.0.md',
+               'docs/REQUIREMENTS_v0.5.0-rc2.md')
 SOURCE_EXTENSIONS = {'.ps1', '.cs', '.cmd', '.py', '.html', '.css', '.js', '.mjs', '.cjs'}
 
 
@@ -30,7 +31,8 @@ def source_snapshot():
 
 
 def write_version_resource(path, version, product, title):
-    number = tuple(int(part) for part in version.split('.')) + (0,)
+    base, _, candidate = version.partition('-rc')
+    number = tuple(int(part) for part in base.split('.')) + (int(candidate or 0),)
     strings = {'CompanyName': 'PowerPlanManager contributors', 'FileDescription': title,
                'FileVersion': version, 'InternalName': product,
                'OriginalFilename': product + '.exe', 'ProductName': title,
@@ -38,7 +40,7 @@ def write_version_resource(path, version, product, title):
     items = ',\n'.join(f'StringStruct({key!r}, {value!r})' for key, value in strings.items())
     path.write_text(f'''VSVersionInfo(
   ffi=FixedFileInfo(filevers={number!r}, prodvers={number!r}, mask=0x3f,
-                   flags=0, OS=0x40004, fileType=0x1, subtype=0, date=(0, 0)),
+                   flags={2 if candidate else 0}, OS=0x40004, fileType=0x1, subtype=0, date=(0, 0)),
   kids=[StringFileInfo([StringTable('040904B0', [{items}])]),
         VarFileInfo([VarStruct('Translation', [1033, 1200])])])
 ''', encoding='utf-8')

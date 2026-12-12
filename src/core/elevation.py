@@ -92,6 +92,12 @@ REQUIRED_FIELDS = {
     "export": {"plan_id"},
     "save": {"plan_id", "group_id", "setting_id"},
     "visibility": {"group_id", "setting_id"},
+    # v0.5.0 F01: one session duplicates the bound base plan into the bound
+    # new GUID, names it, batch-writes settings of that new plan only and may
+    # activate it.  Every setting write is still re-validated by the helper.
+    "preset": {"plan_id", "new_id", "name"},
+    # Read-only wake timers and sleep requests.
+    "diagnostics": set(),
 }
 ALLOWED_OPERATIONS = frozenset(REQUIRED_FIELDS)
 
@@ -236,6 +242,8 @@ class SessionConfig:
                 raise ElevationValidationError("授权会话中的设置 GUID 无效。")
         if self.name is not None:
             validate_plan_name(self.name)
+        if self.operation == "preset" and self.plan_id.lower() == self.new_id.lower():
+            raise ElevationValidationError("预设必须创建独立计划。")
         if self.staging_id is not None and not re.fullmatch(
                 STAGING_ID, self.staging_id):
             raise ElevationValidationError("授权暂存标识无效。")

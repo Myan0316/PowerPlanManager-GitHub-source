@@ -87,6 +87,9 @@ class WriteSession:
         if self._broken is not None:
             raise self._broken
         try:
+            # Once authorised, finish the batch through the same bound helper.
+            if self.config.operation == "preset" and self._client is not None:
+                return self._client.request(command, payload)
             return self._local(command, payload)
         except elevation.PrimitiveDenied as error:
             if error.code != "access_denied" or self.elevated:
@@ -165,6 +168,20 @@ class WriteSession:
             "PlanId": self.config.plan_id,
             "GroupId": self.config.group_id,
             "SettingId": self.config.setting_id,
+            "Side": side,
+            "Value": int(value),
+            "ExpectedAc": int(expected_ac),
+            "ExpectedDc": int(expected_dc),
+        })
+
+    def set_plan_value(self, plan_id: str, group_id: str, setting_id: str,
+                       side: str, value: int, expected_ac: int,
+                       expected_dc: int) -> dict[str, Any]:
+        """Preset sessions write arbitrary settings of their bound new plan."""
+        return self.request("setvalue", {
+            "PlanId": plan_id,
+            "GroupId": group_id,
+            "SettingId": setting_id,
             "Side": side,
             "Value": int(value),
             "ExpectedAc": int(expected_ac),

@@ -335,6 +335,13 @@ function openEditor(plan, target) {
       el("panel-message").textContent = message;
       el("close-panel").textContent = "关闭";
       el("visibility").focus();
+      // BUG-026: visibility changes alter which settings /query returns, so
+      // re-read the snapshot on return. Drafts live in this closure and the
+      // draft map is never cleared by load(), so unsaved edits survive.
+      runAction(async () => {
+        const notice = await load(false);
+        return notice || "已按最新隐藏属性刷新设置列表，未保存的草稿已保留。";
+      });
     };
     openVisibility(plan);
     el("close-panel").textContent = "返回编辑";

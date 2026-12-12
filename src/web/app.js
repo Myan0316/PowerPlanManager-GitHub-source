@@ -4,6 +4,105 @@ let selected;
 let busy = false;
 let api;
 
+const standardPlans = {
+  "381b4222-f694-41f0-9685-ff5bb260df2e": {name: "平衡", art: "balanced"},
+  "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c": {name: "高性能", art: "performance"},
+  "a1841308-3541-4fab-bc81-f71556f20b4a": {name: "节能", art: "saver"}
+};
+
+// All three illustrations share the same 1000 × 300 drawing area.
+function paint(ctx, path, colors, {axis = [0, 0, 1000, 0], edge = false} = {}) {
+  const fill = ctx.createLinearGradient(...axis);
+  colors.forEach((color, index) => fill.addColorStop(index / (colors.length - 1), color));
+  const shape = new Path2D(path);
+  ctx.fillStyle = fill;
+  ctx.fill(shape);
+  if (edge) {
+    ctx.strokeStyle = "rgba(255,255,255,.4)";
+    ctx.lineWidth = 2;
+    ctx.stroke(shape);
+  }
+}
+
+function drawBalanced(ctx) {
+  paint(ctx, "M0 210 C260 400 360 14 570 130 S850 300 1020 6 " +
+    "L1020 160 C782 382 728 227 560 194 S240 374 0 219Z",
+    ["#51d3ff00", "#41c6f49e", "#46defbcc", "#458bfe"], {edge: true});
+  paint(ctx, "M0 244 C306 41 373 392 614 143 S868 27 1020 91 " +
+    "L1020 235 C812 241 775 102 603 214 S297 106 0 284Z",
+    ["#5d8bff00", "#52a3fbbb", "#2063ffdf", "#8871fce0"], {edge: true});
+  paint(ctx, "M0 244 C306 41 373 392 614 143 S868 27 1020 91 " +
+    "L1020 175 C848 178 814 -16 611 166 S306 55 0 244Z",
+    ["#e7fbff00", "#bbeaff5e", "#78d6ff80", "#f9eeff99"], {edge: true});
+}
+
+function drawPerformance(ctx) {
+  // Light trails taper behind a folded lightning bolt.
+  paint(ctx, "M20 290 L1000 10 V165 L280 310Z", ["#ff713500", "#ff773644", "#ff34598a"]);
+  paint(ctx, "M60 300 L546 142 L485 212 L940 67 L760 191 L314 300Z",
+    ["#ff8c2000", "#ff664ed9", "#ff3266"]);
+  paint(ctx, "M185 310 L1000 72 V116 L540 272 L604 204Z",
+    ["#ff982700", "#ffb439", "#ff512c"]);
+  paint(ctx, "M395 310 L1000 152 V201Z", ["#ff834400", "#f9386355", "#ff4d40dd"]);
+  for (const [x, y, length, thickness] of [
+    [90, 198, 420, 4], [318, 153, 313, 10], [128, 263, 388, 5],
+    [643, 94, 372, 16], [793, 75, 208, 5], [492, 263, 510, 6], [740, 261, 312, 5]
+  ]) {
+    const end = x + length;
+    const top = y - length * .255;
+    paint(ctx, `M${x} ${y} L${end} ${top} l${-thickness} ${thickness}Z`,
+      ["#ff963700", "#ff9d36", "#ffeb9a"], {axis: [x, y, end, top]});
+  }
+  ctx.save();
+  ctx.shadowColor = "#f9532ab0";
+  ctx.shadowBlur = 22;
+  paint(ctx, "M710 19 L814 19 L705 125 L797 111 L578 287 L658 169 L566 187Z",
+    ["#fff6a2", "#ffbe30", "#ff571e"], {axis: [700, 20, 700, 275], edge: true});
+  ctx.restore();
+  paint(ctx, "M566 187 L705 125 L797 111 L658 169Z", ["#fffadb", "#ffd962"],
+    {axis: [566, 187, 797, 111]});
+}
+
+function drawSaver(ctx) {
+  // Translucent hills behind a sprig, with separate lit and shaded leaf faces.
+  paint(ctx, "M0 234 Q227 93 465 204 T1000 69 V300 H0Z",
+    ["#75ce9e00", "#46cdb260", "#1cbbba98"]);
+  paint(ctx, "M0 300 Q236 151 463 264 C711 345 819 114 1000 157 V300Z",
+    ["#11bca000", "#26b98fc9", "#078f89"]);
+  paint(ctx, "M410 300 Q758 106 1000 268 V300Z",
+    ["#8fe23e00", "#94db51bd", "#26b983"]);
+
+  ctx.save();
+  ctx.translate(650, 258);
+  ctx.rotate(-.12);
+  paint(ctx, "M0 0 C-40 -134 74 -206 267 -193 C202 -138 238 18 0 0Z",
+    ["#068b74", "#36c97d", "#cafa65"], {axis: [0, 0, 267, -193], edge: true});
+  paint(ctx, "M0 0 Q62 -124 267 -193 C202 -138 238 18 0 0Z",
+    ["#007959", "#14b684", "#90df4a"], {axis: [0, 0, 267, -193]});
+  paint(ctx, "M-5 -12 C-54 -161 -162 -133 -251 -164 C-201 -51 -167 16 -5 -12Z",
+    ["#a7ee67", "#19bf85", "#078873"], {axis: [-251, -164, -5, -12], edge: true});
+  paint(ctx, "M-5 -12 Q-89 -92 -251 -164 C-201 -51 -167 16 -5 -12Z",
+    ["#c5f977", "#59d477", "#1aaf73"], {axis: [-251, -164, -5, -12]});
+  ctx.strokeStyle = "#dcffc6d9";
+  ctx.lineWidth = 4;
+  ctx.lineCap = "round";
+  ctx.stroke(new Path2D("M-11 49 Q-4 -92 191 -161 M-3 8 Q-55 -70 -172 -124"));
+  ctx.restore();
+}
+
+function renderArtwork(plan) {
+  const canvas = el("wave");
+  const art = standardPlans[plan?.id]?.art ?? "balanced";
+  if (!canvas || canvas.dataset.art === art) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (art === "performance") drawPerformance(ctx);
+  else if (art === "saver") drawSaver(ctx);
+  else drawBalanced(ctx);
+  canvas.dataset.art = art;
+}
+
 function duration(seconds) {
   if (seconds == null) return "无法读取";
   if (seconds === 0) return "从不";
@@ -19,10 +118,12 @@ function duration(seconds) {
 function render() {
   const plan = plans.find(item => item.id === selected);
   const active = plans.find(item => item.active);
+  renderArtwork(plan);
   el("active-plan").textContent = active?.name ?? "无法确认";
   el("plans").replaceChildren(...plans.map(item => {
     const button = document.createElement("button");
     button.textContent = item.name;
+    button.dataset.art = standardPlans[item.id]?.art ?? "custom";
     button.disabled = busy;
     button.setAttribute("aria-pressed", String(item.id === selected));
     button.setAttribute("aria-label", item.name + (item.active ? "，当前启用" : "") +
@@ -41,6 +142,8 @@ function render() {
     return button;
   }));
   el("name").textContent = plan?.name ?? "等待计划列表";
+  el("name").dataset.long = String((plan?.name.length ?? 0) > 7);
+  el("state").dataset.active = String(!!plan?.active);
   el("guid").textContent = plan?.id ?? "—";
   for (const setting of ["display", "sleep"]) {
     const values = plan?.timeouts[setting];
@@ -81,17 +184,14 @@ async function connect() {
   api = window.pywebview.api;
   el("source").textContent = "本机";
   await loadTheme();
-  update();
+  await update();
+  if (api.hardware_status) startMonitor();
 }
 window.addEventListener("pywebviewready", connect, {once: true});
 if (window.pywebview?.api) {
   connect();
 } else if (location.protocol === "file:") {
-  const demo = [
-    ["381b4222-f694-41f0-9685-ff5bb260df2e", "平衡"],
-    ["8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c", "高性能"],
-    ["a1841308-3541-4fab-bc81-f71556f20b4a", "节能"]
-  ].map(([id, name], i) => ({
+  const demo = Object.entries(standardPlans).map(([id, {name}], i) => ({
     id, name, active: i === 0,
     timeouts: {
       display: {ac: [600, 1200, 300][i], dc: [300, 600, 120][i]},
@@ -103,6 +203,7 @@ if (window.pywebview?.api) {
     activate: id => demo.map(p => { p.active = p.id === id; return p; })
   };
   el("source").textContent = "模拟预览";
+  document.documentElement.dataset.dark = modeQuery.matches;
   update();
 } else {
   render();

@@ -3,20 +3,28 @@ from pathlib import Path
 import webview
 
 from desktop.api import PlanApi
+from desktop.tray import Tray
 from core.version import TITLE
 
 
-def create_main_window(*, hidden=False):
+def create_main_window(*, hidden=False, api=None):
     page = Path(__file__).resolve().parents[1] / "web" / "index.html"
-    api = PlanApi()
+    api = api or PlanApi()
     window = webview.create_window(
         TITLE, str(page), js_api=api,
-        width=940, height=620, min_size=(420, 460), background_color="#f5f6f2", hidden=hidden,
+        width=940, height=620, min_size=(420, 460), background_color="#f4f6fa", hidden=hidden,
     )
     window.events.closing += api._can_close
+    if not hidden:
+        api._tray = Tray(window, api)
+        window.events.loaded += api._tray.start
     return window
 
 
 def run():
-    create_main_window()
-    webview.start(gui="edgechromium", localization={"global.quitConfirmation": "放弃未保存的设置并退出？"})
+    api = PlanApi()
+    create_main_window(api=api)
+    try:
+        webview.start(gui="edgechromium", localization={"global.quitConfirmation": "有未保存的设置，确认关闭窗口？"})
+    finally:
+        api._shutdown()

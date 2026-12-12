@@ -9,6 +9,7 @@ system state; frontend input is never trusted.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -31,6 +32,8 @@ ALLOWED_COMMANDS = {
     "export": frozenset({"export"}),
     "save": frozenset({"setvalue", "setactive"}),
     "visibility": frozenset({"visibility"}),
+    "preset": frozenset({"duplicate", "changename", "setvalue", "setactive"}),
+    "diagnostics": frozenset({"requests", "waketimers"}),
 }
 STAGING_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 UINT32_MAX = 0xFFFFFFFF
@@ -294,11 +297,15 @@ def _normalize(session: elevation.SessionConfig, command: str,
         if plan_id != session.plan_id:
             raise elevation.PrimitiveDenied("授权导出计划不一致。", code="validation")
         return {"PlanId": plan_id}
+    if command in ("requests", "waketimers"):
+        _validate_payload(payload, set())
+        return {}
     if command == "setactive":
         _validate_payload(payload, {"PlanId", "ExpectedActive"})
         plan_id = _guid(payload, "PlanId")
         expected = _guid(payload, "ExpectedActive")
-        if plan_id != session.plan_id:
+        bound = session.new_id if session.operation == "preset" else session.plan_id
+        if plan_id != bound:
             raise elevation.PrimitiveDenied(
                 "授权会话与活动计划绑定不一致。", code="validation"
             )
@@ -321,7 +328,7 @@ def _normalize(session: elevation.SessionConfig, command: str,
             raise elevation.PrimitiveDenied(
                 "授权会话与目标名称绑定不一致。", code="validation"
             )
-        if session.operation == "copy":
+        if session.operation in ("copy", "preset"):
             if plan_id != session.new_id:
                 raise elevation.PrimitiveDenied(
                     "授权会话不允许改名其他计划。", code="validation"
@@ -372,7 +379,14 @@ def _normalize(session: elevation.SessionConfig, command: str,
             raise elevation.PrimitiveDenied(
                 "授权设置侧必须是 Ac 或 Dc。", code="validation"
             )
-        if (plan_id != session.plan_id or group_id != session.group_id
+        if session.operation == "preset":
+            # A preset session may write any setting, but only of the new
+            # plan it created; values are re-validated against fresh metadata.
+            if plan_id != session.new_id:
+                raise elevation.PrimitiveDenied(
+                    "授权会话只允许写入新建的预设计划。", code="validation"
+                )
+        elif (plan_id != session.plan_id or group_id != session.group_id
                 or setting_id != session.setting_id):
             raise elevation.PrimitiveDenied(
                 "授权会话与设置绑定不一致。", code="validation"
@@ -508,6 +522,17 @@ def _execute(session: elevation.SessionConfig, command: str,
         from core.backup_export import export_data
         _current_plan(values["PlanId"])
         return export_data(values["PlanId"])
+
+    if command in ("requests", "waketimers"):
+        try:
+            output = system.powercfg("/" + command)
+        except system.PowerCfgError as error:
+            code = "access_denied" if error.access_denied else "command_failed"
+            raise elevation.PrimitiveDenied(str(error), code=code) from error
+        result = {"Output": output}
+        while len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > elevation.MAX_MESSAGE - 2048:
+            result["Output"] = result["Output"][:len(result["Output"]) // 2] + "\n（输出过长，已截断）"
+        return result
 
     if command == "setactive":
         plan_id = values["PlanId"]
@@ -744,6 +769,9 @@ def assert_unchanged(session: elevation.SessionConfig, command: str,
             state = _read_attribute(values["GroupId"], values["SettingId"])
             target = state.get("Value") == values["TargetValue"]
             unchanged = state.get("Value") == values["ExpectedValue"]
+        elif command in ("requests", "waketimers"):
+            # Read-only query: nothing can have changed.
+            unchanged = True
         else:
             raise elevation.PrimitiveDenied(
                 "授权命令不在白名单中。", code="validation"

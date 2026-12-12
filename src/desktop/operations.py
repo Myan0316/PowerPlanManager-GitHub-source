@@ -3,7 +3,7 @@
 import os
 from pathlib import Path
 
-from core import appearance, plans, settings, visibility
+from core import appearance, diagnostics, plans, power_plans, presets, settings, visibility
 from core.version import VERSION
 
 SYSTEM32 = Path(os.environ["SystemRoot"]) / "System32"
@@ -53,7 +53,21 @@ def execute(action, **values):
     never leak into a later result.
     """
     backup = None
-    if action == "copy":
+    if action == "presets":
+        result = presets.list_presets()
+        available = power_plans.list_plans()
+        for preset in result:
+            preset["BaseId"] = presets.default_base(available, preset["Id"])
+    elif action == "previewPreset":
+        result = presets.preview(_required(values, "preset"), _required(values, "id"))
+    elif action == "createPreset":
+        result = presets.create(_required(values, "id"), _required(values, "name"),
+                                _required(values, "items"), _boolean(values, "activate"))
+    elif action == "diagnostics":
+        result = {key: diagnostics.query(key) for key in diagnostics.REPORTS}
+    elif action == "adminReport":
+        result = diagnostics.query(_required(values, "command"), authorize=True)
+    elif action == "copy":
         result = _legacy_plan(
             plans.copy_plan(_required(values, "id"), _required(values, "name"))
         )

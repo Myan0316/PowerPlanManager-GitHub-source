@@ -31,7 +31,9 @@ async function loadTheme() {
       applyTheme();
     };
     await refreshAccent();
-    setInterval(() => refreshAccent().catch(() => {}), 3000);
+    setInterval(() => {
+      if (!document.hidden && window.desktopVisible !== false) refreshAccent().catch(() => {});
+    }, 3000);
     applyTheme();
   } catch (error) { el("message").textContent = error.message; }
 }
@@ -136,6 +138,10 @@ async function planFile(action) {
 async function tool(action) {
   const plan = plans.find(p => p.id === selected);
   if (action === "appearance") return appearancePanel();
+  if (action === "preset") return presetPanel();
+  if (action === "compare") return comparePanel();
+  if (action === "diagnostics") return diagnosticsPanel();
+  if (action === "behavior") return behaviorPanel();
   if (action === "files") {
     const body = openPanel("备份与恢复");
     const path = document.createElement("p");
@@ -180,7 +186,9 @@ function updateTools(plan) {
     const action = button.dataset.tool;
     const missingCommon = ["display", "sleep"].includes(action) &&
       (plan?.timeouts[action]?.ac == null && plan?.timeouts[action]?.dc == null);
-    button.disabled = missingCommon || !api?.operation || busy || (!plan && !["files","appearance"].includes(action))
+    button.disabled = missingCommon || !api?.operation || busy ||
+      (!plan && !["files","appearance","diagnostics","behavior"].includes(action))
+      || (action === "compare" && plans.length < 2)
       || (action === "delete" && (plan?.active || plans.length <= 1));
     if (!api?.operation) button.title = "请打开桌面版使用此功能";
     else button.removeAttribute("title");
