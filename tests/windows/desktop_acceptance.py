@@ -536,6 +536,86 @@ class DesktopUI:
                 result[pattern] = {"provider_error": type(error).__name__}
         return result
 
+    def notification_owner_diagnostic(self, root):
+        """Read an observed shell window's owner token without changing it.
+
+        HWND ownership: https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getwindowthreadprocessid
+        Token query: https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocesstoken
+        """
+        record = {"status": "NOT_OBSERVED", "proves_shell_registration": False}
+        process = None
+        try:
+            info = root.element_info
+            if info.class_name not in TRAY_CLASSES or not info.handle:
+                raise native.Blocked("No observed shell HWND is available.")
+            record["container"] = info.class_name
+            hwnd = info.handle
+            owner = native.DWORD()
+            thread = self.win.user.GetWindowThreadProcessId(hwnd, C.byref(owner))
+            if not thread or not owner.value or not self.child.process:
+                raise native.Blocked("Shell or retained application identity is unavailable.")
+            # No VM read, termination, token adjustment, or ACL rights.
+            process = self.win.check(self.win.kernel.OpenProcess(
+                0x1000 | 0x00100000, False, owner.value), "OpenProcess(shell owner query)")
+            created = self.win.creation_time(process)
+            record.update(owner_pid=int(owner.value), owner_created=created, identity_checks={})
+
+            def verify(stage):
+                current_owner = native.DWORD()
+                current_thread = self.win.user.GetWindowThreadProcessId(hwnd, C.byref(current_owner))
+                checks = {
+                    "window_owner_unchanged": current_thread == thread and current_owner.value == owner.value,
+                    "owner_process_live": self.win.kernel.WaitForSingleObject(process, 0) == native.WAIT_TIMEOUT,
+                    "owner_creation_unchanged": self.win.creation_time(process) == created,
+                    "application_process_live": not self.child.exited(),
+                    "application_creation_unchanged": self.win.creation_time(
+                        self.child.process) == self.child.record["created"],
+                    "application_still_in_job": self.child.pid in self.child.pids(),
+                }
+                record["identity_checks"][stage] = checks
+                if not all(checks.values()):
+                    raise native.Blocked("Observed shell/application identity changed during diagnosis.")
+
+            verify("before")
+            application = self.win.process_token(self.child.process)
+            shell = self.win.process_token(process)
+
+            def public(description):
+                integrity = description["integrity"]
+                if integrity not in {"Low", "Medium", "High"}:
+                    integrity = {"S-1-16-0": "Untrusted", "S-1-16-8448": "MediumPlus",
+                                 "S-1-16-16384": "System", "S-1-16-20480": "Protected"}.get(
+                                     integrity, "UNKNOWN")
+                return {"integrity": integrity, "elevated": bool(description["elevated"]),
+                        "elevation_type": int(description["elevation_type"]),
+                        "session_id": int(description["session_id"])}
+
+            length = native.DWORD(32768)
+            path = C.create_unicode_buffer(length.value)
+            self.win.check(self.win.kernel.QueryFullProcessImageNameW(
+                process, 0, path, C.byref(length)), "QueryFullProcessImageNameW(shell owner)")
+            name = Path(path.value).name
+            image = {"is_explorer": name.casefold() == "explorer.exe"}
+            if image["is_explorer"]:
+                image["name"] = "explorer.exe"
+            else:
+                image.update(name_sha256=hashlib.sha256(name.encode("utf-8")).hexdigest(),
+                             name_length=len(name))
+            verify("after")
+            record.update(status="OBSERVED", image=image, shell_token=public(shell),
+                          application_token=public(application),
+                          same_account_as_application=shell["_user_sid"] == application["_user_sid"],
+                          same_session_as_application=shell["session_id"] == application["session_id"])
+        except Exception as error:
+            # Private paths/SIDs and arbitrary exception messages stay local.
+            record["error_type"] = type(error).__name__
+            code = getattr(error, "winerror", None) or getattr(error, "errno", None)
+            if isinstance(code, int):
+                record["error_code"] = code
+        finally:
+            self.win.close(process)
+        return record
+
     def notification_area_diagnostic(self, stage):
         """Describe only known shell containers; never collect other windows."""
         snapshots = self.record.setdefault("notification_area_diagnostics", [])
@@ -556,6 +636,11 @@ class DesktopUI:
                            root.element_info.class_name not in OVERFLOW_CLASSES)
             snapshot["known_container_count"] = len(roots)
             for root in roots:
+                owners = snapshot.setdefault("shell_owners", [])
+                if len(owners) < 8:
+                    owners.append(self.notification_owner_diagnostic(root))
+                else:
+                    snapshot["shell_owner_limit_reached"] = True
                 try:
                     nodes = [root, *root.descendants()]
                 except Exception as error:

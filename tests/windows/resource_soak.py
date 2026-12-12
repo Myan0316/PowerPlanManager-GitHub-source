@@ -295,12 +295,14 @@ class ResourceSampler:
                     self.errors.append(problem)
                     self.journal.write("measurement_error", **problem)
                     continue
+                identity_read_started = False
                 try:
                     belongs = BOOL()
                     self.api.check(self.api.kernel.IsProcessInJob(handle, self.child.job, C.byref(belongs)),
                                    "IsProcessInJob")
                     if not belongs.value or not self.api.alive(handle):
                         continue  # A stale PID can never grant sampling/cleanup authority.
+                    identity_read_started = True
                     timing = self.api.times(handle)
                     length, name = DWORD(32768), C.create_unicode_buffer(32768)
                     self.api.check(self.api.kernel.QueryFullProcessImageNameW(
@@ -317,10 +319,17 @@ class ResourceSampler:
                     handle = None
                     self.journal.write("process_observed", **public)
                 except OSError as error:
-                    if handle and not self.api.alive(handle):
+                    # Identity queries can fail while a verified Job member is
+                    # exiting, just before its retained handle becomes signaled.
+                    # Only that same handle's exit can explain the read failure.
+                    exit_state = (self.api.kernel.WaitForSingleObject(handle, 1000)
+                                  if handle and identity_read_started else None)
+                    if exit_state == WAIT_OBJECT_0:
                         self.journal.write("short_lived_process_not_pinned", pid=pid)
                     else:
                         problem = {"api": "pin process identity", "pid": pid, **error_details(error)}
+                        if exit_state is not None:
+                            problem["identity_exit_wait_result"] = int(exit_state)
                         self.errors.append(problem)
                         self.journal.write("measurement_error", **problem)
                 finally:
