@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from core import elevation, paths, power_plans, settings, system, visibility
+from core import elevation, paths, power_plans, process_job, settings, system, visibility
 from core.validation import resolve_guid, validate_plan_name
 
 ALLOWED_COMMANDS = {
@@ -151,6 +151,13 @@ def main(argv: list[str] | None = None) -> int:
     if not elevation.is_process_elevated():
         _error("拒绝执行：授权 helper 未以管理员权限运行。")
         return 4
+    try:
+        # Terminating a helper alone does not stop powercfg.exe. Establish the
+        # process-tree lifetime before the pipe can accept any write request.
+        process_job.contain_current_process()
+    except Exception as error:
+        _error(f"授权 helper 无法保护系统子命令，未执行写入：{error}")
+        return 3
     return serve(config, self_terminate_on_expiry=True)
 
 

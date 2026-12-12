@@ -325,34 +325,55 @@ function showHardware(data) {
 }
 
 let monitorTimer;
-let sampling = false;
+let monitorSession;
+let monitorStart;
+let monitorGeneration = 0;
+let monitorRunning;
+let samplingGeneration;
 function monitorVisible() {
   return window.desktopVisible !== false && !document.hidden && api?.hardware_status;
 }
 
-async function sampleHardware() {
-  if (sampling || !monitorVisible()) return;
-  sampling = true;
+async function sampleHardware(generation = monitorGeneration) {
+  if (monitorSession == null || generation !== monitorGeneration ||
+      samplingGeneration === generation || !monitorVisible()) return;
+  samplingGeneration = generation;
   try {
-    const data = await api.hardware_status();
-    if (data && monitorVisible()) showHardware(data);
+    const data = await api.hardware_status(generation, monitorSession);
+    if (data && generation === monitorGeneration && monitorVisible()) showHardware(data);
   } catch {
-    el("monitor").hidden = true;
+    if (generation === monitorGeneration && monitorVisible()) el("monitor").hidden = true;
   } finally {
-    sampling = false;
-    if (monitorVisible()) monitorTimer = setTimeout(sampleHardware, 1800);
+    if (samplingGeneration === generation) samplingGeneration = undefined;
+    if (generation === monitorGeneration && monitorVisible()) {
+      monitorTimer = setTimeout(() => sampleHardware(generation), 1800);
+    }
   }
 }
 
 function syncMonitor() {
+  if (monitorSession == null) return;
+  const visible = !!monitorVisible();
+  if (visible === monitorRunning) return;
+  monitorRunning = visible;
+  monitorGeneration++;
   clearTimeout(monitorTimer);
-  if (monitorVisible()) sampleHardware();
-  else api?.pause_hardware?.().catch(() => {});
+  if (visible) sampleHardware(monitorGeneration);
+  else api?.pause_hardware?.(monitorGeneration, monitorSession).catch(() => {});
 }
 
 function startMonitor() {
+  if (monitorStart) return monitorStart;
   document.addEventListener("visibilitychange", syncMonitor);
-  syncMonitor();
+  monitorStart = (async () => {
+    try {
+      monitorSession = await api.begin_hardware();
+      if (monitorSession != null) syncMonitor();
+    } catch {
+      el("monitor").hidden = true;
+    }
+  })();
+  return monitorStart;
 }
 
 window.desktopEvent = async event => {

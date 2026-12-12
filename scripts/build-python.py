@@ -46,7 +46,8 @@ def main():
     write_version_resource(work/'version.txt', VERSION, NAME, DISPLAY_NAME)
     if importlib.metadata.version('pyinstaller') != '6.22.0': raise SystemExit('Install requirements-build.txt first.')
     run(sys.executable,'-X','utf8','-m','unittest','discover','-s','tests/python','-p','test_*.py')
-    for test in ['t001-ui-flow.test.mjs','t003-elevation-ui.test.mjs']:
+    for test in ['t001-ui-flow.test.mjs','t003-elevation-ui.test.mjs',
+                 'monitor-lifecycle.test.mjs']:
         run('node',str(ROOT/'tests/web'/test))
     run(sys.executable,'-m','PyInstaller','--noconfirm','--onedir','--windowed','--noupx',
         '--name',NAME,'--icon',str(work/'app.ico'),'--version-file',str(work/'version.txt'),'--distpath',str(staging),'--workpath',str(work/'work'),'--specpath',str(work),

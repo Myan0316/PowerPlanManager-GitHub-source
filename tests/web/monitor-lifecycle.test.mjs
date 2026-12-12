@@ -1,0 +1,181 @@
+// Hardware visibility races with a simulated async bridge and deterministic timers.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import {fileURLToPath} from "node:url";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const source = fs.readFileSync(path.join(root, "src/web/features.js"), "utf8");
+const settle = async () => { await Promise.resolve(); await Promise.resolve(); };
+
+function fixture({session = 1, begin} = {}) {
+  const requests = [];
+  const pauses = [];
+  const draws = [];
+  const timers = new Map();
+  const monitor = {hidden: false};
+  let nextTimer = 0;
+  let sessions = 0;
+  const context = vm.createContext({
+    document: {hidden: false, addEventListener() {}},
+    el: () => monitor,
+    api: {
+      begin_hardware() { sessions++; return begin ? begin() : Promise.resolve(session); },
+      hardware_status(generation, currentSession) {
+        return new Promise((resolve, reject) => {
+          requests.push({generation, session: currentSession, resolve, reject});
+        });
+      },
+      pause_hardware(generation, currentSession) {
+        pauses.push({generation, session: currentSession});
+        return Promise.resolve();
+      }
+    },
+    setTimeout(callback, delay) {
+      const id = ++nextTimer;
+      timers.set(id, {callback, delay});
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); }
+  });
+  context.window = context;
+  vm.runInContext(source, context, {filename: "features.js"});
+  context.showHardware = data => { draws.push(data); monitor.hidden = false; };
+  const visible = value => {
+    context.document.hidden = !value;
+    context.syncMonitor();
+  };
+  return {context, requests, pauses, draws, timers, monitor, visible,
+    get sessions() { return sessions; },
+    runTimer() {
+      assert.equal(timers.size, 1);
+      const [id, timer] = [...timers][0];
+      timers.delete(id);
+      assert.equal(timer.delay, 1800);
+      timer.callback();
+    }};
+}
+
+const results = [];
+async function test(name, run) {
+  try {
+    await run();
+    results.push("PASS " + name);
+  } catch (error) {
+    results.push("FAIL " + name + "\n" + (error.stack || error));
+    process.exitCode = 1;
+  }
+}
+
+await test("one renderer handshake and one in-flight sample per visible generation", async () => {
+  const f = fixture();
+  await Promise.all([f.context.startMonitor(), f.context.startMonitor()]);
+  assert.equal(f.sessions, 1);
+  assert.equal(f.requests.length, 1);
+  f.context.syncMonitor();
+  f.context.sampleHardware();
+  assert.equal(f.requests.length, 1);
+  f.requests[0].resolve({sample: "first"});
+  await settle();
+  assert.equal(f.draws.length, 1);
+  f.runTimer();
+  assert.equal(f.requests.length, 2);
+  f.context.sampleHardware();
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.timers.size, 0);
+  f.requests[1].resolve({sample: "second"});
+  await settle();
+  assert.equal(f.timers.size, 1);
+});
+
+await test("a result arriving while hidden is discarded without restarting polling", async () => {
+  const f = fixture();
+  await f.context.startMonitor();
+  f.visible(false);
+  assert.deepEqual(f.pauses, [{generation: 2, session: 1}]);
+  f.requests[0].resolve({sample: "before-hide"});
+  await settle();
+  assert.equal(f.draws.length, 0);
+  assert.equal(f.timers.size, 0);
+});
+
+await test("restore immediately requests fresh data while the old sample is pending", async () => {
+  const f = fixture();
+  await f.context.startMonitor();
+  f.visible(false);
+  f.visible(true);
+  assert.deepEqual(f.requests.map(r => r.generation), [1, 3]);
+  f.requests[1].resolve({sample: "after-restore"});
+  await settle();
+  f.requests[0].resolve({sample: "before-hide"});
+  await settle();
+  assert.deepEqual(f.draws, [{sample: "after-restore"}]);
+  assert.equal(f.timers.size, 1);
+});
+
+await test("an old rejection cannot hide a fresh result or schedule another timer", async () => {
+  const f = fixture();
+  await f.context.startMonitor();
+  f.visible(false);
+  f.visible(true);
+  f.requests[1].resolve({sample: "after-restore"});
+  await settle();
+  f.requests[0].reject(new Error("old renderer request failed"));
+  await settle();
+  assert.equal(f.monitor.hidden, false);
+  assert.equal(f.timers.size, 1);
+});
+
+await test("a queued timer from before hiding cannot start another current sample", async () => {
+  const f = fixture();
+  await f.context.startMonitor();
+  f.requests[0].resolve({sample: "first"});
+  await settle();
+  const oldTimer = [...f.timers.values()][0].callback;
+  f.visible(false);
+  f.visible(true);
+  oldTimer();
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.timers.size, 0);
+});
+
+await test("native and document visibility events agree without duplicate transitions", async () => {
+  const f = fixture();
+  await f.context.startMonitor();
+  await f.context.desktopEvent({type: "visibility", visible: false});
+  f.visible(false);
+  f.visible(true);
+  assert.equal(f.pauses.length, 1);
+  assert.equal(f.requests.length, 1);
+  await f.context.desktopEvent({type: "visibility", visible: true});
+  assert.deepEqual(f.requests.map(r => r.generation), [1, 3]);
+});
+
+await test("a reloaded renderer negotiates a new session with its own generation", async () => {
+  const old = fixture({session: 7});
+  await old.context.startMonitor();
+  old.visible(false);
+  old.visible(true);
+  const fresh = fixture({session: 8});
+  await fresh.context.startMonitor();
+  assert.equal(fresh.requests[0].generation, 1);
+  assert.equal(fresh.requests[0].session, 8);
+});
+
+await test("visibility changes during the initial handshake are applied when it returns", async () => {
+  let ready;
+  const f = fixture({begin: () => new Promise(resolve => { ready = resolve; })});
+  const starting = f.context.startMonitor();
+  f.visible(false);
+  ready(12);
+  await starting;
+  assert.equal(f.requests.length, 0);
+  assert.deepEqual(f.pauses, [{generation: 1, session: 12}]);
+  f.visible(true);
+  assert.equal(f.requests[0].generation, 2);
+  assert.equal(f.requests[0].session, 12);
+});
+
+console.log(results.join("\n"));
+if (process.exitCode) console.error("\nHardware monitor lifecycle tests failed.");

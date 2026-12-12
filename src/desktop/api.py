@@ -23,6 +23,11 @@ class PlanApi:
         self._unknown_state = False
         self._pending_recovery = None
         self._monitor = hardware.Monitor()
+        self._monitor_lock = threading.Lock()
+        self._monitor_issued_session = 0
+        self._monitor_session = 0
+        self._monitor_generation = -1
+        self._monitor_paused = False
         self._settings = app_settings.read_settings()
         self._switcher = AutoSwitcher(guard=self._background_guard, notify=self._notify)
         self._tray = None
@@ -61,7 +66,9 @@ class PlanApi:
         with self._lock:
             self._closing = True
         self._switcher.stop()
-        self._monitor.close()
+        with self._monitor_lock:
+            self._monitor_paused = True
+            self._monitor.close()
 
     def behavior(self):
         return {"settings": self._settings, "status": self._switcher.status(),
@@ -80,12 +87,45 @@ class PlanApi:
             self._configure()
             return self._settings
 
-    def hardware_status(self):
-        if not self._closing:
+    def begin_hardware(self):
+        """Give a new renderer its own sequence without revoking the old one yet."""
+        with self._monitor_lock:
+            if self._closing:
+                return None
+            self._monitor_issued_session += 1
+            return self._monitor_issued_session
+
+    def _monitor_request(self, generation, session):
+        # Called only while holding the independent monitor lifecycle lock.
+        if any(type(value) is not int or value < 0 for value in (generation, session)):
+            raise ValueError("采样代次无效。")
+        if (self._closing or session < self._monitor_session
+                or session > self._monitor_issued_session):
+            return False
+        if session > self._monitor_session:
+            self._monitor_session = session
+            self._monitor_generation = -1
+            self._monitor_paused = False
+        return generation >= self._monitor_generation
+
+    def hardware_status(self, generation=0, session=0):
+        # This lock is independent of power writes. Check again after taking
+        # it: an older bridge request may arrive after hide or final shutdown.
+        with self._monitor_lock:
+            if (not self._monitor_request(generation, session)
+                    or (generation == self._monitor_generation and self._monitor_paused)):
+                return None
+            self._monitor_generation = generation
+            self._monitor_paused = False
             return self._monitor.sample()
 
-    def pause_hardware(self):
-        self._monitor.close()
+    def pause_hardware(self, generation=0, session=0):
+        with self._monitor_lock:
+            if not self._monitor_request(generation, session):
+                return
+            self._monitor_generation = generation
+            self._monitor_paused = True
+            self._monitor.close()
 
     def _can_close(self):
         return not self._lock.locked()

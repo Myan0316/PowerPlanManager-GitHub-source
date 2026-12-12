@@ -74,3 +74,17 @@ jobs:
             dist/PowerPlanManager-GitHub-source.zip
           if-no-files-found: error
           retention-days: 14
+      - name: Verify native Windows startup and cleanup
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-dist" -Filter '*.zip' -File)
+          if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
+          python -X utf8 tests/windows/native_ci.py --zip $archives[0].FullName --output-dir "$env:RUNNER_TEMP/ppm-native-evidence"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload native Windows evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Native-Windows-evidence
+          path: ${{ runner.temp }}/ppm-native-evidence/native-ci.json
+          if-no-files-found: ignore
+          retention-days: 14
