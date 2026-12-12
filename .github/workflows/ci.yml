@@ -261,6 +261,7 @@ jobs:
             ${{ runner.temp }}/ppm-entry-negative/*/acceptance-summary.json
             ${{ runner.temp }}/ppm-entry-positive/evidence/*/acceptance-summary.json
             ${{ runner.temp }}/ppm-entry-positive/evidence/*/share/sharing-manifest.json
+            ${{ runner.temp }}/ppm-entry-positive/evidence/*/soak/resource-soak.json
           if-no-files-found: ignore
           retention-days: 14
   desktop-acceptance:

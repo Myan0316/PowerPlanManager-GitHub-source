@@ -797,13 +797,6 @@ def cleanup_packaged_processes(win, executable, record):
                 continue
             if state != native.WAIT_TIMEOUT:
                 win.check(False, "WaitForSingleObject(cleanup inventory)")
-            length = native.DWORD(32768)
-            image = C.create_unicode_buffer(length.value)
-            win.check(win.kernel.QueryFullProcessImageNameW(
-                process, 0, image, C.byref(length)), "QueryFullProcessImageNameW(cleanup)")
-            if (os.path.normcase(image.value) != os.path.normcase(str(executable))
-                    or win.creation_time(process) != survivor["created"]):
-                raise AssertionError("Process identity changed before cleanup; no termination attempted.")
             wait_start = time.monotonic()
             state = win.kernel.WaitForSingleObject(
                 process, max(0, int((deadline - wait_start) * 1000)))
@@ -815,6 +808,32 @@ def cleanup_packaged_processes(win, executable, record):
                 continue
             if state != native.WAIT_TIMEOUT:
                 win.check(False, "WaitForSingleObject(prior shutdown)")
+            # A terminating process can deny image queries before its handle
+            # signals. Give the prior Job shutdown its grace period first;
+            # only a survivor needs identity reads for further termination.
+            try:
+                length = native.DWORD(32768)
+                image = C.create_unicode_buffer(length.value)
+                win.check(win.kernel.QueryFullProcessImageNameW(
+                    process, 0, image, C.byref(length)), "QueryFullProcessImageNameW(cleanup)")
+                created = win.creation_time(process)
+            except OSError as error:
+                state = win.kernel.WaitForSingleObject(process, 1000)
+                record.setdefault("cleanup_identity_read_races", []).append({
+                    **survivor, "winerror": getattr(error, "winerror", None) or error.errno,
+                    "exited_on_same_handle": state == native.WAIT_OBJECT_0,
+                })
+                if state == native.WAIT_OBJECT_0:
+                    continue
+                raise  # Access denied alone is never proof that a PID exited.
+            if (os.path.normcase(image.value) != os.path.normcase(str(executable))
+                    or created != survivor["created"]):
+                raise AssertionError("Process identity changed before cleanup; no termination attempted.")
+            state = win.kernel.WaitForSingleObject(process, 0)
+            if state == native.WAIT_OBJECT_0:
+                continue
+            if state != native.WAIT_TIMEOUT:
+                win.check(False, "WaitForSingleObject(before failure termination)")
             if not can_terminate:
                 raise native.Blocked("An owned process remained alive without permission for failure cleanup.")
             record.setdefault("forced_packaged_cleanup", []).append(survivor)
