@@ -375,11 +375,26 @@ class DesktopUI:
                 if window.element_info.class_name in TRAY_CLASSES
                 and (include_hidden or window.is_visible())]
 
+    @staticmethod
+    def diagnostic_patterns(control):
+        from pywinauto.uia_defines import NoPatternInterfaceError
+        result = {}
+        for pattern in ("invoke", "legacy_iaccessible", "toggle", "selection_item"):
+            try:
+                result[pattern] = bool(getattr(control, "iface_" + pattern))
+            except NoPatternInterfaceError:
+                result[pattern] = False
+            except Exception as error:
+                result[pattern] = {"provider_error": type(error).__name__}
+        return result
+
     def notification_area_diagnostic(self, stage):
         """Describe only known shell containers; never collect other windows."""
         snapshots = self.record.setdefault("notification_area_diagnostics", [])
-        if len(snapshots) >= 3:
+        if any(snapshot["stage"] == stage for snapshot in snapshots):
             return
+        if len(snapshots) >= 6:
+            snapshots.pop(0)  # Preserve a later failure instead of dropping it.
         snapshot = {"stage": stage, "controls": [], "limit": 200}
         snapshots.append(snapshot)
         safe_classes = TRAY_CLASSES | {
@@ -389,10 +404,19 @@ class DesktopUI:
         }
         safe_names = OVERFLOW_LABELS | {self.title, "Taskbar", "System tray"}
         try:
-            roots = self.tray_roots(include_hidden=True)
+            roots = sorted(self.tray_roots(include_hidden=True), key=lambda root:
+                           root.element_info.class_name not in OVERFLOW_CLASSES)
             snapshot["known_container_count"] = len(roots)
             for root in roots:
-                for item in [root, *root.descendants()]:
+                try:
+                    nodes = [root, *root.descendants()]
+                except Exception as error:
+                    snapshot.setdefault("container_provider_errors", []).append({
+                        "container": root.element_info.class_name,
+                        "provider_error": type(error).__name__,
+                    })
+                    continue
+                for item in nodes:
                     if len(snapshot["controls"]) >= snapshot["limit"]:
                         snapshot["truncated"] = True
                         return
@@ -409,11 +433,28 @@ class DesktopUI:
                                    rectangle=[rectangle.left, rectangle.top, rectangle.right, rectangle.bottom],
                                    name_sha256=hashlib.sha256(name.encode("utf-8")).hexdigest(),
                                    name_length=len(name),
+                                   exact_application_title=name == self.title,
+                                   application_title_prefix=name.startswith(self.title),
                                    class_sha256=hashlib.sha256(class_name.encode("utf-8")).hexdigest(),
                                    automation_id_sha256=hashlib.sha256(automation_id.encode("utf-8")).hexdigest(),
                                    automation_id_length=len(automation_id))
                         if name in safe_names:
                             row["name"] = name
+                        if (name.startswith(self.title) or
+                                (root.element_info.class_name in OVERFLOW_CLASSES and
+                                 info.control_type in ("Button", "MenuItem", "ListItem", "Custom"))):
+                            row["patterns"] = self.diagnostic_patterns(item)
+                            if row["patterns"].get("legacy_iaccessible") is True:
+                                try:
+                                    legacy_name = str(item.iface_legacy_iaccessible.CurrentName or "")
+                                    row["legacy_name"] = {
+                                        "sha256": hashlib.sha256(legacy_name.encode("utf-8")).hexdigest(),
+                                        "length": len(legacy_name),
+                                        "exact_application_title": legacy_name == self.title,
+                                        "application_title_prefix": legacy_name.startswith(self.title),
+                                    }
+                                except Exception as error:
+                                    row["legacy_name_provider_error"] = type(error).__name__
                         if (class_name in safe_classes or
                                 class_name.startswith(("SystemTray.", "Taskbar.", "Windows.UI."))):
                             row["class"] = class_name
@@ -423,6 +464,66 @@ class DesktopUI:
                         row["provider_error"] = type(error).__name__
         except Exception as error:
             snapshot["provider_error"] = type(error).__name__
+
+    def owned_popup_diagnostic(self, stage):
+        """Inspect visible popups belonging to this instance's retained Job."""
+        snapshots = self.record.setdefault("owned_popup_diagnostics", [])
+        if any(snapshot["stage"] == stage for snapshot in snapshots):
+            return
+        if len(snapshots) >= 3:
+            snapshots.pop(0)
+        snapshot = {"stage": stage, "controls": [], "limit": 200}
+        snapshots.append(snapshot)
+        safe_names = SAFE_CONTROL_NAMES | self.test_plan_names | {self.title}
+        try:
+            windows = [window for window in self.owned_windows()
+                       if window.element_info.handle != self.hwnd]
+            snapshot["owned_popup_count"] = len(windows)
+            for window in windows:
+                try:
+                    nodes = [window, *window.descendants()]
+                except Exception as error:
+                    snapshot.setdefault("window_provider_errors", []).append(type(error).__name__)
+                    continue
+                for item in nodes:
+                    if len(snapshot["controls"]) >= snapshot["limit"]:
+                        snapshot["truncated"] = True
+                        return
+                    row = {}
+                    snapshot["controls"].append(row)
+                    try:
+                        info = item.element_info
+                        name, identity = self.name(item), info.runtime_id
+                        automation_id = str(info.automation_id or "")
+                        class_name = str(info.class_name or "")
+                        row.update(type=info.control_type,
+                                   runtime_id=list(identity) if identity else None,
+                                   visible=bool(item.is_visible()), enabled=bool(item.is_enabled()),
+                                   name_sha256=hashlib.sha256(name.encode("utf-8")).hexdigest(),
+                                   name_length=len(name),
+                                   automation_id_sha256=hashlib.sha256(automation_id.encode("utf-8")).hexdigest(),
+                                   class_sha256=hashlib.sha256(class_name.encode("utf-8")).hexdigest())
+                        if name in safe_names:
+                            row["name"] = name
+                        if class_name == "#32768" or class_name.startswith("WindowsForms10."):
+                            row["class"] = class_name
+                        if info.control_type in ("MenuItem", "Button", "Custom"):
+                            row["patterns"] = self.diagnostic_patterns(item)
+                        parent = item.parent().element_info.runtime_id
+                        row["parent_runtime_id"] = list(parent) if parent else None
+                    except Exception as error:
+                        row["provider_error"] = type(error).__name__
+        except Exception as error:
+            snapshot["provider_error"] = type(error).__name__
+
+    def tray_failure_diagnostic(self, stage, error):
+        self.record.setdefault("tray_lookup_failures", []).append({
+            "stage": stage, "exception_type": type(error).__name__,
+            "last_icon_match_count": self.record.get("last_icon_match_count"),
+            "last_menu_match_count": self.record.get("last_menu_match_count"),
+        })
+        self.notification_area_diagnostic(stage)
+        self.owned_popup_diagnostic(stage)
 
     def tray_entries(self):
         found = []
@@ -453,9 +554,16 @@ class DesktopUI:
         def visible():
             return [root for root in self.tray_roots()
                     if root.element_info.class_name in OVERFLOW_CLASSES]
+
+        def observed(roots):
+            self.record["notification_overflow_containers_observed"] = sorted({
+                root.element_info.class_name for root in roots})
+            self.notification_area_diagnostic("overflow_visible")
+            return roots
+
         roots = visible()
         if roots:
-            return roots
+            return observed(roots)
         button = self.overflow_button()
         if button is None:
             self.notification_area_diagnostic("before_notification_area_focus")
@@ -473,22 +581,28 @@ class DesktopUI:
             finally:
                 self.notification_area_diagnostic("after_notification_area_focus")
         self.invoke(button)
-        return wait_for(visible, "visible Windows notification overflow",
-                        max(0, deadline - time.monotonic()), child)
+        return observed(wait_for(visible, "visible Windows notification overflow",
+                                 max(0, deadline - time.monotonic()), child))
 
     def tray_icon(self, timeout=10):
-        if not self.tray_roots():
-            raise native.Blocked("No accessible Windows notification area is available.")
-        matches = self.tray_entries()
-        if len(matches) != 1:
-            self.show_tray_overflow(timeout, self.child)
-            matches = [wait_for(
-                lambda: (items[0] if len(items := self.tray_entries()) == 1 else None),
-                "this application's notification icon", timeout, self.child)]
-        container, item = matches[0]
-        self.tray_containers_seen.add(container)
-        self.record["tray_icon_containers_observed"] = sorted(self.tray_containers_seen)
-        return item
+        def unique():
+            matches = self.tray_entries()
+            self.record["last_icon_match_count"] = len(matches)
+            return matches[0] if len(matches) == 1 else None
+        try:
+            if not self.tray_roots():
+                raise native.Blocked("No accessible Windows notification area is available.")
+            match = unique()
+            if match is None:
+                self.show_tray_overflow(timeout, self.child)
+                match = wait_for(unique, "this application's notification icon", timeout, self.child)
+            container, item = match
+            self.tray_containers_seen.add(container)
+            self.record["tray_icon_containers_observed"] = sorted(self.tray_containers_seen)
+            return item
+        except Exception as error:
+            self.tray_failure_diagnostic("tray_icon_lookup_failed", error)
+            raise
 
     def verify_tray_icon_removed(self, start):
         # A collapsed overflow is not evidence of deletion. Reopen the shell
@@ -527,12 +641,24 @@ class DesktopUI:
             found = []
             for window in self.owned_windows():
                 found.extend(self.matches(label, "MenuItem", parent=window))
+            self.record["last_menu_match_count"] = len(found)
             return found[0] if len(found) == 1 else None
-        return wait_for(find, "owned tray menu item: " + label, child=self.child)
+        try:
+            return wait_for(find, "owned tray menu item: " + label, child=self.child)
+        except Exception as error:
+            self.record["failed_menu_label_sha256"] = hashlib.sha256(label.encode("utf-8")).hexdigest()
+            if label in SAFE_CONTROL_NAMES or label in self.test_plan_names:
+                self.record["failed_menu_label"] = label
+            self.tray_failure_diagnostic("tray_menu_lookup_failed", error)
+            raise
 
     def open_tray_menu(self):
-        self.tray_icon().click_input(button="right")
-        self.menu_item("显示主窗口")
+        try:
+            self.tray_icon().click_input(button="right")
+            self.menu_item("显示主窗口")
+        except Exception as error:
+            self.tray_failure_diagnostic("tray_menu_open_failed", error)
+            raise
 
     def tray_action(self, label):
         self.open_tray_menu()
@@ -928,11 +1054,16 @@ def run(archive, output, rounds):
                 entry.update(status="FAILED", error=str(error), exception_type=type(error).__name__)
             finally:
                 if entry["status"] != "PASS" and ui:
+                    ui.notification_area_diagnostic("round_failed")
+                    ui.owned_popup_diagnostic("round_failed")
                     try:
                         entry["accessible_controls"] = ui.diagnostic_tree()
-                        ui.screenshot(f"round-{number:02d}-failure.png")
                     except Exception as error:
                         entry["diagnostic_error"] = type(error).__name__
+                    try:
+                        ui.screenshot(f"round-{number:02d}-failure.png")
+                    except Exception as error:
+                        entry["screenshot_diagnostic_error"] = type(error).__name__
                 if child:
                     try:
                         child.close()
