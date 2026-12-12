@@ -38,7 +38,7 @@ jobs:
           ./scripts/dev-check.ps1 -Python $python -Dist "$env:RUNNER_TEMP/ppm-dist" -Work "$env:RUNNER_TEMP/ppm-work"
           $tokens = $null
           $parseErrors = $null
-          foreach ($script in @('tests/windows/clean_machine_acceptance.ps1', 'scripts/run-acceptance.ps1')) {
+          foreach ($script in @('tests/windows/clean_machine_acceptance.ps1', 'scripts/run-acceptance.ps1', 'scripts/publish-release.ps1')) {
             [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $script), [ref]$tokens, [ref]$parseErrors) | Out-Null
             if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
           }
@@ -99,7 +99,14 @@ jobs:
           $reports = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-entry-negative" -Filter acceptance-summary.json -Recurse -File | Where-Object {$_.Directory.Name -ne 'share'})
           if ($entryExit -ne 1 -or $reports.Count -ne 1) { throw 'Wrong-hash entry must return one FAILED report and exit 1.' }
           $entryResult = Get-Content -LiteralPath $reports[0].FullName -Raw | ConvertFrom-Json
-          if ($entryResult.status -ne 'FAILED' -or @($entryResult.phases.PSObject.Properties).Count -ne 0) { throw 'Wrong-hash entry did not stop before acceptance phases.' }
+          if ($entryResult.status -ne 'FAILED' -or $entryResult.phases.soak.status -ne 'NOT_REQUESTED') { throw 'Wrong-hash entry reported an invalid outcome.' }
+          foreach ($phaseName in @('power','desktop','distribution')) {
+            $phase = $entryResult.phases.$phaseName
+            if ($phase.status -ne 'SKIPPED' -or $phase.started_utc -or $null -ne $phase.exit_code) { throw 'Wrong-hash entry started an acceptance phase.' }
+          }
+          foreach ($directoryName in @('power','desktop','distribution','soak','venv')) {
+            if (Test-Path -LiteralPath (Join-Path $reports[0].Directory.FullName $directoryName)) { throw 'Wrong-hash entry created a phase or dependency directory.' }
+          }
           if ($entryResult.sharing.status -ne 'CREATED') { throw 'Wrong-hash diagnostic sharing package was not created.' }
           Write-Output 'The local entry rejected the wrong SHA-256 before running acceptance phases.'
           exit 0
@@ -193,5 +200,6 @@ jobs:
             ${{ runner.temp }}/ppm-soak-evidence/resource-soak.json
             ${{ runner.temp }}/ppm-soak-evidence/resource-samples.csv
             ${{ runner.temp }}/ppm-soak-evidence/resource-timeline.jsonl
+            ${{ runner.temp }}/ppm-entry-negative/*/acceptance-summary.json
           if-no-files-found: ignore
           retention-days: 14

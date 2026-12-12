@@ -32,7 +32,10 @@ try {
     if ($LASTEXITCODE -ne 0 -or -not @($remoteTag | Where-Object { $_ -match ('^' + [regex]::Escape($commit) + '\s') }).Count) { throw 'Push the reviewed tag before uploading.' }
     [void](Get-Command gh -ErrorAction Stop)
     $assets = @($manifest.assets | ForEach-Object { $_.path })
-    & gh release create $manifest.tag @assets --repo $repository --verify-tag --draft --title $manifest.title --notes-file $manifest.notes
+    $releaseArguments = @('release','create',$manifest.tag) + $assets +
+        @('--repo',$repository,'--verify-tag','--draft','--title',$manifest.title,'--notes-file',$manifest.notes)
+    if ($manifest.version -match '-rc\d+$') { $releaseArguments += '--prerelease' }
+    & gh @releaseArguments
     if ($LASTEXITCODE -ne 0) { throw 'Draft creation/upload failed; inspect GitHub before retrying.' }
     Write-Output 'Uploaded a draft. Review the assets and acceptance results before publishing it publicly.'
 } finally {

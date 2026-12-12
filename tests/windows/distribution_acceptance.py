@@ -388,6 +388,25 @@ def browser_chain(report, archive, download_report, browser_zip, work, win, toke
                  ["--smoke-test", output], native.isolated_environment(work / "browser-profile"), smoke)
 
 
+def runtime_error_acknowledgement(controls):
+    """Select the observed sole OK button, never infer its action from an ID.
+
+    show_startup_error uses MessageBoxW(MB_OK | MB_ICONERROR). Windows can
+    expose its sole OK-labelled control as IDCANCEL (2); IDOK (1) is also a
+    MessageBox return value, not a portable child-control identity contract.
+    """
+    buttons = [item for item in controls if item["class"].casefold() == "button"]
+    if len(buttons) != 1:
+        return None
+    button = buttons[0]
+    label = button["text"].replace("&", "").strip()
+    if (button["visible"] and button["enabled"] and button["same_process"] and button["direct_parent"]
+            and button["control_id"] in (1, 2)
+            and re.fullmatch(r"(?:OK|确定|確定)(?:\s*\([A-Za-z]\))?", label, re.IGNORECASE)):
+        return button
+    return None
+
+
 def runtime_unavailable(report, archive, work, win, token, user, evidence):
     exe, _, _ = native.extract_archive(archive, work / "运行时缺失 提示")
     environment = native.isolated_environment(work / "missing-runtime-profile")
@@ -400,30 +419,71 @@ def runtime_unavailable(report, archive, work, win, token, user, evidence):
     win.user.EnumChildWindows.restype = native.BOOL
     win.user.GetDlgCtrlID.argtypes = [native.HANDLE]
     win.user.GetDlgCtrlID.restype = C.c_int
+    win.user.GetClassNameW.argtypes = [native.HANDLE, C.c_wchar_p, C.c_int]
+    win.user.GetClassNameW.restype = C.c_int
+    win.user.GetParent.argtypes = [native.HANDLE]
+    win.user.GetParent.restype = native.HANDLE
+    win.user.IsWindowEnabled.argtypes = [native.HANDLE]
+    win.user.IsWindowEnabled.restype = native.BOOL
 
     def action(child, entry):
         deadline = time.monotonic() + 25
         found, controls, button, message, valid_message = [], [], None, "", False
+        window = None
+
+        def class_name(handle):
+            buffer = C.create_unicode_buffer(256)
+            win.user.GetClassNameW(handle, buffer, len(buffer))
+            return buffer.value
+
+        def assert_owned_dialog():
+            owner = native.DWORD()
+            title = C.create_unicode_buffer(256)
+            win.user.GetWindowTextW(window, title, len(title))
+            if (child.exited() or win.creation_time(child.process) != child.record["created"]
+                    or not win.user.GetWindowThreadProcessId(window, C.byref(owner))
+                    or owner.value != child.pid or class_name(window) != "#32770"
+                    or title.value != "电源计划管理器 · 启动失败"
+                    or not win.user.IsWindowVisible(window)):
+                raise AssertionError("The exact tested startup-error dialog/process identity is unavailable.")
 
         @win.enum_callback
         def visit(handle, _):
+            owner = native.DWORD()
+            win.user.GetWindowThreadProcessId(handle, C.byref(owner))
+            same_process = owner.value == child.pid
+            direct_parent = win.user.GetParent(handle) == window
             buffer = C.create_unicode_buffer(8192)
-            win.user.GetWindowTextW(handle, buffer, len(buffer))
-            controls.append((handle, win.user.GetDlgCtrlID(handle), buffer.value))
+            if same_process and direct_parent:
+                win.user.GetWindowTextW(handle, buffer, len(buffer))
+            controls.append({"handle": handle, "control_id": win.user.GetDlgCtrlID(handle),
+                             "class": class_name(handle), "text": buffer.value,
+                             "visible": bool(win.user.IsWindowVisible(handle)),
+                             "enabled": bool(win.user.IsWindowEnabled(handle)),
+                             "same_process": same_process, "direct_parent": direct_parent})
             return True
 
+        def observe_controls():
+            assert_owned_dialog()
+            controls.clear()
+            win.user.EnumChildWindows(window, visit, 0)
+            assert_owned_dialog()
+            text = "\n".join(item["text"] for item in controls
+                             if item["same_process"] and item["direct_parent"] and item["visible"])
+            valid = all(part in text for part in (
+                "未检测到 Microsoft Edge WebView2 Runtime。", "Evergreen Runtime",
+                "https://developer.microsoft.com/microsoft-edge/webview2/")) and (
+                    "下载标记清理未完成" not in text)
+            return runtime_error_acknowledgement(controls), text, valid
+
         while time.monotonic() < deadline:
-            found = win.windows(child.sample(), "电源计划管理器 · 启动失败")
+            child.sample()
+            found = win.windows([child.pid], "电源计划管理器 · 启动失败")
+            if len(found) > 1:
+                raise AssertionError("More than one startup-error dialog belongs to the tested process.")
             if found:
                 window, _ = found[0]
-                controls.clear()
-                win.user.EnumChildWindows(window, visit, 0)
-                message = "\n".join(text for _, _, text in controls)
-                button = next((handle for handle, identifier, _ in controls if identifier == 1), None)
-                valid_message = all(part in message for part in (
-                    "未检测到 Microsoft Edge WebView2 Runtime。", "Evergreen Runtime",
-                    "https://developer.microsoft.com/microsoft-edge/webview2/")) and (
-                        "下载标记清理未完成" not in message)
+                button, message, valid_message = observe_controls()
                 # A top-level dialog becomes visible before all of its native
                 # child controls are necessarily created. Wait for the actual
                 # message and OK button, rather than accepting its title alone.
@@ -435,12 +495,21 @@ def runtime_unavailable(report, archive, work, win, token, user, evidence):
             time.sleep(.1)
         if not found:
             raise AssertionError("Runtime-unavailable launch did not show its visible startup error.")
-        entry["observed_control_ids"] = [identifier for _, identifier, _ in controls]
+        entry["observed_control_ids"] = [item["control_id"] for item in controls]
+        entry["observed_controls"] = [
+            {key: value for key, value in item.items() if key != "text"}
+            | {"label": item["text"] if item["class"].casefold() == "button" else "<message-or-icon>"}
+            for item in controls]
         entry["message"] = message
         if not button:
-            raise AssertionError("Startup error dialog has no native OK control.")
+            raise AssertionError("Startup error dialog has no unique visible enabled owned OK button.")
+        if not valid_message:
+            raise AssertionError("Startup error dialog does not contain the required missing-Runtime message.")
         entry.update(runtime_absence_mode="documented per-process empty runtime folder override",
-                     installed_runtime_removed=False, visible_error=True, message=message)
+                     installed_runtime_removed=False, visible_error=True, message=message,
+                     dialog={"handle": window, "class": "#32770", "pid": child.pid,
+                             "created": child.record["created"]},
+                     acknowledgement_button=dict(button))
         capture_error = None
         try:
             screenshot_script = r'''
@@ -492,13 +561,19 @@ try {
         except Exception as error:
             capture_error = str(error)
         finally:
-            win.check(win.user.PostMessageW(button, 0x00F5, 0, 0), "PostMessageW(BM_CLICK)")
+            # Screenshot collection takes time. Re-read ownership, message and
+            # the same actual child HWND immediately before its ordinary click.
+            current, current_message, current_valid = observe_controls()
+            if not current or current != button or not current_valid or current_message != message:
+                raise AssertionError("The observed startup-error acknowledgement changed before clicking.")
+            win.check(win.user.PostMessageW(button["handle"], 0x00F5, 0, 0), "PostMessageW(BM_CLICK)")
+            entry["acknowledgement_clicked"] = True
         code = child.wait(10)
         assert_cleanup(child)
         if code != 1 or not valid_message:
             raise AssertionError("Runtime-unavailable message or application exit status was incorrect.")
         if capture_error:
-            raise native.Blocked("Visible message was verified but its screenshot could not be captured: " + capture_error)
+            raise AssertionError("Required owned-window screenshot could not be captured: " + capture_error)
 
     run_packaged(report, "runtime_unavailable_visible_message", win, token, user, exe, [], environment, action)
 

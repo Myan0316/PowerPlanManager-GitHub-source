@@ -59,7 +59,12 @@ def snapshot_values(snapshot):
 
 
 def hidden_attributes():
-    """Read every Attributes value; no hidden attribute is modified here."""
+    """Read every Attributes value and key's existence; never write the registry.
+
+    Keys without Attributes are deliberately retained. A changed dictionary can
+    therefore mean a structural change, not necessarily a changed hidden bit.
+    attribute_difference() makes that distinction without weakening equality.
+    """
     import winreg
     root = r"SYSTEM\CurrentControlSet\Control\Power\PowerSettings"
     result = {}
@@ -87,6 +92,66 @@ def hidden_attributes():
 
     visit("")
     return result
+
+
+def attribute_difference(before, after, owned=()):
+    """Describe exact snapshot differences without leaking arbitrary registry text."""
+    def public_path(path):
+        parts = []
+        for part in path.split("\\") if path else []:
+            try:
+                uuid.UUID(part)
+                safe = part
+            except ValueError:
+                safe = part if (part.isdecimal() or part.lower() in {
+                    "defaultpowerschemevalues", "possiblesettingindex"}) else (
+                        "key-sha256-" + digest(part.encode("utf-8"))[:16])
+            parts.append(safe)
+        return "\\".join(parts)
+
+    def public_state(state):
+        if state is None:
+            return {"node_exists": False}
+        result = {"node_exists": True, "present": state["present"]}
+        if state["present"]:
+            result["kind"] = state["kind"]
+            if type(state["value"]) is int:
+                result["value"] = state["value"]
+            else:
+                result["value_sha256"] = digest(canonical(state["value"]))
+                result["value_type"] = type(state["value"]).__name__
+        return result
+
+    added, removed = set(after) - set(before), set(before) - set(after)
+    changed = {path for path in set(before) & set(after) if before[path] != after[path]}
+    before_lower = {path.lower(): path for path in before}
+    after_lower = {path.lower(): path for path in after}
+    differences = []
+    for path in sorted(added | removed | changed):
+        old, new = before.get(path), after.get(path)
+        category = "node_added" if path in added else "node_removed" if path in removed else "attributes_changed"
+        counterpart = (after_lower.get(path.lower()) if path in removed else
+                       before_lower.get(path.lower()) if path in added else None)
+        if counterpart is not None and counterpart != path:
+            other = after[counterpart] if path in removed else before[counterpart]
+            if other == (old if old is not None else new):
+                category = "path_case_changed"
+        if category in ("node_added", "node_removed") and not (old or new)["present"]:
+            category += "_without_attributes"
+        differences.append({"path": public_path(path), "path_sha256": digest(path.encode("utf-8")),
+                            "category": category, "before": public_state(old), "after": public_state(new),
+                            "registered_plan_guids_in_path": sorted(
+                                {part.lower() for part in path.split("\\")} & set(owned))})
+    original_attributes = {path.lower(): state for path, state in before.items() if state["present"]}
+    final_attributes = {path.lower(): state for path, state in after.items() if state["present"]}
+    return {"exactly_unchanged": before == after,
+            "attribute_values_unchanged_case_insensitive": original_attributes == final_attributes,
+            "before_sha256": digest(canonical(before)), "after_sha256": digest(canonical(after)),
+            "before_nodes": len(before), "after_nodes": len(after),
+            "before_attribute_values": len(original_attributes), "after_attribute_values": len(final_attributes),
+            "added_nodes": len(added), "removed_nodes": len(removed), "changed_existing_nodes": len(changed),
+            "differences": differences,
+            "ownership_note": "A registered GUID in a path is correlation, not proof of ownership of that registry key."}
 
 
 def uac_policy():
@@ -148,6 +213,7 @@ class Acceptance:
         self.owned = {}
         self.original_active = None
         self.initial_attributes = None
+        self.last_attributes = None
         self.original_open = privileged.open_session
         self.api = None
         self.switchers = []
@@ -156,6 +222,7 @@ class Acceptance:
         self.started = time.monotonic()
         self.timeline_lock = threading.Lock()
         self.report["timeline"] = []
+        self.report["hidden_attribute_observations"] = []
 
     def event(self, action, **data):
         with self.timeline_lock:
@@ -165,11 +232,30 @@ class Acceptance:
     def list_ids(self):
         return {item["id"] for item in self.power.list_plans()}
 
+    def attribute_checkpoint(self, stage, current=None, *, enforce=True):
+        current = hidden_attributes() if current is None else current
+        number = len(self.report["hidden_attribute_observations"])
+        # Full paths/values stay private; public reports contain only GUID paths,
+        # numeric attributes, and hashes for any unexpected string data.
+        (self.directory / f"hidden-attributes-{number:03d}.private.json").write_bytes(canonical(current))
+        comparison = attribute_difference(self.last_attributes if self.last_attributes is not None else current,
+                                          current, self.owned)
+        entry = {"stage": stage, "seconds": round(time.monotonic() - self.started, 3), **comparison}
+        self.report["hidden_attribute_observations"].append(entry)
+        if not comparison["exactly_unchanged"]:
+            self.report.setdefault("first_hidden_attribute_change", entry)
+        self.last_attributes = current
+        require(not enforce or comparison["exactly_unchanged"],
+                "Unexplained Attributes/registry snapshot change at " + stage +
+                "; further test writes are stopped, see first_hidden_attribute_change.")
+        return current
+
     def prepare(self):
         plans = self.power.list_plans()
         self.original_active = self.power.get_active_plan_id()
         require(self.original_active in {item["id"] for item in plans}, "Active plan is not in baseline.")
         self.initial_attributes = hidden_attributes()
+        self.attribute_checkpoint("initial_baseline", self.initial_attributes)
         original_dir = self.directory / "original-backups"
         original_dir.mkdir()
         for item in plans:
@@ -188,6 +274,7 @@ class Acceptance:
             "hidden_attribute_nodes": len(self.initial_attributes)}
         self.api = self.PlanApi()
         self.privileged.open_session = self.observe_session
+        self.attribute_checkpoint("baseline_and_backups_complete")
         self.event("baseline_and_backups_complete", original_plan_count=len(self.original))
 
     def observe_session(self, operation, **binding):
@@ -219,19 +306,30 @@ class Acceptance:
             "original_ids": list(self.original)}, indent=2), encoding="utf-8")
 
     def check(self, name, action, *, injected=False):
-        entry = {"status": "FAILED", "evidence": "real Windows production-source API",
+        entry = {"status": "FAILED", "action_status": "NOT_RUN", "evidence": "real Windows production-source API",
                  "fault_injected": injected}
         self.report["checks"][name] = entry
         self.event("case_start", case=name)
         try:
+            self.attribute_checkpoint("before_" + name)
+            entry["action_status"] = "RUNNING"
             details = action()
             entry.update(details or {})
+            entry["action_status"] = "PASS"
             entry["status"] = "PASS"
         except Blocked as error:
+            if entry["action_status"] == "RUNNING":
+                entry["action_status"] = "BLOCKED"
             entry.update(status="BLOCKED", error=str(error))
         except Exception as error:
+            if entry["action_status"] == "RUNNING":
+                entry["action_status"] = "FAILED"
             entry.update(error=str(error), traceback=traceback.format_exc())
         finally:
+            try:
+                self.attribute_checkpoint("after_" + name)
+            except Exception as error:
+                entry.update(status="FAILED", hidden_attribute_observation_error=str(error))
             self.event("case_end", case=name, status=entry["status"])
         return entry["status"] == "PASS"
 
@@ -399,7 +497,9 @@ class Acceptance:
         require(renamed["id"] == identifier and renamed["name"] == new_name and Path(backup).is_file(),
                 "Rename or its backup was not confirmed.")
         exported = Path(self.plans.export_plan(identifier, str(self.directory / "saved-export.pow")))
+        self.attribute_checkpoint("save_rename_export_before_import")
         restored = self.plans.import_plan(str(exported))
+        self.attribute_checkpoint("save_rename_export_after_import")
         require(restored["id"] in self.owned and restored["id"] != identifier, "Import did not use an independent new GUID.")
         self.verify_values(restored["id"], values, [group + "/" + setting_id])
         require(self.power.get_active_plan_id() == self.original_active, "Import changed the active plan.")
@@ -657,23 +757,49 @@ class Acceptance:
                 self.owned[identifier]["deleted"] = True
             except Exception as error:
                 result["errors"].append(str(error))
+        def verify(record, name, predicate, message):
+            try:
+                require(predicate(), message)
+                record[name] = "PASS"
+            except Exception as error:
+                record[name] = "FAILED"
+                result["errors"].append(message + " " + str(error))
+
+        plan_checks = result["original_plan_checks"] = {}
         try:
             current = {item["id"]: item for item in self.power.list_plans()}
-            require(set(current) == set(self.original), "Final plan IDs differ; unknown IDs are preserved, never deleted.")
+            verify(result, "original_plan_ids", lambda: set(current) == set(self.original),
+                   "Final plan IDs differ; unknown IDs are preserved, never deleted.")
+            result["no_owned_plans_remaining"] = not (set(current) & set(self.owned))
             for identifier, original in self.original.items():
-                require(current[identifier]["name"] == original["name"], "Original plan name changed.")
-                require(digest(self.system.powercfg("/qh", identifier).encode("utf-8")) == original["qh_sha256"],
-                        "Original plan raw /qh snapshot changed.")
-                require(snapshot_values(self.settings.snapshot(identifier, True)) == original["values"],
-                        "Original plan AC/DC values changed.")
-                require(original["backup"].is_file() and digest(original["backup"].read_bytes()) == original["backup_sha256"],
-                        "Original backup became unavailable or changed.")
-            require(hidden_attributes() == self.initial_attributes, "Machine-wide hidden Attributes changed.")
-            require(self.power.get_active_plan_id() == self.original_active, "Original active plan changed after cleanup.")
-            result.update(original_plans_unchanged=True, hidden_attributes_unchanged=True,
-                          original_backups_available=True, no_owned_plans_remaining=True)
+                record = plan_checks[identifier] = {}
+                verify(record, "name", lambda: current.get(identifier, {}).get("name") == original["name"],
+                       "Original plan name changed: " + identifier)
+                verify(record, "raw_qh", lambda: digest(self.system.powercfg("/qh", identifier).encode("utf-8")) == original["qh_sha256"],
+                       "Original plan raw /qh snapshot changed: " + identifier)
+                verify(record, "ac_dc", lambda: snapshot_values(self.settings.snapshot(identifier, True)) == original["values"],
+                       "Original plan AC/DC values changed: " + identifier)
+                verify(record, "backup", lambda: original["backup"].is_file() and digest(original["backup"].read_bytes()) == original["backup_sha256"],
+                       "Original backup became unavailable or changed: " + identifier)
+            result["original_plans_unchanged"] = (result["original_plan_ids"] == "PASS" and all(
+                record.get(key) == "PASS" for record in plan_checks.values() for key in ("name", "raw_qh", "ac_dc")))
+            result["original_backups_available"] = bool(self.original) and all(
+                record.get("backup") == "PASS" for record in plan_checks.values())
+        except Exception as error:
+            result["errors"].append("Original plan verification could not complete: " + str(error))
+        try:
+            current_attributes = self.attribute_checkpoint("final_restoration", enforce=False)
+            require(self.initial_attributes is not None, "The original Attributes baseline was not captured.")
+            comparison = attribute_difference(self.initial_attributes, current_attributes, self.owned)
+            result["hidden_attribute_comparison"] = comparison
+            result["hidden_attributes_unchanged"] = comparison["exactly_unchanged"]
+            result["hidden_attribute_values_unchanged_case_insensitive"] = comparison["attribute_values_unchanged_case_insensitive"]
+            require(comparison["exactly_unchanged"],
+                    "Machine-wide hidden Attributes or registry-node structure changed; see hidden_attribute_comparison.")
         except Exception as error:
             result["errors"].append(str(error))
+        verify(result, "final_active_plan", lambda: self.power.get_active_plan_id() == self.original_active,
+               "Original active plan changed after cleanup.")
         result["status"] = "PASS" if not result["errors"] else "FAILED"
         self.checkpoint()
 

@@ -33,6 +33,17 @@ GUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 REQUIRED_ROUNDS = 20
 ROOT = Path(__file__).resolve().parents[2]
 OVERFLOW_CLASSES = {"NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland"}
+SAFE_CONTROL_NAMES = {
+    "高级设置", "自动切换与托盘", "点击主窗口关闭按钮时", "直接退出程序",
+    "最小化到系统托盘", "启用进程自动切换", "触发进程名（用逗号分隔）",
+    "进程启动时启用", "全部退出后", "指定恢复计划", "回切冷却时间（秒）",
+    "保存设置", "设置已保存。", "关闭", "Close", "显示主窗口", "彻底退出",
+    "从预设创建", "从预设创建电源计划", "待机体检", "待机与唤醒体检",
+    "关闭屏幕", "使用精确秒数", "接通电源值", "使用电池值", "保存当前项",
+    "管理 Windows 隐藏项", "刷新并核对（保留草稿）", "1 项待保存",
+    "启用此计划", "当前已启用", "有未保存的设置，确认关闭窗口？",
+    "Yes", "No", "OK", "Cancel", "确定", "确认", "是", "取消", "否",
+}
 
 
 def prepare_token(win):
@@ -177,6 +188,7 @@ class DesktopUI:
         self.window = None
         self.hwnd = None
         self.tray_containers_seen = set()
+        self.test_plan_names = set()
 
     @staticmethod
     def name(control):
@@ -195,8 +207,10 @@ class DesktopUI:
 
     def matches(self, name, kind=None, prefix=False, parent=None, visible=True):
         parent = parent or self.window
-        controls = parent.descendants(control_type=kind) if kind else parent.descendants()
+        controls = (parent.descendants(control_type=kind) if isinstance(kind, str)
+                    else parent.descendants())
         return [control for control in controls
+                if (not kind or isinstance(kind, str) or control.element_info.control_type in kind)
                 if (not visible or control.is_visible()) and
                 (self.name(control).startswith(name) if prefix else self.name(control) == name)]
 
@@ -228,6 +242,26 @@ class DesktopUI:
     def click(self, name, kind="Button", prefix=False):
         self.invoke(self.control(name, kind, prefix))
 
+    def close_panel(self):
+        def find():
+            matches = {}
+            for document in self.window.descendants(control_type="Document"):
+                for button in self.matches("关闭", "Button", parent=document):
+                    if button.is_enabled():
+                        identity = button.element_info.runtime_id
+                        if identity is None:
+                            raise native.Blocked("Panel Close button has no UIA identity for disambiguation.")
+                        identity = tuple(identity)
+                        if not identity:
+                            raise native.Blocked("Panel Close button has an empty UIA identity for disambiguation.")
+                        matches[identity] = button
+            # The native title-bar Close button may also be named 关闭 on a
+            # Chinese desktop. Only a unique button inside WebView content is
+            # a panel-close target; never fall back to the whole window.
+            return next(iter(matches.values())) if len(matches) == 1 else None
+        self.invoke(wait_for(find, "unique panel Close button in WebView document",
+                             child=self.child))
+
     def text_present(self, fragment):
         return any(fragment in self.name(item) for item in self.window.descendants()
                    if item.is_visible())
@@ -239,12 +273,37 @@ class DesktopUI:
         if selected != value:
             raise AssertionError("UI selector did not retain the chosen option: " + label)
 
-    def set_text(self, label, value):
-        control = self.control(label, "Edit")
+    @staticmethod
+    def input_value(control, numeric=False):
+        from pywinauto.uia_defines import NoPatternInterfaceError
+        try:
+            value = str(control.iface_value.CurrentValue)
+        except NoPatternInterfaceError:
+            if not numeric:
+                raise
+            number = float(control.iface_range_value.CurrentValue)
+            if not number.is_integer() or number < 0:
+                return None
+            value = str(int(number))
+        if numeric and not re.fullmatch(r"\d+", value):
+            return None  # Let the caller's bounded wait observe an in-flight edit.
+        return value
+
+    def numeric_value(self, label):
+        # Chromium maps input[type=number] to UIA Spinner. Older providers can
+        # expose an Edit instead; both still require the exact accessible name.
+        control = self.control(label, ("Spinner", "Edit"))
+        return wait_for(lambda: self.input_value(control, numeric=True),
+                        "numeric value through UIA: " + label, child=self.child)
+
+    def set_text(self, label, value, numeric=False):
+        control = self.control(label, ("Spinner", "Edit") if numeric else "Edit")
         control.set_focus()
         # Real input events are needed for the editor's draft bookkeeping.
         control.type_keys("^a{BACKSPACE}" + str(value) + "{TAB}",
                           with_spaces=True, pause=0.015)
+        wait_for(lambda: self.input_value(control, numeric) == str(value),
+                 "keyboard edit read-back through UIA: " + label, child=self.child)
         return control
 
     def checkbox(self, label, wanted):
@@ -255,6 +314,7 @@ class DesktopUI:
             raise AssertionError("Checkbox did not retain requested state: " + label)
 
     def configure(self, mode, plans, environment):
+        self.test_plan_names.update(plan["name"] for plan in plans.copies)
         self.click("自动切换与托盘")
         self.select("点击主窗口关闭按钮时", "直接退出程序" if mode["close"] == "exit"
                     else "最小化到系统托盘")
@@ -270,7 +330,7 @@ class DesktopUI:
         assert saved["AutoSwitch"]["TargetPlan"] == plans.copies[1]["id"]
         assert saved["AutoSwitch"]["Processes"] == ["ppm_absent_" + plans.suffix + ".exe"]
         self.record["preferences_set_through_ui"] = True
-        self.click("关闭")
+        self.close_panel()
         self.control("高级设置", "Button")
 
     def tray_roots(self):
@@ -419,19 +479,16 @@ class DesktopUI:
             self.tray_action(command)
             wait_for(lambda: self.text_present(title), "panel opened from tray: " + command,
                      child=self.child)
-            self.click("关闭")
+            self.close_panel()
             self.control("高级设置", "Button")
         self.record["tray_preset_and_diagnostics_opened"] = True
 
     def draft(self):
         self.click("关闭屏幕")
         self.checkbox("使用精确秒数", True)
-        field = self.control("接通电源值", "Edit")
-        original = field.get_value()
-        if not re.fullmatch(r"\d+", str(original)):
-            raise native.Blocked("The native display timeout editor did not expose a numeric value.")
+        original = self.numeric_value("接通电源值")
         wanted = str(int(original) + 60 if int(original) < 3600 else 600)
-        self.set_text("接通电源值", wanted)
+        self.set_text("接通电源值", wanted, numeric=True)
         wait_for(lambda: self.text_present("1 项待保存"), "one real unsaved draft", child=self.child)
         self.record.update(draft_original=str(original), draft_edited=wanted)
         return wanted
@@ -477,7 +534,8 @@ class DesktopUI:
         # A full window could disclose the machine owner's other plan names,
         # so neither full-app nor desktop screenshots are collected here.
         controls = []
-        for label, kind in (("接通电源值", "Edit"), ("使用电池值", "Edit"),
+        for label, kind in (("接通电源值", ("Spinner", "Edit")),
+                            ("使用电池值", ("Spinner", "Edit")),
                             ("使用精确秒数", "CheckBox"), ("保存当前项", "Button"),
                             ("管理 Windows 隐藏项", "Button"),
                             ("刷新并核对（保留草稿）", "Button")):
@@ -503,7 +561,7 @@ class DesktopUI:
         self.answer_confirmation(False)
         wait_for(lambda: self.win.user.IsWindowVisible(self.hwnd),
                  "window remaining visible after cancellation", child=self.child)
-        if self.control("接通电源值", "Edit").get_value() != wanted:
+        if self.numeric_value("接通电源值") != wanted:
             raise AssertionError("Canceling close lost the unsaved draft.")
         self.record["cancel_close_preserved_draft"] = True
         start = time.monotonic()
@@ -516,7 +574,7 @@ class DesktopUI:
             self.tray_action("显示主窗口")
             wait_for(lambda: self.win.user.IsWindowVisible(self.hwnd),
                      "tray restore", child=self.child)
-            if self.control("接通电源值", "Edit").get_value() != wanted:
+            if self.numeric_value("接通电源值") != wanted:
                 raise AssertionError("Hiding and restoring lost the unsaved draft.")
             self.record["tray_restore_preserved_draft"] = True
             # A real tray exit still has to ask about this unsaved draft.
@@ -539,17 +597,23 @@ class DesktopUI:
         self.record["total_exit_and_icon_cleanup_seconds"] = round(time.monotonic() - start, 3)
 
     def diagnostic_tree(self):
-        """Persist role/ID and hashes, not arbitrary app titles or path text."""
+        """Expose only fixed labels/owned plan names; hash all other text."""
         if self.window is None:
             return []
         result = []
+        own_labels = {plan + suffix for plan in self.test_plan_names for suffix in
+                      ("", "，当前启用", "，正在查看", "，当前启用，正在查看")}
         for item in self.window.descendants()[:250]:
             name = self.name(item)
-            result.append({"type": item.element_info.control_type,
+            row = {"type": item.element_info.control_type,
                            "automation_id": item.element_info.automation_id,
                            "class": item.element_info.class_name,
                            "name_hash": hashlib.sha256(name.encode("utf-8")).hexdigest()[:12],
-                           "name_length": len(name), "visible": bool(item.is_visible())})
+                           "name_length": len(name), "visible": bool(item.is_visible()),
+                           "enabled": bool(item.is_enabled())}
+            if name in SAFE_CONTROL_NAMES or name in own_labels:
+                row["name"] = name
+            result.append(row)
         return result
 
 
