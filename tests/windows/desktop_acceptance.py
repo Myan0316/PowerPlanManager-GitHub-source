@@ -48,6 +48,19 @@ SAFE_CONTROL_NAMES = {
 }
 
 
+class ICONINFO(C.Structure):
+    _fields_ = [("fIcon", native.BOOL), ("xHotspot", native.DWORD),
+                ("yHotspot", native.DWORD), ("hbmMask", native.HANDLE),
+                ("hbmColor", native.HANDLE)]
+
+
+class BITMAP(C.Structure):
+    _fields_ = [("bmType", C.c_int32), ("bmWidth", C.c_int32),
+                ("bmHeight", C.c_int32), ("bmWidthBytes", C.c_int32),
+                ("bmPlanes", C.c_uint16), ("bmBitsPixel", C.c_uint16),
+                ("bmBits", C.c_void_p)]
+
+
 def prepare_token(win):
     """Use a verified Medium controller directly, or filter an elevated one."""
     caller = win.process_token()
@@ -375,13 +388,148 @@ class DesktopUI:
                 if window.element_info.class_name in TRAY_CLASSES
                 and (include_hidden or window.is_visible())]
 
+    def main_window_icon_diagnostic(self):
+        """Read icon metadata from the verified instance; never copy pixels.
+
+        Win32 contracts:
+        https://learn.microsoft.com/windows/win32/winmsg/wm-geticon
+        https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-sendmessagetimeoutw
+        https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getclasslongptrw
+        https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-geticoninfo
+        https://learn.microsoft.com/windows/win32/api/winuser/ns-winuser-iconinfo
+        https://learn.microsoft.com/windows/win32/api/wingdi/ns-wingdi-bitmap
+        https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-getobjectw
+        https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-deleteobject
+        """
+        record = {"completed": False, "queries": [],
+                  "scope": "retained main-process identity and its main HWND only",
+                  "proves_shell_registration": False}
+        self.record["main_window_icon_diagnostic"] = record
+        if not self.hwnd or not self.child.process or not self.child.job:
+            record["reason"] = "No retained live-instance window is available."
+            return
+        if (C.sizeof(native.HANDLE), C.sizeof(ICONINFO), C.sizeof(BITMAP)) != (8, 32, 32):
+            raise native.Blocked("Icon diagnostic structures do not match the Windows x64 ABI.")
+        user = C.WinDLL("user32.dll", use_last_error=True, winmode=0x00000800)
+        gdi = C.WinDLL("gdi32.dll", use_last_error=True, winmode=0x00000800)
+        bindings = [
+            (user, "SendMessageTimeoutW", [native.HANDLE, native.DWORD, C.c_size_t,
+                C.c_ssize_t, native.DWORD, native.DWORD, C.POINTER(C.c_size_t)], C.c_ssize_t),
+            (user, "GetClassLongPtrW", [native.HANDLE, C.c_int], C.c_size_t),
+            (user, "GetIconInfo", [native.HANDLE, C.POINTER(ICONINFO)], native.BOOL),
+            (gdi, "GetObjectW", [native.HANDLE, C.c_int, C.c_void_p], C.c_int),
+            (gdi, "DeleteObject", [native.HANDLE], native.BOOL),
+        ]
+        for dll, name, arguments, result in bindings:
+            function = getattr(dll, name)
+            function.argtypes, function.restype = arguments, result
+
+        def verify_identity():
+            owner = native.DWORD()
+            thread = self.win.user.GetWindowThreadProcessId(self.hwnd, C.byref(owner))
+            checks = {
+                "main_process_live": not self.child.exited(),
+                "main_pid_still_in_retained_job": self.child.pid in self.child.pids(),
+                "creation_time_matches_retained_process": self.win.creation_time(
+                    self.child.process) == self.child.record["created"],
+                "main_window_owned_by_retained_process": bool(thread) and owner.value == self.child.pid,
+            }
+            record["identity_checks"] = checks
+            if not all(checks.values()):
+                raise native.Blocked("The retained main window/process identity could not be verified.")
+            return int(thread)
+
+        original_thread = verify_identity()
+
+        def check_window():
+            if verify_identity() != original_thread:
+                raise native.Blocked("The original main-window thread identity changed.")
+
+        def describe_icon(handle, item):
+            item["icon_present"] = bool(handle)
+            if not handle:
+                return
+            information = ICONINFO()
+            item["bitmaps"] = []
+            try:
+                C.set_last_error(0)
+                ok = user.GetIconInfo(handle, C.byref(information))
+                item["get_icon_info_succeeded"] = bool(ok)
+                if not ok:
+                    item.update(error_type="GetIconInfoFailed", winerror=C.get_last_error())
+                    return
+                item["is_icon"] = bool(information.fIcon)
+                for kind, bitmap_handle in (("mask", information.hbmMask),
+                                             ("color", information.hbmColor)):
+                    bitmap = {"kind": kind, "present": bool(bitmap_handle)}
+                    item["bitmaps"].append(bitmap)
+                    if not bitmap_handle:
+                        continue
+                    metadata = BITMAP()
+                    C.set_last_error(0)
+                    size = gdi.GetObjectW(bitmap_handle, C.sizeof(metadata), C.byref(metadata))
+                    bitmap["metadata_readable"] = size == C.sizeof(metadata)
+                    if bitmap["metadata_readable"]:
+                        # Mask height can be twice icon height for monochrome
+                        # icons. Report bitmap dimensions without inferring pixels.
+                        bitmap.update(width=int(metadata.bmWidth), height=int(metadata.bmHeight),
+                                      planes=int(metadata.bmPlanes), bits_per_pixel=int(metadata.bmBitsPixel))
+                    else:
+                        bitmap.update(error_type="GetObjectFailed", winerror=C.get_last_error())
+            finally:
+                # GetIconInfo returns newly created bitmaps. Only those copies
+                # are ours to release; the borrowed source HICON is never destroyed.
+                copies = {value for value in (information.hbmMask, information.hbmColor) if value}
+                results = [bool(gdi.DeleteObject(value)) for value in copies]
+                item["returned_bitmap_count"] = len(copies)
+                item["returned_bitmaps_deleted"] = all(results)
+                if not all(results):
+                    item["bitmap_cleanup_error_type"] = "DeleteObjectFailed"
+
+        class_fallbacks = set()
+        for kind, flag, class_index in (("small", 0, -34), ("big", 1, -14), ("small2", 2, -34)):
+            check_window()
+            value = C.c_size_t()
+            item = {"source": "WM_GETICON", "kind": kind}
+            record["queries"].append(item)
+            C.set_last_error(0)
+            ok = user.SendMessageTimeoutW(self.hwnd, 0x007F, flag, 0,
+                                          0x0002 | 0x0020, 1000, C.byref(value))
+            item["message_completed"] = bool(ok)
+            if not ok:
+                item.update(error_type="SendMessageTimeoutFailed", winerror=C.get_last_error())
+                continue
+            check_window()
+            describe_icon(value.value, item)
+            if not value.value:
+                class_fallbacks.add(class_index)
+        for index in sorted(class_fallbacks):
+            check_window()
+            item = {"source": "GetClassLongPtrW", "kind": "small" if index == -34 else "big"}
+            record["queries"].append(item)
+            C.set_last_error(0)
+            value = user.GetClassLongPtrW(self.hwnd, index)
+            error = C.get_last_error()
+            check_window()
+            if not value and error:
+                item.update(error_type="GetClassLongPtrFailed", winerror=error)
+            describe_icon(value, item)
+        check_window()
+        record["completed"] = True
+
     @staticmethod
     def diagnostic_patterns(control):
         from pywinauto.uia_defines import NoPatternInterfaceError
         result = {}
         for pattern in ("invoke", "legacy_iaccessible", "toggle", "selection_item"):
             try:
-                result[pattern] = bool(getattr(control, "iface_" + pattern))
+                if pattern == "legacy_iaccessible":
+                    # pywinauto 0.6.9 exposes this public method, not an
+                    # iface_legacy_iaccessible property.
+                    control.legacy_properties()
+                    result[pattern] = True
+                else:
+                    result[pattern] = bool(getattr(control, "iface_" + pattern))
             except NoPatternInterfaceError:
                 result[pattern] = False
             except Exception as error:
@@ -446,7 +594,7 @@ class DesktopUI:
                             row["patterns"] = self.diagnostic_patterns(item)
                             if row["patterns"].get("legacy_iaccessible") is True:
                                 try:
-                                    legacy_name = str(item.iface_legacy_iaccessible.CurrentName or "")
+                                    legacy_name = str(item.legacy_properties()["Name"] or "")
                                     row["legacy_name"] = {
                                         "sha256": hashlib.sha256(legacy_name.encode("utf-8")).hexdigest(),
                                         "length": len(legacy_name),
@@ -677,7 +825,7 @@ class DesktopUI:
             return bool(item.iface_toggle.CurrentToggleState)
         except Exception:
             try:
-                return bool(item.iface_legacy_iaccessible.CurrentState & 0x10)
+                return bool(int(item.legacy_properties()["State"]) & 0x10)
             except Exception as error:
                 raise native.Blocked("Tray menu does not expose its checked state through accessibility.") from error
 
@@ -1054,6 +1202,13 @@ def run(archive, output, rounds):
                 entry.update(status="FAILED", error=str(error), exception_type=type(error).__name__)
             finally:
                 if entry["status"] != "PASS" and ui:
+                    try:
+                        ui.main_window_icon_diagnostic()
+                    except Exception as error:
+                        entry.setdefault("main_window_icon_diagnostic", {}).update(
+                            error_type=type(error).__name__,
+                            winerror=(getattr(error, "winerror", None) or
+                                      getattr(error, "errno", None)))
                     ui.notification_area_diagnostic("round_failed")
                     ui.owned_popup_diagnostic("round_failed")
                     try:

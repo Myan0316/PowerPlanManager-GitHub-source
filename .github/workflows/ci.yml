@@ -321,6 +321,14 @@ jobs:
           }
           Write-Warning 'The three-minute collector probe completed. This is not the required eight-hour acceptance.'
           exit 0
+      - name: Collect read-only source tray diagnostics after desktop failure
+        if: ${{ !cancelled() && steps.desktop_acceptance.outcome == 'failure' }}
+        run: |
+          python -X utf8 tests/windows/tray_diagnostic.py --zip "$env:PPM_ACCEPTANCE_ZIP" --output-dir "$env:RUNNER_TEMP/ppm-tray-diagnostic"
+          $diagnosticExit = $LASTEXITCODE
+          if (-not (Test-Path -LiteralPath "$env:RUNNER_TEMP/ppm-tray-diagnostic/tray-diagnostic.json" -PathType Leaf)) { throw 'The read-only source tray diagnostic did not produce its public report.' }
+          Write-Warning 'This read-only source diagnostic is not packaged GUI acceptance. The desktop acceptance failure remains unresolved.'
+          exit $diagnosticExit
       - name: Upload native desktop evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -333,5 +341,6 @@ jobs:
             ${{ runner.temp }}/ppm-soak-evidence/resource-soak.json
             ${{ runner.temp }}/ppm-soak-evidence/resource-samples.csv
             ${{ runner.temp }}/ppm-soak-evidence/resource-timeline.jsonl
+            ${{ runner.temp }}/ppm-tray-diagnostic/tray-diagnostic.json
           if-no-files-found: ignore
           retention-days: 14
