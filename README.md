@@ -4,6 +4,10 @@
 
 ## 主要功能
 
+- **从预设创建**：选择四种场景之一，在创建独立副本前调整 AC/DC 参数，可选择是否立即启用。
+- **计划对比与待机体检**：比较两份计划，筛选差异和单侧设置，查看睡眠状态、上次唤醒和阻止睡眠的活动。
+- **硬件状态**：在前台查看当前设备可提供的 CPU、GPU、供电和电池数据。
+- **自动切换与托盘**：从通知区切换计划，按应用进程启用目标计划，并在全部退出后延迟回切。自动切换默认关闭。
 - **电源计划管理**：查看并切换启用计划，支持复制、重命名、删除，以及 `.pow` 文件导出、导入与从备份恢复为新计划。
 - **高级参数编辑**：按分类与关键字搜索电源设置，独立保留 AC/DC 多项修改草稿；保存前预览变更、自动备份并读回核对。
 - **隐藏项与按需提权**：支持查看、解除与恢复 Windows 隐藏电源设置属性；主程序以普通权限运行，仅在实际写入需要授权时按需请求同账户 Windows UAC。
@@ -11,15 +15,17 @@
 
 ## 下载与版本状态
 
-**[下载 v0.4.0 预览版 (Pre-release)](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases/tag/v0.4.0)** · **[v0.4.0 发布说明](docs/RELEASE_NOTES_v0.4.0.md)** · **[使用指南](docs/USER_GUIDE.md)** · [下载 v0.3.2 稳定版](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases/latest)（[v0.3.2 说明](docs/RELEASE_NOTES_v0.3.2.md)）
+本分支开发 **v0.5.0**。具体构建版本见 [version.py](src/core/version.py)。下方保留历史下载入口，已公开的预发布版和正式版请以 [GitHub Releases](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases) 的标记为准。请从同一版本下载便携包和校验文件。
 
-- **v0.4.0（Pre-release 预览版）**：全新 Python + WebView2 桌面实现，主分支现已切换为该版本源码。普通完整性环境原生启动、125% / 150% 系统缩放、真实电源计划操作流程及自动化回归测试均已通过；交互式 UAC 弹窗同意/取消、隐藏属性真实写入恢复及干净无 Python 机器验证将在正式版前完成，详见 [v0.4.0 预览版说明与验证矩阵](docs/RELEASE_NOTES_v0.4.0.md)。
-- **v0.3.2（Latest 稳定版）**：旧版 PowerShell / WinForms 实现，仍可在 Releases 下载使用；对应源码保留在 Git 历史记录中。
+**[下载最新稳定版](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases/latest)** · **[v0.5.0 使用指南](docs/USER_GUIDE.md)** · [v0.4.0 预览版](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases/tag/v0.4.0) · [v0.3.2 说明](docs/RELEASE_NOTES_v0.3.2.md)
 
-## 便携版使用说明（v0.4.0）
+- **v0.4.0** 引入 Python + WebView2 桌面实现，详见 [v0.4.0 验证矩阵](docs/RELEASE_NOTES_v0.4.0.md)。
+- **v0.3.2** 使用旧版 PowerShell / WinForms 实现，对应源码保留在 Git 历史记录中。
+
+## Python 便携版使用说明
 
 1. **运行环境**：Windows 10 / 11 x64、.NET Framework 4.8、Microsoft Edge WebView2 Evergreen Runtime（无需安装 Python）。
-2. **完整解压运行**：将 `PowerPlanManager-v0.4.0-win-x64.zip` **完整解压**到桌面或文档等普通本地目录，保留同级 `_internal` 文件夹，以普通权限运行 `PowerPlanManager.exe`（请勿仅复制单文件或在压缩包内直接双击）。
+2. **完整解压运行**：将 `PowerPlanManager-v<版本>-win-x64.zip` **完整解压**到桌面或文档等普通本地目录，保留同级 `_internal` 文件夹，以普通权限运行 `PowerPlanManager.exe`（请勿仅复制单文件或在压缩包内直接双击）。
 3. **下载校验与解除锁定**：程序当前未做代码签名。下载后建议先核对 `.zip.sha256`；若浏览器下载触发拦截提示，确认信任后可在 ZIP 文件“属性”中勾选“解除锁定”再解压。
 4. **本地数据目录**：自动备份（`Backups`）、隐藏属性备份（`VisibilityBackups`）、外观偏好（`appearance.json`）及启动诊断日志均保存在 `%LOCALAPPDATA%\PowerPlanManager`。
 5. **注意事项**：按需提权仅支持当前同一 Windows 账户授权；隐藏项显示属性对本机所有电源计划生效，且系统保存读回成功不代表底层硬件或厂商策略一定支持该设置。详细操作说明请参阅 [使用指南](docs/USER_GUIDE.md)。
@@ -52,6 +58,12 @@ if ($LASTEXITCODE -ne 0) { throw '环境预检未通过' }
 & $python -X utf8 -m unittest discover -s tests/python -p "test_*.py"
 node tests/web/t001-ui-flow.test.mjs
 node tests/web/t003-elevation-ui.test.mjs
+node tests/web/monitor-lifecycle.test.mjs
+
+# Chrome 布局回归，需安装 Chrome
+npm install --prefix "$devRoot/layout" --no-save --ignore-scripts playwright@1.66.0
+$env:NODE_PATH = Join-Path $devRoot 'layout/node_modules'
+node tests/web/browser-layout.cjs
 
 # 构建便携包（自动执行测试门禁，产物默认输出至 $devRoot/build/dist/）
 & $python -m pip install -r requirements-build.txt
@@ -62,7 +74,7 @@ pwsh -NoProfile -File scripts/export-source.ps1
 pwsh -NoProfile -File scripts/publish-release.ps1
 ```
 
-版本唯一来源为 `src/core/version.py`；GitHub Actions 会在推送或 PR 时自动运行测试并构建便携包产物。
+版本唯一来源为 `src/core/version.py`。GitHub Actions 在推送或 PR 时运行测试并构建便携包。浏览器模拟只验证界面。最终程序包的真实桌面、电源副本、干净机和长稳验证见 [Windows 验收说明](docs/WINDOWS_ACCEPTANCE.md) 和 [验收用例](docs/REQUIREMENTS_v0.5.0-rc2.md)。
 
 ## 项目结构
 
