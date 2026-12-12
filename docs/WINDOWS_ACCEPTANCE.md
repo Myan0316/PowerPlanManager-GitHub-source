@@ -40,7 +40,7 @@ SHA-256 应来自已确认的本轮构建清单；只对正在下载的同一个
 
 若已有专用测试 venv，可附加 `-VenvDirectory 'D:\PPM test venv'`；它必须是 Python 3.11 x64，且 `include-system-site-packages=false`。传入已有 venv 的 Python 路径也可复用该环境。脚本会在这个明确选定的 venv 中安装所列依赖，不修改全局 Python。
 
-入口不自行提权、不更改 UAC、附件策略或 PowerShell 执行策略。如现有策略阻止运行经核对的源码脚本，按该测试机已有管理流程处理；保留**便携 ZIP** 的真实下载标记。
+入口不自行提权、不更改 UAC、附件策略或 PowerShell 执行策略。推荐使用已获准运行项目脚本的 PowerShell 7，分发检查会沿用同一主机。Windows PowerShell 5.1 入口仍使用系统自带主机。如现有策略阻止脚本，按测试机已有管理流程处理。保留**便携 ZIP** 的真实下载标记。建议用较短的独立证据目录，例如 `-EvidenceDirectory "$env:LOCALAPPDATA\PPM-Evidence"`，为系统备份文件名留出路径长度。
 
 ### 运行期间
 

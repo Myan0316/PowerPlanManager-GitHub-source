@@ -820,6 +820,14 @@ class Acceptance:
                 self.api.operation("save", {"id": identifier, "setting": setting,
                                             "ac": target[0], "dc": target[1]})
             except (RuntimeError, self.elevation.ElevationError) as error:
+                if not injected:
+                    cause = error
+                    while cause.__cause__ is not None:
+                        cause = cause.__cause__
+                    raise AssertionError(
+                        f"Save stopped before injection: {type(error).__name__}, "
+                        f"cause={type(cause).__name__}, winerror={getattr(cause, 'winerror', None)}"
+                    ) from error
                 message = str(error)
             else:
                 raise AssertionError("Injected failure was reported as success.")
@@ -1126,9 +1134,11 @@ def main():
         require(metadata["inputs"] == source_snapshot(), "Final ZIP does not match the production sources under acceptance.")
         report.update(zip_sha256=zip_hash, version=metadata["version"],
                       public_source_count=len(metadata["inputs"]), final_zip_source_hashes_match=True)
-        for key in ("LOCALAPPDATA", "APPDATA", "TEMP", "TMP"):
+        # Leave room for the production GUID/timestamp backup filename on
+        # systems where a 260-character rename fails before fault injection.
+        for key, subdir in (("LOCALAPPDATA", "l"), ("APPDATA", "a"), ("TEMP", "t"), ("TMP", "m")):
             previous_environment[key] = os.environ.get(key)
-            folder = base / "profile" / key
+            folder = base / subdir
             folder.mkdir(parents=True, exist_ok=True)
             os.environ[key] = str(folder)
         acceptance = Acceptance(report, base)

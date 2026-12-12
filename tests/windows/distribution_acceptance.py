@@ -35,11 +35,21 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def powershell(script, arguments=(), *, directory, timeout=90):
+def evidence_host(path):
+    if path is None:
+        return Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    if not path.is_absolute():
+        raise ValueError("The controller must provide an absolute PowerShell path.")
+    resolved = path.resolve(strict=True)
+    if resolved.name.lower() != "pwsh.exe" or not resolved.is_file():
+        raise ValueError("Expected the PowerShell 7 controller executable.")
+    return resolved
+
+
+def powershell(script, arguments=(), *, directory, host, timeout=90):
     path = directory / ("fixed-" + sha(script.encode())[:12] + ".ps1")
     path.write_text(script, encoding="utf-8-sig")
-    executable = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    result = subprocess.run([str(executable), "-NoProfile", "-NonInteractive", "-STA",
+    result = subprocess.run([str(host), "-NoProfile", "-NonInteractive", "-STA",
                              "-File", str(path), *map(str, arguments)],
                             capture_output=True, timeout=timeout, creationflags=0x08000000)
     if result.returncode:
@@ -48,7 +58,7 @@ def powershell(script, arguments=(), *, directory, timeout=90):
     return result.stdout.decode("utf-8-sig", errors="replace").strip()
 
 
-def environment_inventory(directory):
+def environment_inventory(directory, host):
     import winreg
     policy = {}
     key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
@@ -75,7 +85,7 @@ try { $result.hyperv = Get-WindowsOptionalFeature -Online -FeatureName Microsoft
 catch { $result.hyperv = @{available=$false; reason='Feature query unavailable or feature absent'} }
 $result | ConvertTo-Json -Depth 6 -Compress
 """
-    result = json.loads(powershell(script, directory=directory))
+    result = json.loads(powershell(script, directory=directory, host=host))
     result.update(uac_policy=policy, python_present=True, python_version=platform.python_version(),
                   inventory_executed_by="external Python test controller",
                   runner_environment=os.environ.get("RUNNER_ENVIRONMENT"),
@@ -184,7 +194,7 @@ def validate_zip_members(archive):
         return files
 
 
-def shell_extract(archive, destination, work):
+def shell_extract(archive, destination, work, host):
     files = validate_zip_members(archive)
     destination.mkdir(parents=True, exist_ok=False)
     expected = work / ("expected-" + sha(str(destination).encode())[:12] + ".json")
@@ -212,7 +222,7 @@ do {
 } while ([DateTime]::UtcNow -lt $end)
 if (-not $complete) { throw 'Windows Shell extraction did not complete before deadline.' }
 """
-    powershell(script, (archive, destination, expected), directory=work, timeout=100)
+    powershell(script, (archive, destination, expected), directory=work, host=host, timeout=100)
     for item in files:
         actual = destination / item["path"]
         if sha(actual.read_bytes()) != item["sha256"]:
@@ -305,7 +315,7 @@ def synthetic_motw(report, archive, work, win, token, user):
                  ["--unblock-self-test", output], native.isolated_environment(work / "synthetic-profile"), action)
 
 
-def browser_chain(report, archive, download_report, browser_zip, work, win, token, user):
+def browser_chain(report, archive, download_report, browser_zip, work, win, token, user, host):
     state = {}
     local_source = browser_zip is not None
     extraction_case = ("operator_supplied_marked_zip_extraction" if local_source else
@@ -341,7 +351,7 @@ def browser_chain(report, archive, download_report, browser_zip, work, win, toke
             if sha(transport.read_bytes()) != data["artifact_sha256"] or zone(transport)["zone_id"] != 3:
                 raise AssertionError("Downloaded artifact bytes or recorded Internet mark changed.")
             outer = work / "浏览器下载 解压"
-            shell_extract(transport, outer, work)
+            shell_extract(transport, outer, work, host)
             candidates = list(outer.rglob(archive.name))
             if len(candidates) != 1 or sha(candidates[0].read_bytes()) != sha(archive.read_bytes()):
                 raise AssertionError("Browser artifact does not contain the exact final portable ZIP.")
@@ -350,7 +360,7 @@ def browser_chain(report, archive, download_report, browser_zip, work, win, toke
         if zone(portable)["zone_id"] != 3:
             raise native.Blocked("Windows Shell did not propagate the real Internet mark to the portable ZIP.")
         extracted = work / "中文 空格 浏览器便携包"
-        shell_extract(portable, extracted, work)
+        shell_extract(portable, extracted, work, host)
         package = extracted / "PowerPlanManager"
         package_files(package)
         entry["assembly_zones_before_startup"] = {name: zone(package / name) for name in ALLOWLIST}
@@ -407,7 +417,7 @@ def runtime_error_acknowledgement(controls):
     return None
 
 
-def runtime_unavailable(report, archive, work, win, token, user, evidence):
+def runtime_unavailable(report, archive, work, win, token, user, evidence, host):
     exe, _, _ = native.extract_archive(archive, work / "运行时缺失 提示")
     environment = native.isolated_environment(work / "missing-runtime-profile")
     empty = work / "empty-fixed-webview-runtime"
@@ -556,7 +566,8 @@ try {
             # The fixed missing-runtime message contains no arbitrary user data.
             if valid_message:
                 screenshot = evidence / "runtime-unavailable.png"
-                powershell(screenshot_script, (window, child.pid, child.record["created"], screenshot), directory=work, timeout=15)
+                powershell(screenshot_script, (window, child.pid, child.record["created"], screenshot),
+                           directory=work, host=host, timeout=15)
                 entry["screenshot"] = screenshot.name
         except Exception as error:
             capture_error = str(error)
@@ -580,12 +591,14 @@ try {
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--powershell-exe", type=Path, help="Absolute pwsh.exe from the invoking controller.")
     parser.add_argument("--zip", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--download-report", type=Path)
     parser.add_argument("--browser-zip", type=Path,
                         help="Local final ZIP with an existing Internet mark; browser provenance remains operator evidence.")
     args = parser.parse_args()
+    host = evidence_host(args.powershell_exe)
     if args.download_report and args.browser_zip:
         parser.error("Use either captured browser evidence or an operator-supplied ZIP, not both.")
     archive, output = args.zip.resolve(strict=True), args.output_dir.resolve()
@@ -601,7 +614,7 @@ def main():
         profile = Path(os.environ["LOCALAPPDATA"]).resolve(strict=True)
         work = Path(tempfile.mkdtemp(prefix="ppm-distribution-", dir=profile))
         try:
-            report["environment"] = environment_inventory(work)
+            report["environment"] = environment_inventory(work, host)
         except Exception as error:
             report["environment"] = {"status": "BLOCKED", "error": str(error),
                                      "python_present": True, "clean_machine_without_python": False}
@@ -622,8 +635,8 @@ def main():
             ("synthetic_motw_setup", lambda: synthetic_motw(report, archive, work, win, token, user)),
             ("browser_chain_setup", lambda: browser_chain(
                 report, archive, args.download_report.resolve() if args.download_report else None,
-                args.browser_zip, work, win, token, user)),
-            ("runtime_unavailable_setup", lambda: runtime_unavailable(report, archive, work, win, token, user, output)),
+                args.browser_zip, work, win, token, user, host)),
+            ("runtime_unavailable_setup", lambda: runtime_unavailable(report, archive, work, win, token, user, output, host)),
         ):
             try:
                 operation()

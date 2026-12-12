@@ -308,7 +308,11 @@ try {
     if ($Mode -in @('Automated','All')) {
         Invoke-AcceptancePhase 'power' 'tests/windows/power_acceptance.py' 'power-acceptance.json' @('--allow-local-disposable-writes') $true
         Invoke-AcceptancePhase 'desktop' 'tests/windows/desktop_acceptance.py' 'desktop-acceptance.json' @('--cycles','20') $true
-        Invoke-AcceptancePhase 'distribution' 'tests/windows/distribution_acceptance.py' 'distribution-acceptance.json' @('--browser-zip',$zipPath) $false
+        $distributionArgs = @('--browser-zip',$zipPath)
+        if ($PSVersionTable.PSEdition -eq 'Core') {
+            $distributionArgs += @('--powershell-exe',(Join-Path $PSHOME 'pwsh.exe'))
+        }
+        Invoke-AcceptancePhase 'distribution' 'tests/windows/distribution_acceptance.py' 'distribution-acceptance.json' $distributionArgs $false
     }
     if ($Mode -in @('Soak','All')) {
         Invoke-AcceptancePhase 'soak' 'tests/windows/resource_soak.py' 'resource-soak.json' @('--allow-local-disposable-writes','--hours','8','--sample-seconds','900') $true

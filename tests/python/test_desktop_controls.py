@@ -1,11 +1,34 @@
 """Simulated UIA providers, no desktop access or system writes."""
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "windows"), *sys.path]):
     import desktop_acceptance as desktop
+    import distribution_acceptance as distribution
+
+
+class DistributionHostTests(unittest.TestCase):
+    def test_explicit_host_must_be_absolute_pwsh(self):
+        with self.assertRaises(ValueError):
+            distribution.evidence_host(Path("pwsh.exe"))
+        with self.assertRaises(ValueError):
+            distribution.evidence_host(Path(sys.executable))
+
+    def test_controller_host_with_spaces_uses_file_without_policy_changes(self):
+        with tempfile.TemporaryDirectory(prefix="test host ") as directory:
+            path = Path(directory) / "pwsh.exe"
+            path.touch()
+            host = distribution.evidence_host(path)
+            with patch.object(distribution.subprocess, "run", return_value=Mock(
+                    returncode=0, stdout=b"ok")) as run:
+                self.assertEqual(distribution.powershell("Write-Output ok", directory=path.parent,
+                                                        host=host), "ok")
+            command = run.call_args.args[0]
+            self.assertEqual(command[:-1], [str(path.resolve()), "-NoProfile", "-NonInteractive", "-STA", "-File"])
+            self.assertEqual(Path(command[-1]).read_text(encoding="utf-8-sig"), "Write-Output ok")
 
 
 class DesktopControlTests(unittest.TestCase):
