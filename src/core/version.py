@@ -1,5 +1,5 @@
 """Single source for the Python application's release identity."""
-VERSION = "0.5.0-rc1"
+VERSION = "0.5.0-rc2"
 PRODUCT_NAME = "PowerPlanManager"
 DISPLAY_NAME = "电源计划管理器"
 TITLE = f"{DISPLAY_NAME} v{VERSION}"

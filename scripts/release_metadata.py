@@ -18,7 +18,8 @@ PUBLIC_ROOT = ('LICENSE', '.gitignore', '.gitattributes', '.editorconfig',
                f'docs/RELEASE_NOTES_v{VERSION}.md',
                'docs/REQUIREMENTS_v0.4.0_GA.md',
                'docs/REQUIREMENTS_v0.5.0.md',
-               'docs/REQUIREMENTS_v0.5.0-rc2.md')
+               'docs/REQUIREMENTS_v0.5.0-rc2.md',
+               'docs/REVIEW_RULES.md', 'docs/WINDOWS_ACCEPTANCE.md')
 SOURCE_EXTENSIONS = {'.ps1', '.cs', '.cmd', '.py', '.html', '.css', '.js', '.mjs', '.cjs'}
 SOURCE_DIRECTORIES = ('src', 'scripts', 'tests')
 

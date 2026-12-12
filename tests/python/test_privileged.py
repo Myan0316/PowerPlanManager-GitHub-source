@@ -210,6 +210,7 @@ class CancellationTests(unittest.TestCase):
         fake = support.MockPowerCfg()
         with patch.dict(os.environ, {"LOCALAPPDATA": temp.name}), \
                 patch.object(power_plans, "read_timeouts", return_value={}), \
+                patch.object(power_plans, "_read_plan_name", side_effect=fake.native_plan_name), \
                 patch.object(system, "powercfg", fake):
             baseline = settings.get_managed_setting(
                 support.PLAN_B, support.GROUP, support.RANGE
@@ -250,6 +251,7 @@ class ActivateRouteTests(unittest.TestCase):
         self.stack = [
             patch.dict(os.environ, {"LOCALAPPDATA": self.temp.name}),
             patch.object(power_plans, "read_timeouts", return_value={}),
+            patch.object(power_plans, "_read_plan_name", side_effect=self.fake.native_plan_name),
             patch.object(system, "powercfg", self.fake),
             patch.object(privileged.elevation, "is_process_elevated",
                          return_value=False),

@@ -509,16 +509,16 @@ def _read_setting(plan_id: str, group_id: str, setting_id: str
         ) from error
 
 
-def _verify_name(plan_id: str, expected: str, target: str) -> None:
+def _verify_name(plan_id: str, target: str) -> None:
     plan = _post_read(
         lambda: _current_plan(plan_id), "重命名后无法读回计划，结果未确认。"
     )
     if plan["name"] == target:
         return
-    if plan["name"] != expected:
-        raise elevation.PrimitiveDenied(
-            "目标名称在写入前已改变，已停止写入。", code="state_changed"
-        )
+    # The command has already returned success. A different name can be a
+    # failed write, a lossy/unreliable read, or an external write that raced
+    # ours; none proves that this operation made no change. Keep the API's
+    # unknown-state guard engaged until a real refresh reconciles the target.
     raise elevation.PrimitiveDenied(
         "重命名后读回的名称不一致，结果未确认。", code="unconfirmed",
         unconfirmed=True,
@@ -601,7 +601,7 @@ def _execute(session: elevation.SessionConfig, command: str,
                 "计划名称在授权前已改变，已停止写入。", code="state_changed"
             )
         _run_powercfg("/changename", plan_id, name)
-        _verify_name(plan_id, expected, name)
+        _verify_name(plan_id, name)
         return {"Changed": True, "PlanId": plan_id, "Name": name}
 
     if command == "delete":

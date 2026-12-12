@@ -14,6 +14,7 @@ class ReapplyActivePlanTests(unittest.TestCase):
         self.windows = support.MockPowerCfg()
         self.temp = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.object(system, "powercfg", self.windows))
+        self.enterContext(patch.object(power_plans, "_read_plan_name", side_effect=self.windows.native_plan_name))
         self.enterContext(patch.object(power_plans, "read_timeouts", return_value={}))
         self.enterContext(patch.object(elevation, "is_process_elevated", return_value=False))
 

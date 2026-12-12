@@ -38,8 +38,10 @@ jobs:
           ./scripts/dev-check.ps1 -Python $python -Dist "$env:RUNNER_TEMP/ppm-dist" -Work "$env:RUNNER_TEMP/ppm-work"
           $tokens = $null
           $parseErrors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'tests/windows/clean_machine_acceptance.ps1'), [ref]$tokens, [ref]$parseErrors) | Out-Null
-          if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+          foreach ($script in @('tests/windows/clean_machine_acceptance.ps1', 'scripts/run-acceptance.ps1')) {
+            [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $script), [ref]$tokens, [ref]$parseErrors) | Out-Null
+            if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+          }
       - name: Test Chromium layouts
         run: |
           $layoutRoot = Join-Path $env:RUNNER_TEMP 'ppm-layout'
@@ -86,6 +88,21 @@ jobs:
           if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
           python -X utf8 tests/windows/native_ci.py --zip $archives[0].FullName --output-dir "$env:RUNNER_TEMP/ppm-native-evidence"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify local acceptance entry rejects the wrong build hash
+        if: ${{ !cancelled() && steps.portable.outcome == 'success' }}
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-dist" -Filter '*.zip' -File)
+          if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
+          $controller = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
+          & $controller -NoProfile -File scripts/run-acceptance.ps1 -Zip $archives[0].FullName -ExpectedSha256 ('0' * 64) -EvidenceDirectory "$env:RUNNER_TEMP/ppm-entry-negative" -Mode Automated
+          $entryExit = $LASTEXITCODE
+          $reports = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-entry-negative" -Filter acceptance-summary.json -Recurse -File | Where-Object {$_.Directory.Name -ne 'share'})
+          if ($entryExit -ne 1 -or $reports.Count -ne 1) { throw 'Wrong-hash entry must return one FAILED report and exit 1.' }
+          $entryResult = Get-Content -LiteralPath $reports[0].FullName -Raw | ConvertFrom-Json
+          if ($entryResult.status -ne 'FAILED' -or @($entryResult.phases.PSObject.Properties).Count -ne 0) { throw 'Wrong-hash entry did not stop before acceptance phases.' }
+          if ($entryResult.sharing.status -ne 'CREATED') { throw 'Wrong-hash diagnostic sharing package was not created.' }
+          Write-Output 'The local entry rejected the wrong SHA-256 before running acceptance phases.'
+          exit 0
       - name: Upload native Windows evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -109,12 +126,33 @@ jobs:
           python -X utf8 tests/windows/power_acceptance.py --zip $archives[0].FullName --output-dir "$env:RUNNER_TEMP/ppm-power-evidence" --allow-disposable-ci-writes
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Exercise packaged desktop and tray for 20 cycles
-        if: ${{ !cancelled() && steps.acceptance_tools.outcome == 'success' && steps.power_acceptance.outcome == 'success' }}
+        id: desktop_acceptance
+        if: ${{ !cancelled() && steps.acceptance_tools.outcome == 'success' && steps.portable.outcome == 'success' }}
         run: |
+          $powerReport = Join-Path $env:RUNNER_TEMP 'ppm-power-evidence/power-acceptance.json'
+          if (-not (Test-Path -LiteralPath $powerReport)) { throw 'Power restoration evidence is missing; desktop writes will not run.' }
+          $powerResult = Get-Content -LiteralPath $powerReport -Raw | ConvertFrom-Json
+          if ($powerResult.restoration.status -ne 'PASS') { throw 'Original power state was not verified restored; desktop writes will not run.' }
           $archives = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-dist" -Filter '*.zip' -File)
           if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
           python -X utf8 tests/windows/desktop_acceptance.py --zip $archives[0].FullName --output-dir "$env:RUNNER_TEMP/ppm-desktop-evidence" --cycles 20
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Validate continuous resource collector with a three-minute probe
+        if: ${{ !cancelled() && steps.desktop_acceptance.outcome == 'success' }}
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-dist" -Filter '*.zip' -File)
+          if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
+          python -X utf8 tests/windows/resource_soak.py --zip $archives[0].FullName --output-dir "$env:RUNNER_TEMP/ppm-soak-evidence" --allow-disposable-ci-writes --hours 0.05 --sample-seconds 20
+          $probeExit = $LASTEXITCODE
+          $probe = Get-Content -LiteralPath "$env:RUNNER_TEMP/ppm-soak-evidence/resource-soak.json" -Raw | ConvertFrom-Json
+          if ($probeExit -ne 2 -or $probe.status -ne 'INCOMPLETE' -or $probe.collection_status -ne 'COMPLETED' -or $probe.power.restoration_status -ne 'PASS' -or $probe.samples.Count -lt 10) {
+            throw 'Resource collector probe did not complete or restore its power-plan copies.'
+          }
+          if (@($probe.samples | Where-Object {-not $_.complete}).Count -or @($probe.measurement_errors).Count) {
+            throw 'Resource collector probe has missing native measurements.'
+          }
+          Write-Warning 'The three-minute collector probe completed. This is not the required eight-hour acceptance.'
+          exit 0
       - name: Download this build through real Chrome
         if: ${{ !cancelled() && steps.portable.outcome == 'success' }}
         continue-on-error: true
@@ -131,7 +169,15 @@ jobs:
           $archives = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-dist" -Filter '*.zip' -File)
           if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
           python -X utf8 tests/windows/distribution_acceptance.py --zip $archives[0].FullName --output-dir "$env:RUNNER_TEMP/ppm-distribution-evidence" --download-report "$env:RUNNER_TEMP/ppm-distribution-evidence/browser-download.json"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $distributionExit = $LASTEXITCODE
+          $distributionResult = Get-Content -LiteralPath "$env:RUNNER_TEMP/ppm-distribution-evidence/distribution-acceptance.json" -Raw | ConvertFrom-Json
+          if ($distributionExit -eq 2 -and $distributionResult.implemented_checks_status -eq 'PASS') {
+            # This job only gates implemented native checks. The complete RC2
+            # matrix, including a clean VM, UAC and hardware evidence, remains
+            # an explicit separate merge/release requirement.
+            Write-Warning 'Native distribution subcases passed. Full RC2 acceptance remains BLOCKED pending external evidence.'
+          } elseif ($distributionExit -ne 0) { exit $distributionExit }
+          exit 0
       - name: Upload native acceptance evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -144,5 +190,8 @@ jobs:
             ${{ runner.temp }}/ppm-distribution-evidence/distribution-acceptance.json
             ${{ runner.temp }}/ppm-distribution-evidence/browser-download.json
             ${{ runner.temp }}/ppm-distribution-evidence/*.png
+            ${{ runner.temp }}/ppm-soak-evidence/resource-soak.json
+            ${{ runner.temp }}/ppm-soak-evidence/resource-samples.csv
+            ${{ runner.temp }}/ppm-soak-evidence/resource-timeline.jsonl
           if-no-files-found: ignore
           retention-days: 14

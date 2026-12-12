@@ -8,7 +8,8 @@ plan targets. Run sequentially with other power tests on a disposable runner.
 A complete run is 20 real launches, five of each close-action/auto-switch mode.
 The trigger name is deliberately absent; matching-process switching belongs to
 the separate power acceptance test. Missing UI Automation or notification-area
-support is BLOCKED, never a synthetic pass. Screenshots contain only this app.
+support is BLOCKED, never a synthetic pass. Only disposable CI collects editor
+region screenshots; local runs rely on UI read-back and process evidence.
 """
 
 import argparse
@@ -458,6 +459,18 @@ class DesktopUI:
         self.invoke(button)
 
     def screenshot(self, name):
+        if not (os.environ.get("GITHUB_ACTIONS") == "true"
+                and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"):
+            # capture_as_image may read screen pixels, including another app
+            # or a notification that covers our controls. A local desktop is
+            # not a controlled screenshot surface, including self-hosted CI.
+            # Preserve textual evidence without collecting any pixels. This
+            # does not skip GUI checks.
+            self.record.setdefault("screenshots_not_collected", []).append({
+                "requested_file": name,
+                "reason": "Screen-region capture is restricted to disposable GitHub-hosted CI to avoid collecting overlapping private content.",
+            })
+            return
         from pywinauto.win32structures import RECT
         self.window.set_focus()
         # Capture only the fixed editor controls and numeric draft values.

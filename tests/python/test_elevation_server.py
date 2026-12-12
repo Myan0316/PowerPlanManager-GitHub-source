@@ -26,6 +26,7 @@ class ServerExecutionTests(unittest.TestCase):
         self.stack = [
             patch.dict(os.environ, {"LOCALAPPDATA": self.temp.name}),
             patch.object(power_plans, "read_timeouts", return_value={}),
+            patch.object(power_plans, "_read_plan_name", side_effect=self.fake.native_plan_name),
             patch.object(system, "powercfg", self.fake),
         ]
         for patcher in self.stack:
@@ -147,6 +148,59 @@ class ServerExecutionTests(unittest.TestCase):
                 {"PlanId": support.PLAN_A, "ExpectedName": "平衡 (默认)"},
             )
         self.assertEqual([], self.fake.writes())
+
+    def test_rename_rejects_stale_name_before_writing(self):
+        config = elevation.SessionConfig(
+            operation="rename", plan_id=support.PLAN_B, name="requested"
+        ).validate()
+        with self.assertRaises(elevation.PrimitiveDenied) as caught:
+            elevation_server.execute_local(config, "changename", {
+                "PlanId": support.PLAN_B, "Name": "requested", "ExpectedName": "stale",
+            })
+        self.assertEqual("state_changed", caught.exception.code)
+        self.assertFalse(caught.exception.unconfirmed)
+        self.assertNotIn("/changename", self.fake.verbs())
+
+    def test_rename_external_change_after_write_is_unknown(self):
+        config = elevation.SessionConfig(
+            operation="rename", plan_id=support.PLAN_B, name="requested"
+        ).validate()
+
+        def raced(*arguments, **options):
+            result = self.fake(*arguments, **options)
+            if arguments[0] == "/changename":
+                self.fake.plans[support.PLAN_B]["name"] = "external after write"
+            return result
+
+        with patch.object(system, "powercfg", side_effect=raced):
+            with self.assertRaises(elevation.PrimitiveDenied) as caught:
+                elevation_server.execute_local(config, "changename", {
+                    "PlanId": support.PLAN_B, "Name": "requested", "ExpectedName": "测试计划",
+                })
+        self.assertEqual("unconfirmed", caught.exception.code)
+        self.assertTrue(caught.exception.unconfirmed)
+        self.assertEqual(1, self.fake.verbs().count("/changename"))
+        self.assertEqual("external after write", self.fake.plans[support.PLAN_B]["name"])
+
+    def test_rename_name_read_failure_after_write_is_unknown(self):
+        config = elevation.SessionConfig(
+            operation="rename", plan_id=support.PLAN_B, name="requested"
+        ).validate()
+
+        def read_name(plan_id):
+            if plan_id == support.PLAN_B and "/changename" in self.fake.verbs():
+                raise OSError("name read failed after write")
+            return self.fake.native_plan_name(plan_id)
+
+        with patch.object(power_plans, "_read_plan_name", side_effect=read_name):
+            with self.assertRaises(elevation.PrimitiveDenied) as caught:
+                elevation_server.execute_local(config, "changename", {
+                    "PlanId": support.PLAN_B, "Name": "requested", "ExpectedName": "测试计划",
+                })
+        self.assertEqual("unconfirmed", caught.exception.code)
+        self.assertTrue(caught.exception.unconfirmed)
+        self.assertEqual(1, self.fake.verbs().count("/changename"))
+        self.assertEqual("requested", self.fake.plans[support.PLAN_B]["name"])
 
     def test_delete_rejects_stale_expected_name(self):
         config = elevation.SessionConfig(

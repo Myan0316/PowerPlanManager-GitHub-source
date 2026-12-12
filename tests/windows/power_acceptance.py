@@ -309,12 +309,23 @@ class Acceptance:
             items.append(request)
             native_keys.append(item["Key"])
         previous = self.power.get_active_plan_id()
-        result = self.presets.create(base, "PPM 验收 " + preset_id + " " + uuid.uuid4().hex[:8],
-                                     items, activate=bool(index % 2))
+        expected_name = "PPM 验收 " + preset_id + " " + uuid.uuid4().hex[:8]
+        result = self.presets.create(base, expected_name, items, activate=bool(index % 2))
         identifier = result["PlanId"]
         require(identifier in self.owned and identifier not in self.original, "Preset did not create an independent registered GUID.")
         require(result["Complete"] and not result["Unconfirmed"] and not result["Failed"],
                 "Preset did not complete: " + json.dumps(result, ensure_ascii=False))
+        native_name = self.power._read_plan_name(identifier)
+        cli_names = [match.group(2) for line in self.system.powercfg("/list").splitlines()
+                     if (match := self.power.PLAN.search(line)) and match.group(1).lower() == identifier]
+        require(native_name == expected_name, "The created preset's exact Unicode name did not read back.")
+        require(len(cli_names) == 1, "The created preset could not be located in CLI name evidence.")
+        name_evidence = {"expected_sha256": digest(expected_name.encode("utf-8")),
+                         "native_sha256": digest(native_name.encode("utf-8")),
+                         "cli_sha256": digest(cli_names[0].encode("utf-8")),
+                         "native_matches_expected": native_name == expected_name,
+                         "cli_matches_native": cli_names[0] == native_name,
+                         "scope": "only this run's newly created preset; original names omitted"}
         value_hash = self.verify_values(identifier, expected, native_keys)
         require(snapshot_values(self.settings.snapshot(base, True)) == self.original[base]["values"],
                 "Preset changed its base plan.")
@@ -330,7 +341,7 @@ class Acceptance:
                 "selected_keys": native_keys, "omitted_key": omitted["Key"] if omitted else None,
                 "local_skips": [{"key": item["Key"], "status": item["Status"], "note": item.get("Note")}
                                 for item in preview["Items"] if not item.get("Selected")],
-                "custom_value": tweak, "values_sha256": value_hash,
+                "custom_value": tweak, "values_sha256": value_hash, "unicode_name_readback": name_evidence,
                 "export_sha256": digest(exported.read_bytes()), "deleted_after_readback": True}
 
     def validation_case(self):

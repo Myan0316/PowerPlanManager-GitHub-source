@@ -11,6 +11,7 @@ class PresetCompletionTests(unittest.TestCase):
     def setUp(self):
         self.windows = support.MockPowerCfg()
         self.enterContext(patch.object(system, "powercfg", self.windows))
+        self.enterContext(patch.object(power_plans, "_read_plan_name", side_effect=self.windows.native_plan_name))
         self.enterContext(patch.object(power_plans, "read_timeouts", return_value={}))
         self.enterContext(patch.object(elevation, "is_process_elevated", return_value=False))
         self.item = {"GroupId": support.GROUP, "SettingId": support.RANGE,
@@ -203,6 +204,22 @@ class PresetCompletionTests(unittest.TestCase):
         self.assertFalse(result["Unconfirmed"])
         self.assertEqual(1, rename.call_count)
         self.assertEqual(1, self.windows.verbs().count("/duplicatescheme"))
+
+    def test_rename_write_then_mismatch_retains_guid_as_unknown(self):
+        def raced(*arguments, **options):
+            result = self.windows(*arguments, **options)
+            if arguments[0] == "/changename":
+                self.windows.plans[arguments[1]]["name"] = "external after rename"
+            return result
+
+        with patch.object(system, "powercfg", side_effect=raced):
+            result = self.create()
+        self.assert_preserved(result, "rename")
+        self.assertTrue(result["Unconfirmed"])
+        self.assertEqual([], result["Applied"])
+        self.assertEqual(1, self.windows.verbs().count("/duplicatescheme"))
+        self.assertEqual(1, self.windows.verbs().count("/changename"))
+        self.assertNotIn("/setacvalueindex", self.windows.verbs())
 
     def test_external_active_change_during_creation_is_not_overwritten(self):
         snapshot = settings.snapshot

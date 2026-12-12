@@ -123,6 +123,7 @@ class SaveTests(unittest.TestCase):
         for patcher in (
             patch.dict(os.environ, {"LOCALAPPDATA": self.temp.name}),
             patch.object(power_plans, "read_timeouts", return_value={}),
+            patch.object(power_plans, "_read_plan_name", side_effect=self.fake.native_plan_name),
             patch.object(system, "powercfg", self.fake),
         ):
             patcher.start()

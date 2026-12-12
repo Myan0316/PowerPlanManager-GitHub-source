@@ -94,6 +94,67 @@ def zone(path):
             "stream_sha256": sha(data)}
 
 
+def file_security(win, path, user):
+    """Read fixture ACLs without changing any file, account or system policy."""
+    method = win.advapi.GetNamedSecurityInfoW
+    method.argtypes = [C.c_wchar_p, C.c_int, native.DWORD,
+                       C.POINTER(native.PTR), C.POINTER(native.PTR),
+                       C.POINTER(native.PTR), C.POINTER(native.PTR), C.POINTER(native.PTR)]
+    method.restype = native.DWORD
+    owner, dacl, descriptor = native.PTR(), native.PTR(), native.PTR()
+    code = method(str(path), 1, 0x1 | 0x4, C.byref(owner), None,
+                  C.byref(dacl), None, C.byref(descriptor))
+    if code:
+        raise OSError(code, "GetNamedSecurityInfoW: " + C.FormatError(code))
+    try:
+        return {"owner_is_same_user": bool(owner and win.sid_text(owner) == user),
+                "dacl": win.acl_summary(dacl, user)}
+    finally:
+        win.kernel.LocalFree(descriptor)
+
+
+def fixture_access(report, work, win, token, user):
+    """Prove ordinary-user delete access before testing automatic ADS removal.
+
+    A runner's administrative build folder is not a normal user's download
+    folder. Use a fresh directory under that user's LOCALAPPDATA and retain
+    its inherited permissions; do not loosen the build folder's ACLs.
+    """
+    probe = work / "stream-access-probe.txt"
+    probe.write_bytes(b"Owned acceptance fixture; no product code.\n")
+    Path(str(probe) + ":Zone.Identifier").write_bytes(ZONE_DATA)
+    result = work / "stream-access-result.json"
+    report["fixture_security"] = {
+        "location": "fresh same-account LOCALAPPDATA directory",
+        "acl_changes": False, "directory": file_security(win, work, user),
+        "probe": file_security(win, probe, user),
+    }
+    script = """import json, pathlib, sys
+source, output = map(pathlib.Path, sys.argv[1:])
+record = {}
+try:
+    pathlib.Path(str(source) + ':Zone.Identifier').unlink()
+    record['stream_deleted'] = True
+except OSError as error:
+    record.update(stream_deleted=False, winerror=error.winerror, errno=error.errno)
+output.write_text(json.dumps(record), encoding='utf-8')
+sys.exit(0 if record.get('stream_deleted') else 2)
+"""
+
+    def action(child, entry):
+        code = child.wait(15)
+        assert_cleanup(child)
+        data = json.loads(result.read_text(encoding="utf-8"))
+        entry["stream_access"] = data
+        if code or not data.get("stream_deleted") or zone(probe)["present"]:
+            raise native.Blocked("The test fixture is not writable by the verified ordinary-user process.")
+
+    return native.record_case(
+        report, "ordinary_user_fixture_access", win, token, user,
+        [sys.executable, "-X", "utf8", "-c", script, str(probe), str(result)],
+        native.isolated_environment(work / "fixture-profile"), work, action)
+
+
 def validate_zip_members(archive):
     """Reject unsafe names before asking Windows Shell to extract a trusted ZIP."""
     with zipfile.ZipFile(archive) as bundle:
@@ -137,7 +198,7 @@ $target = $shell.NameSpace($Destination)
 if ($null -eq $source -or $null -eq $target) { throw 'Windows Shell ZIP namespace unavailable.' }
 # No unblock or zone policy changes. Empty destination; suppress copy progress.
 $target.CopyHere($source.Items(), 4 + 16)
-$items = @(Get-Content -LiteralPath $Expected -Raw | ConvertFrom-Json)
+$items = Get-Content -LiteralPath $Expected -Raw | ConvertFrom-Json
 $end = [DateTime]::UtcNow.AddSeconds(90)
 do {
     $complete = $true
@@ -327,7 +388,7 @@ def browser_chain(report, archive, download_report, browser_zip, work, win, toke
                  ["--smoke-test", output], native.isolated_environment(work / "browser-profile"), smoke)
 
 
-def runtime_unavailable(report, archive, work, win, token, user):
+def runtime_unavailable(report, archive, work, win, token, user, evidence):
     exe, _, _ = native.extract_archive(archive, work / "运行时缺失 提示")
     environment = native.isolated_environment(work / "missing-runtime-profile")
     empty = work / "empty-fixed-webview-runtime"
@@ -342,19 +403,7 @@ def runtime_unavailable(report, archive, work, win, token, user):
 
     def action(child, entry):
         deadline = time.monotonic() + 25
-        found = []
-        while time.monotonic() < deadline:
-            found = win.windows(child.sample(), "电源计划管理器 · 启动失败")
-            if found:
-                break
-            if child.exited():
-                child.wait(1)
-                raise AssertionError("Runtime-unavailable launch exited without the required visible error.")
-            time.sleep(.1)
-        if not found:
-            raise AssertionError("Runtime-unavailable launch did not show its visible startup error.")
-        window, _ = found[0]
-        controls = []
+        found, controls, button, message, valid_message = [], [], None, "", False
 
         @win.enum_callback
         def visit(handle, _):
@@ -363,43 +412,82 @@ def runtime_unavailable(report, archive, work, win, token, user):
             controls.append((handle, win.user.GetDlgCtrlID(handle), buffer.value))
             return True
 
-        win.user.EnumChildWindows(window, visit, 0)
-        message = "\n".join(text for _, _, text in controls)
-        button = next((handle for handle, identifier, _ in controls if identifier == 1), None)
+        while time.monotonic() < deadline:
+            found = win.windows(child.sample(), "电源计划管理器 · 启动失败")
+            if found:
+                window, _ = found[0]
+                controls.clear()
+                win.user.EnumChildWindows(window, visit, 0)
+                message = "\n".join(text for _, _, text in controls)
+                button = next((handle for handle, identifier, _ in controls if identifier == 1), None)
+                valid_message = all(part in message for part in (
+                    "未检测到 Microsoft Edge WebView2 Runtime。", "Evergreen Runtime",
+                    "https://developer.microsoft.com/microsoft-edge/webview2/")) and (
+                        "下载标记清理未完成" not in message)
+                # A top-level dialog becomes visible before all of its native
+                # child controls are necessarily created. Wait for the actual
+                # message and OK button, rather than accepting its title alone.
+                if button and valid_message:
+                    break
+            if child.exited():
+                child.wait(1)
+                raise AssertionError("Runtime-unavailable launch exited without the required visible error.")
+            time.sleep(.1)
+        if not found:
+            raise AssertionError("Runtime-unavailable launch did not show its visible startup error.")
+        entry["observed_control_ids"] = [identifier for _, identifier, _ in controls]
+        entry["message"] = message
         if not button:
             raise AssertionError("Startup error dialog has no native OK control.")
-        valid_message = all(part in message for part in (
-            "WebView2", "Evergreen Runtime", "https://developer.microsoft.com/microsoft-edge/webview2/"))
         entry.update(runtime_absence_mode="documented per-process empty runtime folder override",
                      installed_runtime_removed=False, visible_error=True, message=message)
         capture_error = None
         try:
             screenshot_script = r'''
-param([long]$Window,[string]$Output)
+param([long]$Window,[uint32]$ExpectedProcessId,[long]$ExpectedCreation,[string]$Output)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
-Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class PpmCapture { [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left,Top,Right,Bottom; } [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r); [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c); }'
+Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class PpmCapture { [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left,Top,Right,Bottom; } [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p); [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags); [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c); }'
 $oldDpi = [PpmCapture]::SetThreadDpiAwarenessContext([IntPtr](-4))
 if ($oldDpi -eq [IntPtr]::Zero) { throw 'Physical-pixel screenshot context is unavailable.' }
 $bitmap = $null
 $graphics = $null
+$ownedProcess = $null
+$dc = [IntPtr]::Zero
+function Assert-OwnedWindow {
+    [uint32]$ownerId = 0
+    if ([PpmCapture]::GetWindowThreadProcessId([IntPtr]$Window,[ref]$ownerId) -eq 0 -or
+        $ownerId -ne $ExpectedProcessId -or $ownedProcess.HasExited -or
+        $ownedProcess.StartTime.ToUniversalTime().ToFileTimeUtc() -ne $ExpectedCreation) {
+        throw 'The exact tested window/process identity is no longer available.'
+    }
+}
 try {
+    $ownedProcess = [Diagnostics.Process]::GetProcessById($ExpectedProcessId)
+    $null = $ownedProcess.Handle
+    Assert-OwnedWindow
     $rect = New-Object PpmCapture+RECT
     if (-not [PpmCapture]::GetWindowRect([IntPtr]$Window,[ref]$rect)) { throw 'Owned error window is unavailable.' }
     $bitmap = New-Object Drawing.Bitmap(($rect.Right-$rect.Left),($rect.Bottom-$rect.Top))
     $graphics = [Drawing.Graphics]::FromImage($bitmap)
-    $graphics.CopyFromScreen($rect.Left,$rect.Top,0,0,$bitmap.Size)
+    $dc = $graphics.GetHdc()
+    if (-not [PpmCapture]::PrintWindow([IntPtr]$Window,$dc,0)) { throw 'Owned-window rendering failed; no screen-copy fallback is permitted.' }
+    $graphics.ReleaseHdc($dc)
+    $dc = [IntPtr]::Zero
+    Assert-OwnedWindow
     $bitmap.Save($Output,[Drawing.Imaging.ImageFormat]::Png)
 } finally {
+    if ($dc -ne [IntPtr]::Zero -and $graphics) { $graphics.ReleaseHdc($dc) }
     if ($graphics) { $graphics.Dispose() }
     if ($bitmap) { $bitmap.Dispose() }
+    if ($ownedProcess) { $ownedProcess.Dispose() }
     $null = [PpmCapture]::SetThreadDpiAwarenessContext($oldDpi)
 }
 '''
             # The fixed missing-runtime message contains no arbitrary user data.
             if valid_message:
-                screenshot = work.parent / "runtime-unavailable.png"
-                powershell(screenshot_script, (window, screenshot), directory=work, timeout=15)
+                screenshot = evidence / "runtime-unavailable.png"
+                powershell(screenshot_script, (window, child.pid, child.record["created"], screenshot), directory=work, timeout=15)
                 entry["screenshot"] = screenshot.name
         except Exception as error:
             capture_error = str(error)
@@ -435,7 +523,8 @@ def main():
     win, token, before, work = None, None, None, None
     try:
         win = native.Win32()
-        work = Path(tempfile.mkdtemp(prefix="distribution-", dir=output))
+        profile = Path(os.environ["LOCALAPPDATA"]).resolve(strict=True)
+        work = Path(tempfile.mkdtemp(prefix="ppm-distribution-", dir=profile))
         try:
             report["environment"] = environment_inventory(work)
         except Exception as error:
@@ -452,12 +541,14 @@ def main():
             raise native.Blocked("Restricted Medium token gate was not met.")
         before = native.power_state()
         report["power_state_before"] = before
+        if not fixture_access(report, work, win, token, user):
+            raise native.Blocked("Ordinary-user fixture access must be established before distribution tests.")
         for label, operation in (
             ("synthetic_motw_setup", lambda: synthetic_motw(report, archive, work, win, token, user)),
             ("browser_chain_setup", lambda: browser_chain(
                 report, archive, args.download_report.resolve() if args.download_report else None,
                 args.browser_zip, work, win, token, user)),
-            ("runtime_unavailable_setup", lambda: runtime_unavailable(report, archive, work, win, token, user)),
+            ("runtime_unavailable_setup", lambda: runtime_unavailable(report, archive, work, win, token, user, output)),
         ):
             try:
                 operation()

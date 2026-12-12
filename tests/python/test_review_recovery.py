@@ -170,6 +170,7 @@ class UnknownTargetRecoveryTests(unittest.TestCase):
                   "RecoverySettings": [{"GroupId": support.GROUP, "SettingId": support.RANGE}]}
         with patch.object(api_module, "execute", return_value={"value": result}):
             self.api.operation("createPreset", {"id": support.PLAN_A})
+        self.assert_blocked()
         with patch.object(settings, "snapshot", return_value=self.snapshot()) as read:
             self.api.list_plans()
         read.assert_called_once_with(support.PLAN_B, True)

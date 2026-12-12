@@ -15,6 +15,7 @@ class PresetTests(unittest.TestCase):
     def setUp(self):
         self.windows = support.MockPowerCfg()
         self.enterContext(patch.object(system, "powercfg", self.windows))
+        self.enterContext(patch.object(power_plans, "_read_plan_name", side_effect=self.windows.native_plan_name))
         self.enterContext(patch.object(power_plans, "read_timeouts", return_value={}))
         self.item = {"GroupId": support.GROUP, "SettingId": support.RANGE, "Ac": 300, "Dc": 120}
 
@@ -95,6 +96,7 @@ class SwitchTests(unittest.TestCase):
     def setUp(self):
         self.windows = support.MockPowerCfg()
         self.enterContext(patch.object(system, "powercfg", self.windows))
+        self.enterContext(patch.object(power_plans, "_read_plan_name", side_effect=self.windows.native_plan_name))
         self.running = {"Game.exe"}
         self.events = []
         self.clock = 0
