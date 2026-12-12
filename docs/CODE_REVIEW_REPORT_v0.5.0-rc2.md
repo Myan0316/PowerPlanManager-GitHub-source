@@ -260,9 +260,9 @@
 - **证据：** 已实际核验 `afbee09` push run 39 的 artifact `16612774331`。内层程序位于 `_temp/ppm-dist/PowerPlanManager-v0.5.0-rc2-win-x64.zip`，源码位于 `PowerPlanManager-GitHub-source/PowerPlanManager-GitHub-source/dist/PowerPlanManager-GitHub-source.zip`，程序旁另有 `.sha256` 和发布校验报告。
 - **补充标准：** 单独交接页绑定此 run 和两份内层 ZIP 的已核验 SHA-256；明确浏览器下载、资源管理器解压外层至 NTFS、递归唯一定位、只解压对应源码和调用现有入口的顺序。保留程序 ZIP 的真实 Zone 3，不人工伪造 ADS 或批量解锁整个包。
 - **前置条件：** 明确完整 Python 3.11 x64、同账户管理员控制器和可用交互式桌面。只读显示当前 PowerShell 执行策略；若策略在入口前拒绝加载，说明尚无验收包可回传，不无条件更改策略或使用 Bypass。这些是条件性前提，不声称用户机器已遇到阻塞。
-- **当前状态：** 本条先单独提交，再编写对应的候选包交接页。验收脚本、构建输入白名单及通过门禁不需要为说明修正而更改。
+- **当前状态：** 本条已先单独提交为 `e8be0eb242b7e62a0a0186e8284b7e2e44495418`；之后补充 [afbee09 候选交接页](ACCEPTANCE_HANDOFF_v0.5.0-rc2_afbee09.md)。验收脚本、构建输入白名单及通过门禁均未因说明修正而更改。
 
-## 4. 观察到的恢复差异及其解释
+## 4. 观察到的环境差异及证据边界
 
 ### E01 · 原生导入留下空的 StagingImport 容器
 
@@ -272,6 +272,14 @@
 
 报告明确保留 `registry_structure_exactly_unchanged=false`。只有本轮对照证据和重新读取均成立时，才解释这一单独差异；其他结构变化、属性变化、非空、链接、不稳定或读取失败仍拒绝。该判断已有 8 项隔离回归和 `41b1b97`、`33808f8` 的真实通过记录，不能推广为同名节点永远无害。
 
+### E02 · 托管桌面的 Shell 为 High，被测应用为 Medium
+
+`afbee09` 的独立 push / PR 运行均实际观测到：`Shell_TrayWnd` 与 overflow 属于 `explorer.exe`，其 token 为 High、已提升；应用为 Medium、未提升。双方同账户、同 session 2。每个观察前后均通过保留句柄的存活 / 创建时间、窗口 PID / 线程归属和应用 Job 身份核对。
+
+这证明本轮托管桌面存在权限差异。报告没有取得实际 `Shell_NotifyIconW` 返回值，也没有在相同构建、正常用户 Shell 环境中完成对照，因此**尚未证明该差异就是通知图标不可见的根因**。不据此提升主程序、调整 UAC、修改 Shell 或放宽图标匹配。下一步在用户 Windows 的正常交互式登录桌面复测同一候选，并保留同样的 Shell / 应用身份观察。
+
+原始证据：[push 桌面报告](https://github.com/Myan0316/PowerPlanManager-GitHub-source/actions/runs/48965694011/artifacts/16613009569) / [PR 桌面报告](https://github.com/Myan0316/PowerPlanManager-GitHub-source/actions/runs/48965697007/artifacts/16613054929)。两边仍为桌面 BLOCKED、完整轮次 0/20；源码诊断均为 OBSERVED，不能改记为 PASS。
+
 ## 5. 尚未具备结论的必需验收项
 
 ### V01 · 最终 EXE 通知图标未定位，20 轮仍为 0/20
@@ -280,6 +288,7 @@
 - `7e883a5` PR 的最终 EXE 主 HWND 三种 `WM_GETICON` 查询均取得可读取图标，位图副本全部释放。这证明窗口图标有效，**不能证明 NotifyIcon 已注册到 Shell**。
 - 同次、源码身份匹配的独立诊断中，实际 loaded 事件发生，三次观察均见 Form.Icon、NotifyIcon 图像、Visible、匹配标题与菜单存在，异常日志为空；自然退出且电源状态未变。它始终为 `diagnostic_only=true`、`acceptance_pass=false`，只能证明该源码路径的观察结果。
 - 随后读取的 `7e883a5` push 报告得到相同阻塞和源码观察结果。两边源码均未验证实际 Shell 注册，不能据此认定已经证实源码与最终 EXE 的行为不同。
+- 最新 `afbee09` push / PR 仍未通过；新取得的实际 Shell / 应用权限差异见 E02。正常用户 Windows 对照尚未执行，最终 EXE 的异常日志也未被本源码诊断覆盖。
 - **下一步验收标准：** 先继续区分最终打包路径与 Shell 环境原因；若确认新缺陷，先向本报告新增条目再修复。最终仍须真实图标 / 菜单 / 草稿取消确认 / 四种关闭与自动切换组合共 20 轮，以及每轮 10 秒自然清理。
 - **结论：待验证。当前不新增一个未经确认的产品缺陷。**
 
@@ -301,6 +310,20 @@
 
 ## 6. 已执行证据索引与产物身份
 
+### 当前 afbee09 候选与独立两次 Windows 运行
+
+- [push run 39](https://github.com/Myan0316/PowerPlanManager-GitHub-source/actions/runs/48965694011) / [PR run 40](https://github.com/Myan0316/PowerPlanManager-GitHub-source/actions/runs/48965697007)：两次 `test-and-build` 成功；两次桌面 job 因最终 EXE 通知图标定位失败而未通过。三分钟资源 probe 均未运行。
+- push 实际日志：Python 280 项，279 通过、1 项按 High 条件跳过；该项在真实 Medium 子进程另外通过。Node 23 个检查组、Chrome 11 个场景通过。
+- 原生启动五项通过，push 包单次正常关闭 1.610 秒，无强制清理。它与桌面失败后的强制清理分别记录。
+- 真实电源 13 项（1 原生命令对照 + 12 生产源码用例）及恢复通过；3 个原计划及备份保持一致、15 个登记副本无残留，176 个原 Attributes 精确一致。空导入容器的结构差异仍按 E01 保留。
+- 分发五个已实现子项通过，完整干净机结论仍 BLOCKED；真实浏览器下载和 Shell 解压保留 Zone 3。PowerShell 5 错误散列拒绝、正确入口、110 项源码身份、依赖隔离、阶段调用和固定分享包检查通过。八小时请求实际返回 hosted 时限 BLOCKED，样本为 0。
+- 已独立重算 push 外层 artifact、程序 ZIP 与源码 ZIP 的散列；程序包 113 个文件（112 个被清单散列的文件及清单自身）、源码 110 个公开输入全部核对。源码 ZIP 原始字节与 BUILD-INFO 相符，规范化换行后与对应本地源码一致。
+- push 程序 ZIP SHA-256：`2763c6ea40f4139718d5906ceb8db700d9cbf9d6545582eddb6738f08eb44c53`。
+- push 对应源码 ZIP SHA-256：`f2a99756c65aeb408872cb6750190239951f5258ef7cae45b310b7639e7b1fe6`。
+- push 外层 artifact SHA-256：`c9a810aef0ab4dfa28d0421d502fbae4762f0d145ad5bedd6f149c812789a306`。
+- PR 程序 ZIP SHA-256：`5c4c33ba13496ab7b68e3d1dc960844419f646b5561a5803f9273bfd2548af41`；与 push 分别记录，不能混用。
+- [push 程序与源码交付物](https://github.com/Myan0316/PowerPlanManager-GitHub-source/actions/runs/48965694011/artifacts/16612774331)；[原生启动报告](https://github.com/Myan0316/PowerPlanManager-GitHub-source/actions/runs/48965694011/artifacts/16613198593)；[电源、分发和入口报告](https://github.com/Myan0316/PowerPlanManager-GitHub-source/actions/runs/48965694011/artifacts/16612788282)。桌面报告见 E02。
+
 ### 完整核对过的 33808f8 构建
 
 - [push run 33](https://github.com/Myan0316/PowerPlanManager-GitHub-source/actions/runs/48962754624) 与 [PR run 34](https://github.com/Myan0316/PowerPlanManager-GitHub-source/actions/runs/48962759134)：两次 `test-and-build` 成功，桌面 job 失败。
@@ -313,7 +336,7 @@
 - 对应源码 ZIP SHA-256：`084aa62852d2fdb2a4d6c05410398b4d95e10728aae66cb69047b207f1f4b29e`。
 - [程序与源码](https://github.com/Myan0316/PowerPlanManager-GitHub-source/actions/runs/48962754624/artifacts/16612270104)；[电源、分发和入口报告](https://github.com/Myan0316/PowerPlanManager-GitHub-source/actions/runs/48962754624/artifacts/16611998278)；[桌面报告](https://github.com/Myan0316/PowerPlanManager-GitHub-source/actions/runs/48962754624/artifacts/16612410344)。
 
-### 最新 7e883a5 诊断
+### 前轮 7e883a5 诊断
 
 - [push run 35](https://github.com/Myan0316/PowerPlanManager-GitHub-source/actions/runs/48964123756)、[PR run 36](https://github.com/Myan0316/PowerPlanManager-GitHub-source/actions/runs/48964127232)。
 - 本记录已读取 PR run 36 的最终 EXE 桌面报告和独立源码诊断：[Native-desktop-evidence](https://github.com/Myan0316/PowerPlanManager-GitHub-source/actions/runs/48964127232/artifacts/16612965832)。
@@ -336,7 +359,7 @@
 2. 已完成 T07 最小修复与隔离时序复核；真实采集仍待桌面门禁解除后执行。
 3. 继续只读调查 V01。若确认产品或工具缺陷，先提交对应新条目及验收标准，再开始修复。
 4. 对修复项和受影响范围重建、回归、实测；准确记录失败、BLOCKED、INCOMPLETE、REVIEW_REQUIRED。
-5. 用户 Windows 测试电脑接入或实际运行匹配脚本后，按 [WINDOWS_ACCEPTANCE.md](WINDOWS_ACCEPTANCE.md) 补齐实体、授权、干净机和长稳证据。当前会话尚无该电脑的执行连接。
+5. 用户 Windows 测试电脑接入或按 [afbee09 候选交接页](ACCEPTANCE_HANDOFF_v0.5.0-rc2_afbee09.md) 实际运行匹配脚本后，按 [WINDOWS_ACCEPTANCE.md](WINDOWS_ACCEPTANCE.md) 补齐实体、授权、干净机和长稳证据。当前会话尚无该电脑的执行连接。
 6. 所有必需验收通过、恢复检查通过、最终源码与验收产物一致后，才合并 `main`；随后重新编译、核验新产物并发布 `v0.5.0-rc2` **Pre-release**。
 
 ## 8. 首个独立报告提交后的处理记录
@@ -349,4 +372,12 @@
 - **证据限制：** 上述延迟由受控假 API 提供，没有在 Linux 上执行 Windows API，也没有生成真实资源样本。Windows 三分钟 probe、实际退出竞态与八小时长稳仍未完成。
 - **V01 最小后续诊断：** 在已经观测到的 Shell / overflow HWND 上，只读核对其 owner 的 PID、创建时间、实际 token 和 session，并与 Medium 应用比较。保留句柄并复核窗口归属，输出只含安全标量与比较结果；不修改 Shell、令牌、ACL、图标定位或验收结论。Shell 环境影响目前只是假设，必须以实际诊断结果再判断。
 - **诊断自身复核：** 10 项隔离逻辑检查覆盖身份变化、进程退出、查询被拒、令牌查询失败及脱敏边界；独立只读复核确认仅申请查询 / 同步权限、句柄释放完整、未知结果不会改成通过。这些检查尚不提供真实 Shell 令牌事实。
-- **最新原始观察：** [7e883a5 push 桌面与源码诊断](https://github.com/Myan0316/PowerPlanManager-GitHub-source/actions/runs/48964123756/artifacts/16612293626)，程序 ZIP SHA-256 为 `af238596287218f2ccaea202a547ff599b3febe9aa349f66d6c1a631012e3673`。它与 PR 构建分别记录，仍为桌面 BLOCKED、源码 OBSERVED。
+- **修复前参考观察：** [7e883a5 push 桌面与源码诊断](https://github.com/Myan0316/PowerPlanManager-GitHub-source/actions/runs/48964123756/artifacts/16612293626)，程序 ZIP SHA-256 为 `af238596287218f2ccaea202a547ff599b3febe9aa349f66d6c1a631012e3673`。它与 PR 构建分别记录，仍为桌面 BLOCKED、源码 OBSERVED。
+- **随后实际复测：** 上述修复与诊断提交为 `afbee09a01f56d76081efe5b7f132f5b06ab5312`，直接父提交是首个独立报告 `65c2c8d`。run 39 / 40 已完成，详见第 6 节与 E02；T07 的真实三分钟 / 八小时采集仍未执行，不能由其他子项通过推定完成。
+
+### 2026-12-12 · T14 交接说明补充
+
+- 审查条目先单独提交为 `e8be0eb`，再新增独立候选交接页。交接页绑定 run 39 / artifact `16612774331` 和已核验的程序 / 源码 SHA-256，保留外层档案与内层程序包的区别。
+- 准备命令只询问外层解压目录，检查唯一匹配文件、固定散列、现有 Zone 3、完整 Python 3.11 x64，再以正常 `-File` 调用既有入口；源码解压目录与 venv / 证据树分离。没有更改脚本执行策略、UAC、ACL 或产品权限。
+- 对该准备命令完成了参数、PowerShell 5 语法、路径、散列和证据边界的静态交叉核对。本轮 Linux 工作环境没有 PowerShell，未声称新增命令块已经过 PowerShell 原生执行；CI 已实跑的是同包既有 `run-acceptance.ps1` 正负入口。
+- 此次只补充仓库文档，110 个公开构建输入未改变；交付物仍是已核验的 `afbee09` push 候选。用户电脑尚未执行，完整实机结论、合并和发布均继续待验证。
