@@ -3,8 +3,9 @@
 This is a production-source API acceptance runner, not packaged GUI or UAC
 acceptance. The final ZIP must match the checked-out source hashes. It refuses
 to write without an explicit disposable-CI or local-disposable-write flag. All new
-GUIDs are registered from production session bindings before any write; a
-plan-list difference is never treated as proof of ownership.
+GUIDs are registered before any write, either from production session bindings
+or for the separate native import control. A plan-list difference is never
+treated as proof of ownership.
 """
 
 from __future__ import annotations
@@ -33,6 +34,8 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from native_ci import Blocked, Win32, extract_archive, public_token, save
+
+IMPORT_STAGING_NODE = "StagingImport"
 
 
 def require(condition, message):
@@ -155,27 +158,24 @@ def attribute_difference(before, after, owned=()):
             "ownership_note": "A registered GUID in a path is correlation, not proof of ownership of that registry key."}
 
 
-def imported_root_diagnostic(before, after):
-    """Read only the single metadata node observed in the two hosted import runs.
+def imported_root_diagnostic(before, after, *, include_existing=False):
+    """Read the bounded import container without following a registry link.
 
-    This hash is a diagnostic selector, never a restoration exception. Literal
-    names are disclosed only for this bounded new root on disposable hosted
-    runners. Value data and unknown value names are never put in the report.
+    The name/hash selects a read, never sufficient evidence for an exception.
+    Literal names are disclosed only on disposable hosted runners. Value data
+    and unknown value names are never put in the report. Existing containers
+    are also checked before any import and at every later checkpoint.
     """
     added = set(after) - set(before)
-    if len(added) != 1:
+    existing = [path for path in after if path.lower() == IMPORT_STAGING_NODE.lower()]
+    if include_existing and len(existing) == 1:
+        path = existing[0]
+    elif added == {IMPORT_STAGING_NODE}:
+        path = IMPORT_STAGING_NODE
+    else:
         return None
-    path = next(iter(added))
-    if (not path or "\\" in path or digest(path.encode("utf-8")) !=
-            "0fc6cba67898fc9eeeaddca7c99fc1f8851b00a1639e2d97838fa339c1762c39"):
-        return None
-    try:
-        uuid.UUID(path)
-        return None
-    except ValueError:
-        pass
     report = {"status": "UNCONFIRMED", "path_sha256": digest(path.encode("utf-8")),
-              "root_node_added_since_comparison": True, "literal_name_disclosed": False,
+              "root_node_added_since_comparison": path in added, "literal_name_disclosed": False,
               "registry_writes": False, "new_node_link_target_followed": False}
     if (os.environ.get("GITHUB_ACTIONS") == "true"
             and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
@@ -230,6 +230,82 @@ def imported_root_diagnostic(before, after):
             except Exception as error:
                 report.update(status="READ_ERROR", close_exception_type=type(error).__name__)
     return report
+
+
+def empty_import_container(diagnostic, path=IMPORT_STAGING_NODE):
+    """An observed empty, stable, unlinked container; a name alone proves nothing."""
+    return bool(diagnostic and diagnostic.get("status") == "OBSERVED"
+                and diagnostic.get("path_sha256") == digest(path.encode("utf-8"))
+                and diagnostic.get("subkey_count") == 0 and diagnostic.get("value_count") == 0
+                and diagnostic.get("empty_key") is True and diagnostic.get("values") == []
+                and diagnostic.get("value_details_truncated") is False
+                and diagnostic.get("symbolic_link_marker_observed") is False
+                and diagnostic.get("key_metadata_stable_during_read") is True
+                and diagnostic.get("new_node_link_target_followed") is False
+                and diagnostic.get("registry_writes") is False)
+
+
+def attribute_gate(baseline, current, native_import=None, diagnostic=None):
+    """Keep the original baseline immutable; explain only this run's native residue.
+
+    Microsoft documents /import and its exported-file input, but does not
+    document StagingImport's lifetime. This exception therefore requires the
+    independently verified native command in this run, plus a fresh empty-key
+    read on every checkpoint. It does not declare arbitrary empty keys harmless.
+    """
+    baseline_staging = [path for path in baseline if path.lower() == IMPORT_STAGING_NODE.lower()]
+    current_staging = [path for path in current if path.lower() == IMPORT_STAGING_NODE.lower()]
+    expected_native_state = {**baseline, IMPORT_STAGING_NODE: {"present": False}}
+    proof = native_import or {}
+    native_observed = (not baseline_staging and proof.get("status") == "CONFIRMED"
+        and proof.get("kind") == "direct_trusted_powercfg_import"
+        and proof.get("command_returncode") == 0
+        and all(proof.get(field) is True for field in (
+            "input_backup_sha256_verified", "new_guid_registered_before_write",
+            "imported_plan_values_verified", "original_plan_state_verified",
+            "original_active_preserved", "empty_staging_container_observed"))
+        and proof.get("baseline_registry_sha256") == digest(canonical(baseline))
+        and proof.get("post_import_registry_sha256") == digest(canonical(expected_native_state)))
+    added = set(current) - set(baseline)
+    originals_unchanged = all(path in current and current[path] == state
+                              for path, state in baseline.items())
+    attributes_unchanged = ({path: state for path, state in baseline.items() if state["present"]}
+                            == {path: state for path, state in current.items() if state["present"]})
+    structure_accepted = originals_unchanged and (not added or
+        (native_observed and added == {IMPORT_STAGING_NODE}))
+    staging_accepted = (not current_staging or (len(current_staging) == 1
+        and current[current_staging[0]] == {"present": False}
+        and empty_import_container(diagnostic, current_staging[0])))
+    accepted = structure_accepted and attributes_unchanged and staging_accepted
+    explained = bool(accepted and native_observed and added)
+    return {"status": "PASS" if accepted else "FAILED",
+            "original_nodes_and_attributes_exactly_unchanged": originals_unchanged,
+            "attribute_values_exactly_unchanged": attributes_unchanged,
+            "registry_structure_exactly_unchanged": baseline == current,
+            "native_import_metadata_difference_explained": explained,
+            "no_unknown_structure_changes": structure_accepted,
+            "import_container_read_verified": staging_accepted,
+            "classification": ("observed_native_import_empty_container_retained" if explained else
+                               "exactly_unchanged" if accepted else "unexplained_or_unsafe_difference"),
+            "basis": ("This run's direct native import, original-node equality, and a fresh empty-container read; "
+                      "the original baseline and raw structural difference are retained." if explained else
+                      "Original-node equality and any existing import container's empty-state read.")}
+
+
+def trusted_native_powercfg():
+    """Resolve the control executable using Windows, not PATH or product code.
+
+    https://learn.microsoft.com/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemdirectoryw
+    """
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetSystemDirectoryW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
+    kernel.GetSystemDirectoryW.restype = ctypes.c_uint32
+    buffer = ctypes.create_unicode_buffer(32768)
+    size = kernel.GetSystemDirectoryW(buffer, len(buffer))
+    require(0 < size < len(buffer), "Windows system directory could not be resolved.")
+    executable = Path(buffer.value) / "powercfg.exe"
+    require(executable.is_absolute() and executable.is_file(), "Native system powercfg.exe is unavailable.")
+    return executable
 
 
 def uac_policy():
@@ -292,6 +368,8 @@ class Acceptance:
         self.original_active = None
         self.initial_attributes = None
         self.last_attributes = None
+        self.native_import_evidence = None
+        self.preparation_complete = False
         self.original_open = privileged.open_session
         self.api = None
         self.switchers = []
@@ -318,19 +396,25 @@ class Acceptance:
         (self.directory / f"hidden-attributes-{number:03d}.private.json").write_bytes(canonical(current))
         comparison = attribute_difference(self.last_attributes if self.last_attributes is not None else current,
                                           current, self.owned)
-        entry = {"stage": stage, "seconds": round(time.monotonic() - self.started, 3), **comparison}
-        if not comparison["exactly_unchanged"] or stage == "final_restoration":
-            diagnostic = imported_root_diagnostic(
-                (self.initial_attributes or {}) if stage == "final_restoration" else self.last_attributes or {}, current)
-            if diagnostic is not None:
+        baseline = self.initial_attributes if self.initial_attributes is not None else current
+        diagnostic = imported_root_diagnostic(baseline, current, include_existing=True)
+        gate = attribute_gate(baseline, current, self.native_import_evidence, diagnostic)
+        entry = {"stage": stage, "seconds": round(time.monotonic() - self.started, 3), **comparison,
+                 "baseline_comparison": attribute_difference(baseline, current, self.owned),
+                 "validation": gate}
+        if diagnostic is not None:
+            entry["import_container_diagnostic"] = diagnostic
+            if diagnostic["root_node_added_since_comparison"]:
                 entry["added_root_diagnostic"] = diagnostic
         self.report["hidden_attribute_observations"].append(entry)
         if not comparison["exactly_unchanged"]:
             self.report.setdefault("first_hidden_attribute_change", entry)
+        if gate["status"] != "PASS":
+            self.report.setdefault("first_unexplained_hidden_attribute_change", entry)
         self.last_attributes = current
-        require(not enforce or comparison["exactly_unchanged"],
+        require(not enforce or gate["status"] == "PASS",
                 "Unexplained Attributes/registry snapshot change at " + stage +
-                "; further test writes are stopped, see first_hidden_attribute_change.")
+                "; further test writes are stopped, see first_unexplained_hidden_attribute_change.")
         return current
 
     def prepare(self):
@@ -338,7 +422,13 @@ class Acceptance:
         self.original_active = self.power.get_active_plan_id()
         require(self.original_active in {item["id"] for item in plans}, "Active plan is not in baseline.")
         self.initial_attributes = hidden_attributes()
-        self.attribute_checkpoint("initial_baseline", self.initial_attributes)
+        self.attribute_checkpoint("initial_baseline", self.initial_attributes, enforce=False)
+        initial = self.report["hidden_attribute_observations"][-1]
+        self.report["import_container_preflight"] = {
+            "status": "PASS" if initial["validation"]["status"] == "PASS" else "BLOCKED",
+            "diagnostic": initial.get("import_container_diagnostic"), "system_writes_started": False}
+        if initial["validation"]["status"] != "PASS":
+            raise Blocked("An existing import container is not confirmed empty, stable and unlinked; no test writes started.")
         original_dir = self.directory / "original-backups"
         original_dir.mkdir()
         for item in plans:
@@ -359,6 +449,101 @@ class Acceptance:
         self.privileged.open_session = self.observe_session
         self.attribute_checkpoint("baseline_and_backups_complete")
         self.event("baseline_and_backups_complete", original_plan_count=len(self.original))
+        self.preparation_complete = True
+
+    def native_import_control_case(self):
+        """A declared native command control, after baseline and before product writes.
+
+        No baseline is replaced. /import's input is the private original backup,
+        hash checked against prepare(); the target GUID is registered first.
+        https://learn.microsoft.com/windows-hardware/design/device-experiences/powercfg-command-line-options#import
+        """
+        entry = self.report["checks"]["native_import_control"]
+        entry["evidence"] = "real direct Windows powercfg.exe import control; not a product API case"
+        original = self.original[self.original_active]
+        backup = original["backup"]
+        require(backup.is_file() and digest(backup.read_bytes()) == original["backup_sha256"],
+                "Native import input does not match the private baseline backup.")
+        executable = trusted_native_powercfg()
+        entry.update(source_plan=self.original_active, input_backup_sha256=original["backup_sha256"],
+                     executable_source="GetSystemDirectoryW/powercfg.exe",
+                     executable_sha256=digest(executable.read_bytes()), commands=[])
+        self.attribute_checkpoint("native_import_before_command")
+        identifier = str(uuid.uuid4())
+        require(identifier not in self.original and identifier not in self.owned
+                and identifier not in self.list_ids(), "Native control GUID already exists.")
+        self.owned[identifier] = {"operation": "native_import_control", "registered_before_write": True,
+                                  "name": None, "deleted": False}
+        entry["imported_plan"] = identifier
+        self.event("register_new_guid", plan=identifier, operation="native_import_control")
+        self.checkpoint()
+
+        def command(operation, *arguments):
+            record = {"operation": operation, "target_guid": identifier, "status": "RUNNING"}
+            entry["commands"].append(record)
+            self.event("native_control_command_start", operation=operation, plan=identifier)
+            try:
+                result = subprocess.run([str(executable), operation, *arguments],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+                    creationflags=0x08000000, check=False)
+                record.update(status="PASS" if result.returncode == 0 else "FAILED",
+                              returncode=result.returncode, stdout_sha256=digest(result.stdout),
+                              stderr_sha256=digest(result.stderr))
+                return result.returncode
+            except Exception as error:
+                record.update(status="FAILED", exception_type=type(error).__name__)
+                raise
+            finally:
+                self.event("native_control_command_end", operation=operation, plan=identifier,
+                           status=record["status"], returncode=record.get("returncode"))
+
+        returncode = command("/import", str(backup), identifier)
+        current = hidden_attributes()
+        diagnostic = imported_root_diagnostic(self.initial_attributes, current, include_existing=True)
+        entry["post_import_structure"] = attribute_difference(self.initial_attributes, current, self.owned)
+        entry["post_import_container"] = diagnostic
+        require(returncode == 0, "Native powercfg import returned a nonzero exit code.")
+        require(self.list_ids() == set(self.original) | {identifier},
+                "Native import changed the plan list beyond its pre-registered GUID.")
+        # Read every imported AC/DC pair with PowrProf independently of powercfg's parser.
+        entry["imported_values_sha256"] = self.verify_values(identifier, original["values"], original["values"])
+        entry["native_readback_setting_count"] = len(original["values"])
+        require(self.power.get_active_plan_id() == self.original_active, "Native import changed the active plan.")
+        original_checks = entry["original_plan_readback"] = {}
+        current_names = {item["id"]: item["name"] for item in self.power.list_plans()}
+        for plan_id, baseline in self.original.items():
+            require(current_names.get(plan_id) == baseline["name"], "Native import changed an original plan name.")
+            require(snapshot_values(self.settings.snapshot(plan_id, True)) == baseline["values"],
+                    "Native import changed original AC/DC values.")
+            require(digest(self.system.powercfg("/qh", plan_id).encode("utf-8")) == baseline["qh_sha256"],
+                    "Native import changed an original raw /qh snapshot.")
+            require(baseline["backup"].is_file() and digest(baseline["backup"].read_bytes()) == baseline["backup_sha256"],
+                    "A private baseline backup changed during the native import control.")
+            original_checks[plan_id] = "PASS"
+        evidence = {"status": "CONFIRMED", "kind": "direct_trusted_powercfg_import",
+                    "command_returncode": returncode, "input_backup_sha256_verified": True,
+                    "new_guid_registered_before_write": True, "imported_plan_values_verified": True,
+                    "original_plan_state_verified": True, "original_active_preserved": True,
+                    "empty_staging_container_observed": empty_import_container(diagnostic),
+                    "baseline_registry_sha256": digest(canonical(self.initial_attributes)),
+                    "post_import_registry_sha256": digest(canonical(current))}
+        gate = attribute_gate(self.initial_attributes, current, evidence, diagnostic)
+        entry["metadata_observation"] = {**evidence, "validation": gate}
+        if gate["status"] == "PASS":
+            self.native_import_evidence = evidence
+        # The command's full structural difference is reported even when qualification fails.
+        self.attribute_checkpoint("native_import_after_command", current)
+        self.attribute_checkpoint("native_import_before_cleanup")
+        self.restore_active()
+        require(identifier in self.owned and identifier not in self.original, "Unsafe native cleanup target.")
+        require(command("/delete", identifier) == 0, "Native control plan deletion failed.")
+        require(identifier not in self.list_ids(), "Native control plan deletion was not confirmed.")
+        self.owned[identifier]["deleted"] = True
+        self.checkpoint()
+        entry["cleanup"] = {"status": "PASS", "owned_guid_deleted": identifier,
+                            "registry_keys_deleted": False}
+        self.attribute_checkpoint("native_import_after_cleanup")
+        return {"original_baseline_replaced": False, "metadata_exception_source": "this_run_only"}
 
     def observe_session(self, operation, **binding):
         """Observe real production binding; never replace a primitive or result."""
@@ -821,6 +1006,11 @@ class Acceptance:
             except Exception as error:
                 result["errors"].append(str(error))
         self.privileged.open_session = self.original_open
+        if not self.preparation_complete and not self.owned:
+            result.update(status="PASS" if not result["errors"] else "FAILED",
+                          no_test_writes_started=True, restoration_not_required=True,
+                          scope="Read-only preparation stopped before any test writes.")
+            return
         if not self.original_active:
             return
         try:
@@ -874,11 +1064,15 @@ class Acceptance:
             current_attributes = self.attribute_checkpoint("final_restoration", enforce=False)
             require(self.initial_attributes is not None, "The original Attributes baseline was not captured.")
             comparison = attribute_difference(self.initial_attributes, current_attributes, self.owned)
+            gate = self.report["hidden_attribute_observations"][-1]["validation"]
             result["hidden_attribute_comparison"] = comparison
-            result["hidden_attributes_unchanged"] = comparison["exactly_unchanged"]
+            result["hidden_attribute_validation"] = gate
+            result["hidden_attributes_unchanged"] = (gate["original_nodes_and_attributes_exactly_unchanged"]
+                                                     and gate["attribute_values_exactly_unchanged"])
+            result["hidden_registry_structure_exactly_unchanged"] = comparison["exactly_unchanged"]
             result["hidden_attribute_values_unchanged_case_insensitive"] = comparison["attribute_values_unchanged_case_insensitive"]
-            require(comparison["exactly_unchanged"],
-                    "Machine-wide hidden Attributes or registry-node structure changed; see hidden_attribute_comparison.")
+            require(gate["status"] == "PASS",
+                    "Unexplained machine-wide Attributes or registry-node change; see hidden_attribute_validation.")
         except Exception as error:
             result["errors"].append(str(error))
         verify(result, "final_active_plan", lambda: self.power.get_active_plan_id() == self.original_active,
@@ -908,7 +1102,7 @@ def main():
                   "real desktop application/fullscreen game/launcher triggers", "ordinary-user permission denial",
                   "full P0-01/P0-02/P1-01 acceptance"],
               "system_results_mocked": False,
-              "ownership": "new GUID observed from production session binding before write; differences are diagnostic only"}
+              "ownership": "new GUID registered before write from production binding or the explicit native control; differences are diagnostic only"}
     acceptance = None
     base = None
     previous_environment = {}
@@ -939,8 +1133,10 @@ def main():
             os.environ[key] = str(folder)
         acceptance = Acceptance(report, base)
         acceptance.prepare()
-        healthy = True
+        healthy = acceptance.check("native_import_control", acceptance.native_import_control_case)
         for index, preset in enumerate(("performance", "quiet", "overnight", "battery")):
+            if not healthy:
+                break
             healthy &= acceptance.check("preset_" + preset, lambda p=preset, i=index: acceptance.preset_case(p, i))
             acceptance.restore_active()
             if not healthy:

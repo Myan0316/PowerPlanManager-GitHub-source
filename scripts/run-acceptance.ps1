@@ -22,6 +22,7 @@ $hasFailure = $false
 $collectionBlocked = $false
 $canRun = $false
 $canWrite = $false
+$writeBlockReason = ''
 $report = [ordered]@{
     schema_version = 1
     status = 'RUNNING'
@@ -132,7 +133,7 @@ function Invoke-AcceptancePhase([string]$Name,[string]$Script,[string]$Summary,[
         return
     }
     if ($Writes -and ($hasFailure -or -not $canWrite)) {
-        $report.phases[$Name] = @{status='SKIPPED'; reason=$(if ($hasFailure) {'A prior failure prohibits further system-write phases.'} else {'An existing High administrator controller is required for registered disposable-plan writes.'})}
+        $report.phases[$Name] = @{status='SKIPPED'; reason=$(if ($hasFailure) {'A prior failure prohibits further system-write phases.'} elseif ($writeBlockReason) {$writeBlockReason} else {'An existing High administrator controller is required for registered disposable-plan writes.'})}
         Save-Summary
         return
     }
@@ -166,6 +167,10 @@ function Invoke-AcceptancePhase([string]$Name,[string]$Script,[string]$Summary,[
         $entry.status = $status
         if ($result.implemented_checks_status) { $entry.implemented_checks_status = $result.implemented_checks_status }
         if ($status -eq 'FAILED') { $script:hasFailure = $true }
+        if ($Writes -and $status -in @('BLOCKED','INCOMPLETE')) {
+            $script:canWrite = $false
+            $script:writeBlockReason = 'A previous system-write phase is blocked or incomplete; further system-write phases are skipped.'
+        }
     } catch {
         $entry.status = 'FAILED'
         $entry.reason = $_.Exception.Message

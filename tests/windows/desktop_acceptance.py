@@ -268,10 +268,45 @@ class DesktopUI:
 
     def select(self, label, value):
         control = self.control(label, "ComboBox")
-        control.select(value)
-        selected = control.selected_text()
-        if selected != value:
-            raise AssertionError("UI selector did not retain the chosen option: " + label)
+        entry = {"label": label, "requested": value, "status": "WAITING_FOR_OPTION"}
+        self.record.setdefault("selectors", []).append(entry)
+        # pywinauto 0.6.9 select() immediately searches direct children after
+        # expand(). Chromium creates its accessible popup asynchronously; wait
+        # for the exact owned descendant rather than using that synchronous
+        # WinForms/Qt shortcut or guessing a keyboard index.
+        control.expand()
+
+        def find_option():
+            if not control.is_expanded():
+                return None
+            options = self.matches(value, "ListItem", parent=control, visible=False)
+            entry["matching_option_count"] = len(options)
+            if len(options) != 1 or not options[0].is_enabled():
+                return None
+            option = options[0]
+            if not option.is_visible():
+                from pywinauto.uia_defines import NoPatternInterfaceError
+                try:
+                    option.iface_scroll_item.ScrollIntoView()
+                except NoPatternInterfaceError:
+                    option.set_focus()
+            rectangle = option.rectangle()
+            return option if (option.is_visible() and rectangle.right > rectangle.left
+                              and rectangle.bottom > rectangle.top) else None
+
+        option = wait_for(find_option, "exact expanded option for " + label,
+                          child=self.child)
+        entry["status"] = "WAITING_FOR_READBACK"
+        option.click_input()
+
+        def selected():
+            current = control.selected_text()
+            entry["readback_sha256"] = hashlib.sha256(str(current).encode("utf-8")).hexdigest()
+            entry["readback_matches_requested"] = current == value
+            return current == value and not control.is_expanded()
+
+        wait_for(selected, "selected option read-back for " + label, child=self.child)
+        entry["status"] = "PASS"
 
     @staticmethod
     def input_value(control, numeric=False):
@@ -595,6 +630,7 @@ class DesktopUI:
             raise AssertionError("Instance processes survived for more than 10 seconds.")
         self.verify_tray_icon_removed(start)
         self.record["total_exit_and_icon_cleanup_seconds"] = round(time.monotonic() - start, 3)
+        self.exit_started = start
 
     def diagnostic_tree(self):
         """Expose only fixed labels/owned plan names; hash all other text."""
@@ -611,6 +647,16 @@ class DesktopUI:
                            "name_hash": hashlib.sha256(name.encode("utf-8")).hexdigest()[:12],
                            "name_length": len(name), "visible": bool(item.is_visible()),
                            "enabled": bool(item.is_enabled())}
+            try:
+                identity = item.element_info.runtime_id
+                parent = item.parent()
+                parent_identity = parent.element_info.runtime_id
+                row.update(runtime_id=list(identity) if identity else None,
+                           parent_runtime_id=list(parent_identity) if parent_identity else None,
+                           parent_type=parent.element_info.control_type,
+                           parent_name_hash=hashlib.sha256(self.name(parent).encode("utf-8")).hexdigest()[:12])
+            except Exception as error:
+                row["relationship_error"] = type(error).__name__
             if name in SAFE_CONTROL_NAMES or name in own_labels:
                 row["name"] = name
             result.append(row)
@@ -634,7 +680,12 @@ def packaged_processes(win, executable):
         raise native.Blocked("Process inventory exceeded its bounded buffer.")
     result = []
     for pid in values[:used.value // 4]:
-        process = win.kernel.OpenProcess(0x1000, False, pid)
+        process = win.kernel.OpenProcess(0x1000 | 0x00100000, False, pid)
+        can_wait = bool(process)
+        if not process:
+            # Other applications may deny SYNCHRONIZE. A query-only fallback
+            # is used solely to identify whether the inaccessible PID is ours.
+            process = win.kernel.OpenProcess(0x1000, False, pid)
         if not process:
             continue
         try:
@@ -642,6 +693,13 @@ def packaged_processes(win, executable):
             path = C.create_unicode_buffer(size.value)
             if win.kernel.QueryFullProcessImageNameW(process, 0, path, C.byref(size)):
                 if os.path.normcase(path.value) == os.path.normcase(str(executable)):
+                    if not can_wait:
+                        raise native.Blocked("Cannot establish liveness of an owned packaged process.")
+                    state = win.kernel.WaitForSingleObject(process, 0)
+                    if state == native.WAIT_OBJECT_0:
+                        continue  # Exited objects can remain in EnumProcesses.
+                    if state != native.WAIT_TIMEOUT:
+                        win.check(False, "WaitForSingleObject(packaged inventory)")
                     result.append({"pid": int(pid), "created": win.creation_time(process)})
         finally:
             win.close(process)
@@ -653,12 +711,25 @@ def cleanup_packaged_processes(win, executable, record):
     survivors = packaged_processes(win, executable)
     if not survivors:
         return
-    record["forced_packaged_cleanup"] = survivors
+    # This is failure teardown, after Child.close() may have requested an
+    # asynchronous job termination. Its grace wait is never part of a normal
+    # exit PASS and cannot extend the normal ten-second acceptance deadline.
+    deadline = time.monotonic() + 10
     for survivor in survivors:
         process = win.kernel.OpenProcess(0x1000 | 0x00100000 | 0x1, False, survivor["pid"])
+        can_terminate = bool(process)
+        if not process:
+            # Access to termination can disappear while a previous shutdown
+            # finishes. Still wait on a query/synchronization handle if able.
+            process = win.kernel.OpenProcess(0x1000 | 0x00100000, False, survivor["pid"])
         if not process:
             continue  # Re-enumeration below must prove it disappeared.
         try:
+            state = win.kernel.WaitForSingleObject(process, 0)
+            if state == native.WAIT_OBJECT_0:
+                continue
+            if state != native.WAIT_TIMEOUT:
+                win.check(False, "WaitForSingleObject(cleanup inventory)")
             length = native.DWORD(32768)
             image = C.create_unicode_buffer(length.value)
             win.check(win.kernel.QueryFullProcessImageNameW(
@@ -666,8 +737,29 @@ def cleanup_packaged_processes(win, executable, record):
             if (os.path.normcase(image.value) != os.path.normcase(str(executable))
                     or win.creation_time(process) != survivor["created"]):
                 raise AssertionError("Process identity changed before cleanup; no termination attempted.")
-            win.check(win.kernel.TerminateProcess(process, 125), "TerminateProcess(owned helper)")
-            if win.kernel.WaitForSingleObject(process, 10000) != 0:
+            wait_start = time.monotonic()
+            state = win.kernel.WaitForSingleObject(
+                process, max(0, int((deadline - wait_start) * 1000)))
+            record.setdefault("cleanup_process_waits", []).append({
+                **survivor, "seconds": round(time.monotonic() - wait_start, 3),
+                "exited_after_prior_shutdown": state == native.WAIT_OBJECT_0,
+            })
+            if state == native.WAIT_OBJECT_0:
+                continue
+            if state != native.WAIT_TIMEOUT:
+                win.check(False, "WaitForSingleObject(prior shutdown)")
+            if not can_terminate:
+                raise native.Blocked("An owned process remained alive without permission for failure cleanup.")
+            record.setdefault("forced_packaged_cleanup", []).append(survivor)
+            terminated = win.kernel.TerminateProcess(process, 125)
+            error = C.get_last_error() if not terminated else None
+            # A previously requested termination can complete between the
+            # liveness check and TerminateProcess, which then reports access
+            # denied. Only a signaled stable handle proves that race harmless.
+            state = win.kernel.WaitForSingleObject(process, 10000)
+            if not terminated and state != native.WAIT_OBJECT_0:
+                raise OSError(error, "TerminateProcess(owned helper)")
+            if state != native.WAIT_OBJECT_0:
                 raise AssertionError("An exact owned helper could not be terminated for cleanup.")
         finally:
             win.close(process)
@@ -739,6 +831,10 @@ def run(archive, output, rounds):
                 if outside:
                     entry["packaged_survivors"] = outside
                     raise AssertionError("This instance's packaged helper or process survived outside the UI job.")
+                elapsed = time.monotonic() - ui.exit_started
+                entry["total_exit_and_process_verification_seconds"] = round(elapsed, 3)
+                if elapsed > 10:
+                    raise AssertionError("Full process verification exceeded the ten-second normal exit deadline.")
                 entry["status"] = "PASS"
             except native.Blocked as error:
                 entry.update(status="BLOCKED", error=str(error))
@@ -755,7 +851,8 @@ def run(archive, output, rounds):
                     try:
                         child.close()
                         cleanup_packaged_processes(win, exe, entry)
-                        if entry.get("forced_packaged_cleanup"):
+                        if (entry.get("forced_packaged_cleanup") or
+                                (child.record.get("forced_cleanup") and entry["status"] == "PASS")):
                             entry["status"] = "FAILED"
                     except Exception as error:
                         entry.update(status="FAILED", cleanup_error=str(error))
