@@ -278,6 +278,19 @@ article:has(#state[data-active=true]) #activate::before { content: "\e73e" / "";
 #monitor strong { min-width: 44px; color: var(--ink); }
 #monitor span { white-space: nowrap; }
 #monitor .thermal-note { color: var(--muted); font-size: .94em; }
+#monitor > .hardware-gpu { display: flex; flex-wrap: wrap; }
+#monitor .hardware-gpu > strong {
+  flex-basis: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+#monitor .hardware-note {
+  flex-basis: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-size: .94em;
+}
 details { font-size: .93rem; color: var(--muted); margin: 14px 0; }
 summary { cursor: pointer; }
 article details { margin: 0; border-top: 1px solid var(--line); }

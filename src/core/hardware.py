@@ -1,6 +1,7 @@
 """On-demand Windows user-mode hardware readings, all optional except CPU/power."""
 
 import ctypes as ct
+import math
 import os
 import re
 import threading
@@ -30,6 +31,79 @@ class Battery(ct.Structure):
 
 class CounterValue(ct.Structure):
     _fields_ = [("name", ct.c_wchar_p), ("status", UINT), ("value", ct.c_double)]
+
+
+class Luid(ct.Structure):
+    _fields_ = [("low", UINT), ("high", ct.c_int32)]
+
+
+class OpenAdapter(ct.Structure):
+    _fields_ = [("luid", Luid), ("handle", UINT)]
+
+
+class QueryAdapter(ct.Structure):
+    _fields_ = [("handle", UINT), ("kind", ct.c_int32),
+                ("data", ct.c_void_p), ("size", UINT)]
+
+
+class AdapterAddress(ct.Structure):
+    _fields_ = [(name, UINT) for name in ("bus", "device", "function")]
+
+
+class PciInfo(ct.Structure):
+    # nvmlPciInfo_t for nvmlDeviceGetPciInfo_v3 (NVIDIA's nvml.h).
+    _fields_ = [("legacy", ct.c_char * 16), ("domain", UINT), ("bus", UINT),
+                ("device", UINT), ("device_id", UINT), ("subsystem_id", UINT),
+                ("bus_id", ct.c_char * 32)]
+
+
+class AdapterAddresses:
+    """Resolve PDH LUIDs to PCI addresses using the Windows user-mode API."""
+
+    # ABI and query values: Microsoft's d3dkmthk.h (Win32 metadata SDK headers).
+    # https://learn.microsoft.com/windows-hardware/drivers/ddi/d3dkmthk/nf-d3dkmthk-d3dkmtqueryadapterinfo
+
+    def __init__(self):
+        self.cache = {}
+        self.dll = ct.WinDLL("gdi32.dll", winmode=0x800)
+        for name, structure in (("OpenAdapterFromLuid", OpenAdapter),
+                                ("QueryAdapterInfo", QueryAdapter), ("CloseAdapter", UINT)):
+            function = getattr(self.dll, "D3DKMT" + name)
+            function.argtypes = [ct.POINTER(structure)]
+            function.restype = ct.c_int32  # NTSTATUS; D3DKMT_HANDLE is always 32 bit.
+
+    def _query(self, handle, kind, value):
+        query = QueryAdapter(handle, kind, ct.addressof(value), ct.sizeof(value))
+        return self.dll.D3DKMTQueryAdapterInfo(ref(query)) == 0
+
+    def get(self, adapter):
+        if adapter not in self.cache:
+            self.cache[adapter] = self._address(adapter)
+        return self.cache[adapter]
+
+    def _address(self, adapter):
+        # PDH uses HighPart_LowPart, not the in-memory LowPart/HighPart order.
+        match = re.fullmatch(r"0x([0-9a-fA-F]{1,8})_0x([0-9a-fA-F]{1,8})_phys_0", adapter)
+        if not match or not self.dll:
+            return None
+        high, low = (int(part, 16) for part in match.groups())
+        opened = OpenAdapter(Luid(low, ct.c_int32(high).value), 0)
+        if self.dll.D3DKMTOpenAdapterFromLuid(ref(opened)) != 0:
+            return None
+        try:
+            # Never identify a linked/multi-physical adapter by its first GPU.
+            count, address = UINT(), AdapterAddress()
+            if (self._query(opened.handle, 30, count) and count.value == 1 and
+                    self._query(opened.handle, 6, address) and
+                    address.bus <= 255 and address.device <= 31 and address.function <= 7):
+                return (0, address.bus, address.device, address.function)
+        finally:
+            self.dll.D3DKMTCloseAdapter(ref(UINT(opened.handle)))
+        return None
+
+    def close(self):
+        self.cache.clear()
+        self.dll = None
 
 
 class Counters:
@@ -87,13 +161,39 @@ class Nvidia:
                 for index in range(count.value):
                     handle = HANDLE()
                     if not self.dll.nvmlDeviceGetHandleByIndex_v2(index, ref(handle)):
-                        self.devices.append(handle)
-        except AttributeError:
+                        self.devices.append((handle, self._identity(handle)))
+        except (OSError, AttributeError):
             self.close()
+
+    def _identity(self, device):
+        identity = {}
+        name = ct.create_string_buffer(96)
+        get_name = getattr(self.dll, "nvmlDeviceGetName", None)
+        try:
+            if get_name and not get_name(device, name, len(name)) and name.value:
+                identity["name"] = name.value.decode("utf-8", errors="replace")
+        except OSError:
+            pass
+        pci = PciInfo()
+        get_pci = getattr(self.dll, "nvmlDeviceGetPciInfo_v3", None)
+        try:
+            available = get_pci and get_pci(device, ref(pci)) == 0
+        except OSError:
+            available = False
+        if available:
+            match = re.fullmatch(rb"([0-9a-fA-F]+):([0-9a-fA-F]+):([0-9a-fA-F]+)\.([0-7])",
+                                 pci.bus_id)
+            if match:
+                domain, bus, slot, function = (int(part, 16) for part in match.groups())
+                # KMT reports no PCI domain. Do not associate other domains by guesswork.
+                if (domain == pci.domain == 0 and bus == pci.bus <= 255 and
+                        slot == pci.device <= 31):
+                    identity["_pci"] = (domain, bus, slot, function)
+        return identity
 
     def read(self):
         readings = []
-        for device in self.devices:
+        for device, identity in self.devices:
             data = {}
             for key, name, args in (
                 ("temperature", "Temperature", (0,)), ("clock", "ClockInfo", (0,)),
@@ -101,29 +201,83 @@ class Nvidia:
             ):
                 fn = getattr(self.dll, "nvmlDeviceGet" + name, None)
                 values = (UINT * 2)()
-                if fn and not fn(device, *args, values):
-                    data[key] = values[0] / 1000 if key == "watts" else values[0]
+                try:
+                    if fn and not fn(device, *args, values):
+                        data[key] = values[0] / 1000 if key == "watts" else values[0]
+                except OSError:
+                    continue
             if data:
-                readings.append(data)
+                readings.append(dict(identity, **data))
         return readings
 
     def close(self):
         if self.dll:
             self.dll.nvmlShutdown()
             self.dll = None
+        self.devices.clear()
 
 
-def engine_loads(values):
+def engine_loads(values, identified=False):
     # Sum processes sharing an engine. Report the busiest engine of each adapter.
     engines = defaultdict(float)
     for name, usage in values.items():
         match = re.search(r"luid_(.+?_phys_\d+)_eng_(\d+)", name)
-        if match and usage >= 0:
+        if match and math.isfinite(usage) and usage >= 0:
             engines[match.groups()] += usage
     adapters = defaultdict(float)
     for (adapter, _), usage in engines.items():
         adapters[adapter] = min(100, max(adapters[adapter], usage))
-    return [{"usage": usage} for _, usage in sorted(adapters.items())]
+    return [dict(usage=usage, **({"_adapter": adapter} if identified else {}))
+            for adapter, usage in sorted(adapters.items())]
+
+
+def merge_gpus(nvidia, windows, addresses=None):
+    """Join only unique PCI identities; retain unassociated source readings."""
+    native = [dict(gpu) for gpu in nvidia]
+    counters = [dict(gpu) for gpu in windows]
+    if native and addresses:
+        for gpu in counters:
+            try:
+                gpu["_pci"] = addresses.get(gpu["_adapter"])
+            except (OSError, AttributeError):
+                gpu["_pci"] = None
+    groups = []
+    for readings in (native, counters):
+        grouped = defaultdict(list)
+        for index, gpu in enumerate(readings):
+            if gpu.get("_pci") is not None:
+                grouped[gpu["_pci"]].append(index)
+        groups.append(grouped)
+    paired = {}
+    for pci in groups[0].keys() & groups[1].keys():
+        left, right = groups[0][pci], groups[1][pci]
+        if len(left) == len(right) == 1:
+            paired[left[0]] = right[0]
+    unused = [index for index in range(len(counters)) if index not in paired.values()]
+
+    def overlaps(gpu, others):
+        return any(gpu.get("_pci") is None or other.get("_pci") is None or
+                   gpu["_pci"] == other["_pci"] for other in others)
+
+    results = []
+    for index, gpu in enumerate(native):
+        gpu.setdefault("name", "NVIDIA GPU " + str(index))
+        if index in paired:
+            if gpu.get("usage") is None:
+                gpu["usage"] = counters[paired[index]]["usage"]
+        elif overlaps(gpu, [counters[i] for i in unused]):
+            gpu["name"] += " · NVIDIA 读数"
+            gpu["note"] = "身份未关联，可能与 Windows 读数重复"
+        results.append(gpu)
+    unmatched = [gpu for index, gpu in enumerate(native) if index not in paired]
+    for index in unused:
+        gpu = counters[index]
+        gpu["name"] = "GPU " + str(index) + " · Windows 读数"
+        if overlaps(gpu, unmatched):
+            gpu["note"] = "身份未关联，可能与 NVIDIA 读数重复"
+        results.append(gpu)
+    return [{key: value for key, value in gpu.items() if not key.startswith("_")}
+            for gpu in results]
 
 
 class Monitor:
@@ -131,14 +285,15 @@ class Monitor:
         self.lock = threading.Lock()
         self.previous = None
         self.zones = {}
-        self.counters = self.nvidia = None
+        self.counters = self.nvidia = self.addresses = None
         self.kernel = ct.WinDLL("kernel32.dll", winmode=0x800)
         self.power_info = ct.WinDLL("powrprof.dll", winmode=0x800).CallNtPowerInformation
         self.processors = (Processor * (os.cpu_count() or 1))()
         self.active = False
 
     def _start(self):
-        for attr, provider in (("counters", Counters), ("nvidia", Nvidia)):
+        for attr, provider in (("counters", Counters), ("nvidia", Nvidia),
+                               ("addresses", AdapterAddresses)):
             try:
                 setattr(self, attr, provider())
             except (OSError, AttributeError):
@@ -209,16 +364,16 @@ class Monitor:
             self._cpu(data, self.counters.read("performance") if collected else {})
             self._power(data)
             self._temperature(data, self.counters.read("thermal") if collected else {})
-            data["gpu"] = self.nvidia.read() if self.nvidia else []
-            if collected and not data["gpu"]:
-                data["gpu"] = engine_loads(self.counters.read("gpu"))
+            nvidia = self.nvidia.read() if self.nvidia else []
+            windows = engine_loads(self.counters.read("gpu"), identified=True) if collected else []
+            data["gpu"] = merge_gpus(nvidia, windows, self.addresses)
             return data
 
     def close(self):
         with self.lock:
-            for provider in (self.counters, self.nvidia):
+            for provider in (self.counters, self.nvidia, self.addresses):
                 if provider:
                     provider.close()
-            self.counters = self.nvidia = self.previous = None
+            self.counters = self.nvidia = self.addresses = self.previous = None
             self.zones.clear()
             self.active = False

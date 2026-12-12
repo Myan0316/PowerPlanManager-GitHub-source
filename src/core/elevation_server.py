@@ -309,6 +309,10 @@ def _normalize(session: elevation.SessionConfig, command: str,
             raise elevation.PrimitiveDenied(
                 "授权会话与活动计划绑定不一致。", code="validation"
             )
+        if session.operation == "save" and expected != plan_id:
+            raise elevation.PrimitiveDenied(
+                "保存会话只能重新应用仍在启用的目标计划。", code="validation"
+            )
         return {"PlanId": plan_id, "ExpectedActive": expected}
     if command == "duplicate":
         _validate_payload(payload, {"SourceId", "NewId"})
@@ -538,7 +542,9 @@ def _execute(session: elevation.SessionConfig, command: str,
         plan_id = values["PlanId"]
         _current_plan(plan_id)
         active = _active_plan()
-        if active == plan_id:
+        # A save re-applies the active scheme so its newly persisted values
+        # take effect. Ordinary activation remains an idempotent no-op.
+        if active == plan_id and session.operation != "save":
             return {"Changed": False, "PlanId": plan_id}
         if active != values["ExpectedActive"]:
             raise elevation.PrimitiveDenied(

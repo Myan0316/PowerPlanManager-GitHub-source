@@ -276,7 +276,12 @@ def enable_visibility(snapshot, display_name, backup_root=None):
                     setting_id=now["SettingId"],
             ) as session:
                 session.set_visibility("clear", now["Value"], after)
-            readback = get_attribute_state(now["GroupId"], now["SettingId"])
+            try:
+                readback = get_attribute_state(now["GroupId"], now["SettingId"])
+            except Exception as error:
+                raise elevation.ElevationUnconfirmed(
+                    f"写入后无法读回显示属性，结果未确认。请刷新核对。\n{error}"
+                ) from error
             if readback["Kind"] != "DWord" or readback["Value"] != after:
                 raise elevation.ElevationUnconfirmed(
                     "写入后显示属性未得到确认，结果未确认。请刷新核对。"
@@ -300,20 +305,34 @@ def restore_visibility(path, backup_root=None):
             raise RuntimeError(
                 "当前属性与本程序修改后的状态不同，不能覆盖外部改动。"
             )
-        with privileged.open_session(
-                "visibility", group_id=record["GroupId"],
-                setting_id=record.get("SettingId", ""),
-        ) as session:
-            session.set_visibility(
-                "restore", now["Value"], record["Before"]
-            )
-        readback = get_attribute_state(record["GroupId"], record.get("SettingId", ""))
-        if readback["Kind"] != "DWord" or readback["Value"] != record["Before"]:
-            raise elevation.ElevationUnconfirmed(
-                "恢复后的属性未得到确认，结果未确认。请刷新核对。"
-            )
-        record["Phase"] = "Restored"
-        write_visibility_record(record, Path(path))
+        try:
+            with privileged.open_session(
+                    "visibility", group_id=record["GroupId"],
+                    setting_id=record.get("SettingId", ""),
+            ) as session:
+                session.set_visibility(
+                    "restore", now["Value"], record["Before"]
+                )
+            try:
+                readback = get_attribute_state(record["GroupId"], record.get("SettingId", ""))
+            except Exception as error:
+                raise elevation.ElevationUnconfirmed(
+                    f"恢复后无法读回显示属性，结果未确认。请刷新核对。\n{error}"
+                ) from error
+            if readback["Kind"] != "DWord" or readback["Value"] != record["Before"]:
+                raise elevation.ElevationUnconfirmed(
+                    "恢复后的属性未得到确认，结果未确认。请刷新核对。"
+                )
+            record["Phase"] = "Restored"
+            write_visibility_record(record, Path(path))
+        except elevation.ElevationError as error:
+            # Bind recovery to the record that actually authorised this write,
+            # not a second read of a file another process can replace.
+            error.recovery_target = {
+                "kind": "visibility", "group": resolve_guid(record["GroupId"]),
+                "setting": resolve_guid(record["SettingId"]) if record.get("SettingId") else "",
+            }
+            raise
 
 
 def visibility_entries(plan_id):

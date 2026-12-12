@@ -76,14 +76,21 @@ class Tray:
 
     def _closing(self, sender, args):
         from System.Windows.Forms import CloseReason
-        # pywebview's earlier handler already checked the lock and draft prompt.
-        if (not args.Cancel and not self.exiting and args.CloseReason == CloseReason.UserClosing
+        # pywebview asks about drafts after its first closing callback. A
+        # background operation may have started while that dialog was open.
+        if args.Cancel:
+            return
+        if (not self.exiting and args.CloseReason == CloseReason.UserClosing
                 and self.api._settings["CloseAction"] == "tray"):
             args.Cancel = True
             self.form.Hide()
+            return
+        if not self.api._begin_close():
+            args.Cancel = True
+            self._send({"type": "close-busy", "message":
+                        "电源操作仍在进行，窗口尚未退出。请等待操作完成后再次关闭。"})
 
     def _closed(self, sender, args):
-        self.api._closing = True
         self.icon.Visible = False
         self.icon.Dispose()
         self.menu.Dispose()

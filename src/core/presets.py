@@ -297,6 +297,12 @@ def create(base_id: str, name: str, items: Any, activate: bool = False) -> dict[
                 del item["Sides"][side]
         if not item["Sides"]:
             skipped.append(item["Name"])
+    # Keep both sides of every requested setting for the final batch check,
+    # including unchanged values that will be inherited from the base plan.
+    expected = {item["Key"]: dict(item["Base"]) for item in wanted}
+    recovery_settings = [{"GroupId": item["GroupId"], "SettingId": item["SettingId"]}
+                         for item in wanted]
+    requested = wanted
     wanted = [item for item in wanted if item["Sides"]]
 
     new_id = str(uuid.uuid4())
@@ -305,16 +311,29 @@ def create(base_id: str, name: str, items: Any, activate: bool = False) -> dict[
     applied, failed = [], []
     activated = False
     created = False
+    stage = "duplicate"
+    stage_names = {"duplicate": "复制基底", "rename": "重命名", "write": "参数写入",
+                   "verify": "最终核对", "activate": "启用"}
+    # Do not silently replace an external plan switch made while creating the
+    # preset. The helper independently checks this expected GUID at activation.
+    previous_active = power_plans.get_active_plan_id() if activate else None
+
+    def result(error="", unconfirmed=False):
+        return _result(new_id, name, applied, failed, skipped, activated,
+                       error, unconfirmed, stage, recovery_settings)
+
     try:
         with privileged.open_session(
                 "preset", plan_id=base["id"], new_id=new_id, name=name) as session:
             session.duplicate(base["id"], new_id)
             created = True
             copied = plans._confirm_plan(new_id)
+            stage = "rename"
             session.rename(new_id, name, copied["name"])
             plans._confirm_plan(new_id, name)
+            stage = "write"
             for item in wanted:
-                current = dict(item["Base"])
+                current = expected[item["Key"]]
                 for side, value in item["Sides"].items():
                     try:
                         session.set_plan_value(
@@ -324,46 +343,57 @@ def create(base_id: str, name: str, items: Any, activate: bool = False) -> dict[
                         applied.append({"Key": item["Key"], "Name": item["Name"],
                                         "Side": side, "Value": value})
                     except elevation.ElevationError as error:
-                        failed.append({"Name": item["Name"], "Side": side, "Error": str(error)})
+                        failed.append({"Name": item["Name"], "Side": side,
+                                       "Stage": "write", "Error": str(error)})
                         if error.unconfirmed or error.code in ("cancelled", "start_failed", "connect_timeout"):
                             raise
+
+            # Finish the whole-batch read-back while the same write session is
+            # still open, before activation. Checking both sides also catches
+            # external changes to an inherited side or an earlier batch item.
+            stage = "verify"
+            check = settings.snapshot(new_id, True)
+            if (check.get("PlanId") != new_id or check.get("SettingsError")
+                    or not check.get("Settings")):
+                raise elevation.ElevationUnconfirmed(
+                    check.get("SettingsError") or "新计划的完整设置仍无法可靠读回。")
+            written = {_key(s["GroupId"], s["SettingId"]): s for s in check["Settings"]}
+            mismatched = False
+            for item in requested:
+                actual_setting = written.get(item["Key"])
+                for side, value in expected[item["Key"]].items():
+                    actual = (actual_setting or {}).get(side + "Value")
+                    reason = settings.read_only_reason(actual_setting, actual)
+                    if reason or actual != value:
+                        mismatched = True
+                        failed.append({"Name": item["Name"], "Side": side,
+                                       "Stage": "verify",
+                                       "Error": reason or f"读回值 {actual} 与预期 {value} 不一致"})
+            if mismatched:
+                raise elevation.ElevationUnconfirmed("最终读回不一致，未启用新计划。请刷新核对。")
             if activate and not failed:
-                active = power_plans.get_active_plan_id()
-                session.set_active(new_id, active)
+                stage = "activate"
+                session.set_active(new_id, previous_active)
                 activated = True
     except elevation.ElevationError as error:
         if not created and not error.unconfirmed:
             raise error.with_context("预设计划创建失败。") from error
-        return _result(new_id, name, applied, failed, skipped, activated,
-                       f"创建流程未完整完成：{error}", bool(error.unconfirmed))
+        return result(f"{stage_names[stage]}阶段未完整完成：{error}", bool(error.unconfirmed))
     except Exception as error:
         if not created:
             raise
-        return _result(new_id, name, applied, failed, skipped, activated,
-                       f"创建流程未完整完成：{error}", True)
-
-    # Final read-back of every written value on the new plan.
-    try:
-        check = settings.snapshot(new_id, True)
-        if check["SettingsError"]:
-            raise ValueError(check["SettingsError"])
-        written = {_key(s["GroupId"], s["SettingId"]): s for s in check["Settings"]}
-        for entry in applied:
-            actual = written.get(entry["Key"], {}).get(entry["Side"] + "Value")
-            if actual != entry["Value"]:
-                failed.append({"Name": entry["Name"], "Side": entry["Side"],
-                               "Error": f"读回值 {actual} 与目标 {entry['Value']} 不一致"})
-    except Exception as error:  # report, never claim success silently
-        return _result(new_id, name, applied, failed, skipped, activated,
-                       f"写入后无法读回核对：{error}", True)
-    return _result(new_id, name, applied, failed, skipped, activated, "", False)
+        return result(f"{stage_names[stage]}阶段未完整完成：{error}", True)
+    stage = "write" if failed else "complete"
+    return result()
 
 
-def _result(new_id, name, applied, failed, skipped, activated, error, unconfirmed):
+def _result(new_id, name, applied, failed, skipped, activated, error, unconfirmed,
+            stage, recovery_settings):
     return {
         "PlanId": new_id, "Name": name, "Applied": applied, "Failed": failed,
         "Skipped": skipped, "Activated": activated, "Error": error,
         "Unconfirmed": unconfirmed, "Complete": not failed and not error,
+        "Stage": stage, "RecoverySettings": recovery_settings,
     }
 
 

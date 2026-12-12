@@ -10,7 +10,8 @@ fs.mkdirSync(out,{recursive:true});
 (async()=>{
   const browser=await chromium.launch({channel:'chrome',headless:true});
   const page=await browser.newPage({viewport:{width:1000,height:700}});
-  const report={checks:[],scenarios:[],errors:[],limitations:['Chromium mock bridge; not native WebView2 or Windows system DPI']};
+  const report={browserVersion:browser.version(),playwrightVersion:require('playwright/package.json').version,
+    checks:[],scenarios:[],errors:[],limitations:['Chromium mock bridge; not native WebView2 or Windows system DPI']};
   page.on('pageerror',e=>report.errors.push(String(e)));
   try {
     await page.addInitScript(()=>{
@@ -33,6 +34,46 @@ fs.mkdirSync(out,{recursive:true});
       }}};
     });
     await page.goto(pathToFileURL(path.join(root,'src/web/index.html')).href);
+    await page.waitForFunction(()=>typeof showHardware==='function'&&!busy);
+    await page.evaluate(()=>showHardware({cpu:0,mean:4.1,peak:5.2,base:3.9,power:'接通电源',gpu:[
+      {name:'NVIDIA GeForce 测试显卡 '+ 'LongAdapterName'.repeat(8),usage:0,clock:2100,temperature:50,watts:100},
+      {name:'NVIDIA GPU · NVIDIA 读数',temperature:45,note:'身份未关联，可能与 Windows 读数重复'},
+      {name:'GPU 1 · Windows 读数',usage:25,note:'身份未关联，可能与 NVIDIA 读数重复'}
+    ]}));
+    assert.equal(await page.locator('#monitor .hardware-gpu').count(),3);
+    assert.equal(await page.locator('#monitor .hardware-note').count(),2);
+    assert.match(await page.locator('#monitor .hardware-gpu').first().textContent(),/占用 0%/);
+    for(const dark of [false,true]){
+      await page.evaluate(value=>document.documentElement.dataset.dark=String(value),dark);
+      for(const [width,height] of [[1000,700],[667,467],[420,460]]){
+        await page.setViewportSize({width,height});
+        const errors=await page.evaluate(()=>{
+          const errors=[];
+          for(const row of document.querySelectorAll('#monitor .hardware-gpu')){
+            const box=row.getBoundingClientRect();
+            const children=[...row.children].map(node=>({text:node.textContent,box:node.getBoundingClientRect()}));
+            for(const {text,box:child} of children){
+              if(child.left<box.left-1||child.right>box.right+1||child.top<box.top-1||child.bottom>box.bottom+1)
+                errors.push('GPU row overflow: '+text);
+            }
+            for(let i=0;i<children.length;i++)for(let j=i+1;j<children.length;j++){
+              const a=children[i].box,b=children[j].box;
+              if(Math.min(a.right,b.right)-Math.max(a.left,b.left)>1&&
+                 Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top)>1)
+                errors.push('GPU readings overlap');
+            }
+          }
+          return errors;
+        });
+        const name='gpu-'+(dark?'dark':'light')+'-'+width;
+        assert.deepEqual(errors,[],name);
+        await page.screenshot({path:path.join(out,name+'.png'),fullPage:true});
+        report.scenarios.push({width,height,name,passed:true});
+      }
+    }
+    report.checks.push('GPU long names, separate-source notes and zero readings fit light/dark narrow layouts');
+    await page.evaluate(()=>document.documentElement.dataset.dark='false');
+    await page.setViewportSize({width:1000,height:700});
     await page.getByRole('button',{name:'高级设置',exact:true}).click();
     await page.waitForFunction(()=>document.querySelectorAll('.setting-choice').length===18 && !working);
     for(const [width,height,name] of [[1000,700,'1000x700'],[940,620,'940x620'],[800,560,'125pct-css-equivalent'],[667,467,'150pct-css-equivalent'],[420,460,'minimum']]){

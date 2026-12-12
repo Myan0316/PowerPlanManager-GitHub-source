@@ -35,10 +35,34 @@ jobs:
         run: |
           $python = (Get-Command python).Source
           ./scripts/dev-check.ps1 -Python $python -Dist "$env:RUNNER_TEMP/ppm-dist" -Work "$env:RUNNER_TEMP/ppm-work"
+      - name: Test Chromium layouts
+        run: |
+          $layoutRoot = Join-Path $env:RUNNER_TEMP 'ppm-layout'
+          npm install --prefix $layoutRoot --no-save --ignore-scripts --no-audit --no-fund playwright@1.66.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:NODE_PATH = Join-Path $layoutRoot 'node_modules'
+          node tests/web/browser-layout.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test and build portable ZIP
         run: |
           python -X utf8 scripts/build-python.py --dist "$env:RUNNER_TEMP/ppm-dist" --work "$env:RUNNER_TEMP/ppm-work"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify portable and source consistency
+        run: |
+          ./scripts/export-source.ps1 -Python (Get-Command python).Source
+          $archives = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-dist" -Filter '*.zip' -File)
+          if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
+          python -X utf8 scripts/release_check.py --zip $archives[0].FullName --source-zip dist/PowerPlanManager-GitHub-source.zip |
+            Tee-Object -FilePath "$env:RUNNER_TEMP/ppm-dist/release-validation.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload layout evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Chromium-layout-evidence
+          path: tasks/T001-ui-flow/evidence/browser-final
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Upload portable ZIP and checksum
         uses: actions/upload-artifact@v4
         with:
@@ -46,5 +70,7 @@ jobs:
           path: |
             ${{ runner.temp }}/ppm-dist/*.zip
             ${{ runner.temp }}/ppm-dist/*.zip.sha256
+            ${{ runner.temp }}/ppm-dist/release-validation.json
+            dist/PowerPlanManager-GitHub-source.zip
           if-no-files-found: error
           retention-days: 14
