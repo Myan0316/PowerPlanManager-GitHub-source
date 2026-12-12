@@ -101,7 +101,11 @@ class SourceExporterIntegrationTests(unittest.TestCase):
         self.assertEqual(set(release_metadata.source_snapshot()), files)
         self.assertIn("docs/RELEASE_NOTES_v" + release_metadata.VERSION + ".md", files)
         self.assertIn("docs/REQUIREMENTS_v0.5.0-rc2.md", files)
-        self.assertNotIn("docs/REVIEW_RULES.md", files)
+        # The local acceptance kit must include its reviewed instructions and
+        # the rules they reference. Other Markdown remains outside the explicit
+        # public whitelist (covered by PublicSourceListTests above).
+        self.assertIn("docs/REVIEW_RULES.md", files)
+        self.assertIn("docs/WINDOWS_ACCEPTANCE.md", files)
 
     def test_real_export_zip_passes_release_validator_with_real_build_input_set(self):
         powershell = shutil.which("pwsh") or shutil.which("powershell")
