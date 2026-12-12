@@ -79,6 +79,58 @@ class DesktopLifecycleTests(unittest.TestCase):
     def arguments(self, cancel=False):
         return SimpleNamespace(Cancel=cancel, CloseReason="user")
 
+    def test_idle_process_scan_leaves_foreground_diagnostics_available(self):
+        entered, proceed = threading.Event(), threading.Event()
+
+        def scan():
+            entered.set()
+            proceed.wait(3)
+            return set()
+
+        self.switch._list_processes = scan
+        worker = threading.Thread(target=self.switch.tick)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            with patch("desktop.api.execute", return_value={"value": {}}) as run:
+                self.api.operation("diagnostics", {})
+                run.assert_called_once_with("diagnostics")
+        finally:
+            proceed.set()
+            worker.join(3)
+        self.assertFalse(worker.is_alive())
+
+    def test_stale_process_scan_cannot_activate_after_user_intervention(self):
+        for operation in ("manual", "reconfigure", "unknown", "close", "stop"):
+            with self.subTest(operation=operation):
+                api = PlanApi()
+                switch = api._switcher
+                config = {"Enabled": True, "Processes": ["game.exe"], "TargetPlan": B}
+                switch.configure(config)
+                switch._get_active = Mock(return_value=A)
+                switch._set_active = Mock()
+                closed = []
+
+                def scan():
+                    if operation == "manual":
+                        switch.note_manual_switch(C)
+                    elif operation == "reconfigure":
+                        switch.configure({**config, "TargetPlan": C})
+                    elif operation == "unknown":
+                        api._mark_unknown({"kind": "active"})
+                    elif operation == "close":
+                        closed.append(api._begin_close())
+                    else:
+                        switch.stop()
+                    return {"game.exe"}
+
+                switch._list_processes = scan
+                switch.tick()
+                if operation == "close":
+                    self.assertEqual(closed, [True])
+                switch._get_active.assert_not_called()
+                switch._set_active.assert_not_called()
+
     def test_unknown_background_result_blocks_frontend_until_reconciled(self):
         self.switch._get_active = lambda: power_plans.get_active_plan_id()
         with patch.object(system, "powercfg"), patch.object(

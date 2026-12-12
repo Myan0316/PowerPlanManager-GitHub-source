@@ -102,6 +102,7 @@ class AutoSwitcher:
         self._stop = threading.Event()
         self._thread = None
         self._paused = False
+        self._manual_generation = 0
         self._reset_round()
 
     # ------------------------------------------------------------------ state
@@ -208,6 +209,7 @@ class AutoSwitcher:
         except ValueError:
             plan = None
         with self._lock:
+            self._manual_generation += 1
             if not self._engaged or self._overridden or plan == self._set_plan:
                 return
             self._overridden = True
@@ -240,27 +242,31 @@ class AutoSwitcher:
         """Run one evaluation; never raises."""
         try:
             with self._tick_lock:
-                with self._lock:
-                    if (not self._config["Enabled"] or self._paused
-                            or self._stop.is_set()):
-                        return
                 with self._guard() as acquired:
                     if not acquired:
                         return
-                    self._evaluate()
+                    with self._lock:
+                        config = self._config  # configure() replaces this object.
+                        manual = self._manual_generation
+                        if not config["Enabled"] or self._paused or self._stop.is_set():
+                            return
+
+                # Process enumeration is read-only. Do not reject foreground
+                # commands while waiting for the OS to return the snapshot.
+                running = {name.lower() for name in self._list_processes()}
+                matched = sorted(set(config["Processes"]) & running)
+                with self._guard() as acquired:
+                    if not acquired:
+                        return
+                    with self._lock:
+                        if (config is not self._config or manual != self._manual_generation
+                                or self._paused or self._stop.is_set()):
+                            return
+                    self._evaluate(config, matched)
         except Exception:
             LOG.exception("auto-switch tick failed")
 
-    def _evaluate(self):
-        with self._lock:
-            config = dict(self._config)
-        watched = set(config["Processes"])
-        try:
-            running = {name.lower() for name in self._list_processes()}
-        except Exception:
-            LOG.exception("process enumeration failed")
-            return
-        matched = sorted(watched & running)
+    def _evaluate(self, config, matched):
         now = self._clock()
 
         with self._lock:
