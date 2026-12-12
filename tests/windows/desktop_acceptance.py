@@ -893,33 +893,37 @@ class DesktopUI:
         return [window for window in self.desktop.windows()
                 if window.element_info.process_id in pids and window.is_visible()]
 
-    def menu_item(self, label):
-        def find():
-            found = []
-            for window in self.owned_windows():
-                found.extend(self.matches(label, "MenuItem", parent=window))
-            self.record["last_menu_match_count"] = len(found)
-            return found[0] if len(found) == 1 else None
-        try:
-            return wait_for(find, "owned tray menu item: " + label, child=self.child)
-        except Exception as error:
-            self.record["failed_menu_label_sha256"] = hashlib.sha256(label.encode("utf-8")).hexdigest()
-            if label in SAFE_CONTROL_NAMES or label in self.test_plan_names:
-                self.record["failed_menu_label"] = label
-            self.tray_failure_diagnostic("tray_menu_lookup_failed", error)
-            raise
+    def menu_snapshot(self, labels):
+        # Resolve the marker and commands together. Never combine two popups
+        # or accept the same label twice, even across different owned windows.
+        found = {name: [] for name in ("显示主窗口", *labels)}
+        for window in self.owned_windows():
+            for item in window.descendants(control_type="MenuItem"):
+                name = self.name(item)
+                if name in found and item.is_visible():
+                    found[name].append((window, item))
+        self.record["last_menu_match_count"] = len(found[labels[0] if labels else "显示主窗口"])
+        if any(len(items) != 1 for items in found.values()):
+            return None
+        owner = found["显示主窗口"][0][0]
+        if any(items[0][0] is not owner or not items[0][1].is_enabled()
+               for items in found.values()):
+            return None
+        return {name: items[0][1] for name, items in found.items()}
 
-    def open_tray_menu(self):
+    def open_tray_menu(self, *labels):
         try:
             self.tray_icon().click_input(button="right")
-            self.menu_item("显示主窗口")
+            return wait_for(lambda: self.menu_snapshot(labels), "unique commands in one owned tray menu",
+                            child=self.child)
         except Exception as error:
+            self.record["requested_menu_labels_sha256"] = [
+                hashlib.sha256(label.encode("utf-8")).hexdigest() for label in labels]
             self.tray_failure_diagnostic("tray_menu_open_failed", error)
             raise
 
     def tray_action(self, label):
-        self.open_tray_menu()
-        item = self.menu_item(label)
+        item = self.open_tray_menu(label)[label]
         if label == "彻底退出":
             # WinForms opens a synchronous native draft-confirmation dialog.
             # A UIA Invoke provider may wait for that modal handler to return;
@@ -939,9 +943,10 @@ class DesktopUI:
                 raise native.Blocked("Tray menu does not expose its checked state through accessibility.") from error
 
     def assert_tray_active(self, plans, active_index):
-        self.open_tray_menu()
-        checked = [self.menu_checked(self.menu_item(plan["name"])) for plan in plans.copies]
-        self.menu_item("显示主窗口").type_keys("{ESC}")
+        labels = [plan["name"] for plan in plans.copies]
+        menu = self.open_tray_menu(*labels)
+        checked = [self.menu_checked(menu[label]) for label in labels]
+        menu["显示主窗口"].type_keys("{ESC}")
         if checked != [active_index == 0, active_index == 1]:
             raise AssertionError("Tray checked plan disagrees with actual active GUID.")
 

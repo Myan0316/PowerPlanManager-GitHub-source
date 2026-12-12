@@ -43,10 +43,10 @@ def observe(archive, expected, output, draft_close):
         ui = desktop.DesktopUI(win, child, exe, TITLE, report, run)
         ui.ready()
         ui.notification_area_diagnostic("before_lookup")
-        ui.open_tray_menu()
+        menu = ui.open_tray_menu()
         report["tray_icon_observed"] = True
         report["owned_menu_observed"] = True
-        ui.invoke(ui.menu_item("显示主窗口"))
+        ui.invoke(menu["显示主窗口"])
         if draft_close:
             # Only change the isolated profile. Never select a plan or save an edit.
             ui.click("自动切换与托盘")

@@ -86,3 +86,19 @@ class DesktopControlTests(unittest.TestCase):
         self.ui.control.assert_called_once_with("创建独立计划", "Button", timeout=45)
         self.ui.close_panel.assert_not_called()
         self.ui.invoke.assert_not_called()
+
+    def test_tray_marker_and_targets_must_be_unique_in_one_owned_popup(self):
+        self.ui.record = {}
+        self.ui.name.side_effect = lambda item: item.label
+        first, second = Mock(), Mock()
+        marker, a, b = (Mock(label=name) for name in ("显示主窗口", "A", "B"))
+        self.ui.owned_windows.return_value = [first, second]
+        for left, right in (([marker, a], [b]), ([marker, a, b], [a]), ([a, b], [])):
+            first.descendants.return_value, second.descendants.return_value = left, right
+            self.assertIsNone(desktop.DesktopUI.menu_snapshot(self.ui, ("A", "B")))
+        first.descendants.return_value = [marker, a, b]
+        b.is_enabled.return_value = False
+        self.assertIsNone(desktop.DesktopUI.menu_snapshot(self.ui, ("A", "B")))
+        b.is_enabled.return_value = True
+        self.assertEqual(desktop.DesktopUI.menu_snapshot(self.ui, ("A", "B")),
+                         {"显示主窗口": marker, "A": a, "B": b})
