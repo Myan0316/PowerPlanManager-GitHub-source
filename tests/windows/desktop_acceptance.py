@@ -34,7 +34,7 @@ REQUIRED_ROUNDS = 20
 ROOT = Path(__file__).resolve().parents[2]
 OVERFLOW_CLASSES = {"NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland"}
 TRAY_CLASSES = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd"} | OVERFLOW_CLASSES
-OVERFLOW_LABELS = {"Show hidden icons", "显示隐藏的图标", "Hidden icon menu"}
+OVERFLOW_LABELS = {"Show hidden icons", "Show Hidden Icons", "显示隐藏的图标", "Hidden icon menu"}
 SAFE_CONTROL_NAMES = {
     "高级设置", "自动切换与托盘", "点击主窗口关闭按钮时", "直接退出程序",
     "最小化到系统托盘", "启用进程自动切换", "触发进程名（用逗号分隔）",
