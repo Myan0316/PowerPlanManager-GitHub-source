@@ -10,6 +10,9 @@ jobs:
   test-and-build:
     runs-on: windows-latest
     timeout-minutes: 45
+    outputs:
+      portable-artifact-id: ${{ steps.portable.outputs.artifact-id }}
+      portable-uploaded: ${{ steps.portable.outcome == 'success' }}
     defaults:
       run:
         shell: pwsh
@@ -132,34 +135,6 @@ jobs:
           if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
           python -X utf8 tests/windows/power_acceptance.py --zip $archives[0].FullName --output-dir "$env:RUNNER_TEMP/ppm-power-evidence" --allow-disposable-ci-writes
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Exercise packaged desktop and tray for 20 cycles
-        id: desktop_acceptance
-        if: ${{ !cancelled() && steps.acceptance_tools.outcome == 'success' && steps.portable.outcome == 'success' }}
-        run: |
-          $powerReport = Join-Path $env:RUNNER_TEMP 'ppm-power-evidence/power-acceptance.json'
-          if (-not (Test-Path -LiteralPath $powerReport)) { throw 'Power restoration evidence is missing; desktop writes will not run.' }
-          $powerResult = Get-Content -LiteralPath $powerReport -Raw | ConvertFrom-Json
-          if ($powerResult.restoration.status -ne 'PASS') { throw 'Original power state was not verified restored; desktop writes will not run.' }
-          $archives = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-dist" -Filter '*.zip' -File)
-          if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
-          python -X utf8 tests/windows/desktop_acceptance.py --zip $archives[0].FullName --output-dir "$env:RUNNER_TEMP/ppm-desktop-evidence" --cycles 20
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Validate continuous resource collector with a three-minute probe
-        if: ${{ !cancelled() && steps.desktop_acceptance.outcome == 'success' }}
-        run: |
-          $archives = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-dist" -Filter '*.zip' -File)
-          if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
-          python -X utf8 tests/windows/resource_soak.py --zip $archives[0].FullName --output-dir "$env:RUNNER_TEMP/ppm-soak-evidence" --allow-disposable-ci-writes --hours 0.05 --sample-seconds 20
-          $probeExit = $LASTEXITCODE
-          $probe = Get-Content -LiteralPath "$env:RUNNER_TEMP/ppm-soak-evidence/resource-soak.json" -Raw | ConvertFrom-Json
-          if ($probeExit -ne 2 -or $probe.status -ne 'INCOMPLETE' -or $probe.collection_status -ne 'COMPLETED' -or $probe.power.restoration_status -ne 'PASS' -or $probe.samples.Count -lt 10) {
-            throw 'Resource collector probe did not complete or restore its power-plan copies.'
-          }
-          if (@($probe.samples | Where-Object {-not $_.complete}).Count -or @($probe.measurement_errors).Count) {
-            throw 'Resource collector probe has missing native measurements.'
-          }
-          Write-Warning 'The three-minute collector probe completed. This is not the required eight-hour acceptance.'
-          exit 0
       - name: Download this build through real Chrome
         if: ${{ !cancelled() && steps.portable.outcome == 'success' }}
         continue-on-error: true
@@ -192,14 +167,80 @@ jobs:
           name: Native-acceptance-evidence
           path: |
             ${{ runner.temp }}/ppm-power-evidence/power-acceptance.json
-            ${{ runner.temp }}/ppm-desktop-evidence/desktop-acceptance.json
-            ${{ runner.temp }}/ppm-desktop-evidence/*.png
             ${{ runner.temp }}/ppm-distribution-evidence/distribution-acceptance.json
             ${{ runner.temp }}/ppm-distribution-evidence/browser-download.json
             ${{ runner.temp }}/ppm-distribution-evidence/*.png
+            ${{ runner.temp }}/ppm-entry-negative/*/acceptance-summary.json
+          if-no-files-found: ignore
+          retention-days: 14
+  desktop-acceptance:
+    needs: test-and-build
+    # A fresh runner may collect independent desktop evidence after power
+    # restoration failed elsewhere; that earlier job still fails the workflow.
+    if: ${{ !cancelled() && needs.test-and-build.outputs.portable-uploaded == 'true' && needs.test-and-build.outputs.portable-artifact-id != '' }}
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Download this run's validated portable and source ZIPs
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.test-and-build.outputs.portable-artifact-id }}
+          path: ${{ runner.temp }}/ppm-acceptance-assets
+      - name: Verify downloaded portable checksum and matching source inputs
+        run: |
+          $files = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-acceptance-assets" -Recurse -File)
+          $sources = @($files | Where-Object {$_.Name -eq 'PowerPlanManager-GitHub-source.zip'})
+          $archives = @($files | Where-Object {$_.Extension -eq '.zip' -and $_.Name -ne 'PowerPlanManager-GitHub-source.zip'})
+          if ($sources.Count -ne 1 -or $archives.Count -ne 1) { throw 'Expected exactly one portable ZIP and one source ZIP from this run.' }
+          $checksums = @($files | Where-Object {$_.Name -eq ($archives[0].Name + '.sha256')})
+          if ($checksums.Count -ne 1 -or $checksums[0].DirectoryName -ne $archives[0].DirectoryName) { throw 'Expected exactly one checksum beside the portable ZIP.' }
+          python -X utf8 scripts/release_check.py --zip $archives[0].FullName --source-zip $sources[0].FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "PPM_ACCEPTANCE_ZIP=$($archives[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Install native desktop acceptance tooling
+        run: |
+          python -m pip install --disable-pip-version-check -r requirements.txt pywinauto==0.6.9 Pillow==13.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise packaged desktop and tray for 20 cycles
+        id: desktop_acceptance
+        run: |
+          python -X utf8 tests/windows/desktop_acceptance.py --zip "$env:PPM_ACCEPTANCE_ZIP" --output-dir "$env:RUNNER_TEMP/ppm-desktop-evidence" --cycles 20
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Validate continuous resource collector with a three-minute probe
+        if: ${{ !cancelled() && steps.desktop_acceptance.outcome == 'success' }}
+        run: |
+          python -X utf8 tests/windows/resource_soak.py --zip "$env:PPM_ACCEPTANCE_ZIP" --output-dir "$env:RUNNER_TEMP/ppm-soak-evidence" --allow-disposable-ci-writes --hours 0.05 --sample-seconds 20
+          $probeExit = $LASTEXITCODE
+          $probe = Get-Content -LiteralPath "$env:RUNNER_TEMP/ppm-soak-evidence/resource-soak.json" -Raw | ConvertFrom-Json
+          if ($probeExit -ne 2 -or $probe.status -ne 'INCOMPLETE' -or $probe.collection_status -ne 'COMPLETED' -or $probe.power.restoration_status -ne 'PASS' -or $probe.samples.Count -lt 10) {
+            throw 'Resource collector probe did not complete or restore its power-plan copies.'
+          }
+          if (@($probe.samples | Where-Object {-not $_.complete}).Count -or @($probe.measurement_errors).Count) {
+            throw 'Resource collector probe has missing native measurements.'
+          }
+          Write-Warning 'The three-minute collector probe completed. This is not the required eight-hour acceptance.'
+          exit 0
+      - name: Upload native desktop evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Native-desktop-evidence
+          path: |
+            ${{ runner.temp }}/ppm-desktop-evidence/desktop-acceptance.json
+            ${{ runner.temp }}/ppm-desktop-evidence/round-??-draft.png
+            ${{ runner.temp }}/ppm-desktop-evidence/round-??-failure.png
             ${{ runner.temp }}/ppm-soak-evidence/resource-soak.json
             ${{ runner.temp }}/ppm-soak-evidence/resource-samples.csv
             ${{ runner.temp }}/ppm-soak-evidence/resource-timeline.jsonl
-            ${{ runner.temp }}/ppm-entry-negative/*/acceptance-summary.json
           if-no-files-found: ignore
           retention-days: 14

@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -154,6 +155,83 @@ def attribute_difference(before, after, owned=()):
             "ownership_note": "A registered GUID in a path is correlation, not proof of ownership of that registry key."}
 
 
+def imported_root_diagnostic(before, after):
+    """Read only the single metadata node observed in the two hosted import runs.
+
+    This hash is a diagnostic selector, never a restoration exception. Literal
+    names are disclosed only for this bounded new root on disposable hosted
+    runners. Value data and unknown value names are never put in the report.
+    """
+    added = set(after) - set(before)
+    if len(added) != 1:
+        return None
+    path = next(iter(added))
+    if (not path or "\\" in path or digest(path.encode("utf-8")) !=
+            "0fc6cba67898fc9eeeaddca7c99fc1f8851b00a1639e2d97838fa339c1762c39"):
+        return None
+    try:
+        uuid.UUID(path)
+        return None
+    except ValueError:
+        pass
+    report = {"status": "UNCONFIRMED", "path_sha256": digest(path.encode("utf-8")),
+              "root_node_added_since_comparison": True, "literal_name_disclosed": False,
+              "registry_writes": False, "new_node_link_target_followed": False}
+    if (os.environ.get("GITHUB_ACTIONS") == "true"
+            and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and re.fullmatch(r"[A-Za-z0-9_. -]{1,64}", path)):
+        report.update(node_name=path, literal_name_disclosed=True)
+    handle = ctypes.c_void_p()
+    library = None
+    try:
+        import winreg
+        library = ctypes.WinDLL(str(Path(os.environ["SystemRoot"]) / "System32" / "advapi32.dll"),
+                                use_last_error=True)
+        library.RegOpenKeyExW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32,
+                                          ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
+        library.RegOpenKeyExW.restype = ctypes.c_int32
+        library.RegCloseKey.argtypes = [ctypes.c_void_p]
+        library.RegCloseKey.restype = ctypes.c_int32
+        # REG_OPTION_OPEN_LINK reads the link object instead of resolving it.
+        code = library.RegOpenKeyExW(int(winreg.HKEY_LOCAL_MACHINE),
+            r"SYSTEM\CurrentControlSet\Control\Power\PowerSettings" + "\\" + path,
+            0x00000008, winreg.KEY_READ | winreg.KEY_WOW64_64KEY, ctypes.byref(handle))
+        if code:
+            raise OSError(code, "RegOpenKeyExW diagnostic")
+        initial_info = winreg.QueryInfoKey(handle.value)
+        subkeys, value_count, _ = initial_info
+        values = []
+        link_marker = False
+        for index in range(min(value_count, 128)):
+            name, data, kind = winreg.EnumValue(handle.value, index)
+            encoded = canonical(data.hex() if isinstance(data, bytes) else data)
+            marker = name.lower() == "symboliclinkvalue" and kind == winreg.REG_LINK
+            link_marker |= marker
+            values.append({"name_sha256": digest(name.encode("utf-8")), "kind": kind,
+                           "canonical_bytes": len(encoded), "data_sha256": digest(encoded),
+                           "is_symbolic_link_value": marker})
+        final_info = winreg.QueryInfoKey(handle.value)
+        stable = initial_info == final_info
+        report.update(status="OBSERVED" if stable else "UNSTABLE", subkey_count=subkeys,
+                      value_count=value_count, empty_key=not subkeys and not value_count,
+                      values=values, value_details_truncated=value_count > 128,
+                      symbolic_link_marker_observed=link_marker,
+                      link_observation="REG_OPTION_OPEN_LINK; checked REG_LINK SymbolicLinkValue, without reading its target key",
+                      key_metadata_stable_during_read=stable)
+    except Exception as error:
+        report.update(status="READ_ERROR", exception_type=type(error).__name__,
+                      winerror=getattr(error, "winerror", None) or getattr(error, "errno", None))
+    finally:
+        if handle.value and library is not None:
+            try:
+                code = library.RegCloseKey(handle)
+                if code:
+                    report.update(status="READ_ERROR", close_error=code)
+            except Exception as error:
+                report.update(status="READ_ERROR", close_exception_type=type(error).__name__)
+    return report
+
+
 def uac_policy():
     import winreg
     result = {}
@@ -241,6 +319,11 @@ class Acceptance:
         comparison = attribute_difference(self.last_attributes if self.last_attributes is not None else current,
                                           current, self.owned)
         entry = {"stage": stage, "seconds": round(time.monotonic() - self.started, 3), **comparison}
+        if not comparison["exactly_unchanged"] or stage == "final_restoration":
+            diagnostic = imported_root_diagnostic(
+                (self.initial_attributes or {}) if stage == "final_restoration" else self.last_attributes or {}, current)
+            if diagnostic is not None:
+                entry["added_root_diagnostic"] = diagnostic
         self.report["hidden_attribute_observations"].append(entry)
         if not comparison["exactly_unchanged"]:
             self.report.setdefault("first_hidden_attribute_change", entry)
