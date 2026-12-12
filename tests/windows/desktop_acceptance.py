@@ -33,6 +33,8 @@ GUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 REQUIRED_ROUNDS = 20
 ROOT = Path(__file__).resolve().parents[2]
 OVERFLOW_CLASSES = {"NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland"}
+TRAY_CLASSES = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd"} | OVERFLOW_CLASSES
+OVERFLOW_LABELS = {"Show hidden icons", "显示隐藏的图标", "Hidden icon menu"}
 SAFE_CONTROL_NAMES = {
     "高级设置", "自动切换与托盘", "点击主窗口关闭按钮时", "直接退出程序",
     "最小化到系统托盘", "启用进程自动切换", "触发进程名（用逗号分隔）",
@@ -368,10 +370,59 @@ class DesktopUI:
         self.close_panel()
         self.control("高级设置", "Button")
 
-    def tray_roots(self):
-        classes = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd"} | OVERFLOW_CLASSES
+    def tray_roots(self, include_hidden=False):
         return [window for window in self.desktop.windows()
-                if window.element_info.class_name in classes and window.is_visible()]
+                if window.element_info.class_name in TRAY_CLASSES
+                and (include_hidden or window.is_visible())]
+
+    def notification_area_diagnostic(self, stage):
+        """Describe only known shell containers; never collect other windows."""
+        snapshots = self.record.setdefault("notification_area_diagnostics", [])
+        if len(snapshots) >= 3:
+            return
+        snapshot = {"stage": stage, "controls": [], "limit": 200}
+        snapshots.append(snapshot)
+        safe_classes = TRAY_CLASSES | {
+            "TrayNotifyWnd", "TrayClockWClass", "TrayShowDesktopButtonWClass",
+            "MSTaskSwWClass", "MSTaskListWClass", "ReBarWindow32", "ToolbarWindow32",
+            "SysPager", "Button", "Image", "TextBlock", "Grid", "ToggleButton",
+        }
+        safe_names = OVERFLOW_LABELS | {self.title, "Taskbar", "System tray"}
+        try:
+            roots = self.tray_roots(include_hidden=True)
+            snapshot["known_container_count"] = len(roots)
+            for root in roots:
+                for item in [root, *root.descendants()]:
+                    if len(snapshot["controls"]) >= snapshot["limit"]:
+                        snapshot["truncated"] = True
+                        return
+                    row = {"container": root.element_info.class_name}
+                    snapshot["controls"].append(row)
+                    try:
+                        info = item.element_info
+                        name, identity = self.name(item), info.runtime_id
+                        class_name, automation_id = str(info.class_name or ""), str(info.automation_id or "")
+                        rectangle = item.rectangle()
+                        row.update(type=info.control_type,
+                                   runtime_id=list(identity) if identity else None,
+                                   visible=bool(item.is_visible()), enabled=bool(item.is_enabled()),
+                                   rectangle=[rectangle.left, rectangle.top, rectangle.right, rectangle.bottom],
+                                   name_sha256=hashlib.sha256(name.encode("utf-8")).hexdigest(),
+                                   name_length=len(name),
+                                   class_sha256=hashlib.sha256(class_name.encode("utf-8")).hexdigest(),
+                                   automation_id_sha256=hashlib.sha256(automation_id.encode("utf-8")).hexdigest(),
+                                   automation_id_length=len(automation_id))
+                        if name in safe_names:
+                            row["name"] = name
+                        if (class_name in safe_classes or
+                                class_name.startswith(("SystemTray.", "Taskbar.", "Windows.UI."))):
+                            row["class"] = class_name
+                        parent = item.parent().element_info.runtime_id
+                        row["parent_runtime_id"] = list(parent) if parent else None
+                    except Exception as error:
+                        row["provider_error"] = type(error).__name__
+        except Exception as error:
+            snapshot["provider_error"] = type(error).__name__
 
     def tray_entries(self):
         found = []
@@ -387,16 +438,18 @@ class DesktopUI:
         return [item for _, item in self.tray_entries()]
 
     def overflow_button(self):
-        labels = {"Show hidden icons", "显示隐藏的图标", "Hidden icon menu"}
         buttons = []
         for root in self.tray_roots():
             if root.element_info.class_name in OVERFLOW_CLASSES:
                 continue
             buttons.extend(item for item in root.descendants(control_type="Button")
-                           if self.name(item) in labels and item.is_visible())
+                           if self.name(item) in OVERFLOW_LABELS and item.is_visible()
+                           and item.is_enabled())
         return buttons[0] if len(buttons) == 1 else None
 
     def show_tray_overflow(self, timeout=10, child=None):
+        deadline = time.monotonic() + timeout
+
         def visible():
             return [root for root in self.tray_roots()
                     if root.element_info.class_name in OVERFLOW_CLASSES]
@@ -405,9 +458,23 @@ class DesktopUI:
             return roots
         button = self.overflow_button()
         if button is None:
-            raise native.Blocked("The notification overflow cannot be opened through accessibility.")
+            self.notification_area_diagnostic("before_notification_area_focus")
+            # Microsoft's documented Win+B shortcut only moves focus into the
+            # notification area. Do not press Enter on an unverified focused
+            # icon: it could belong to an unrelated user application.
+            # https://support.microsoft.com/en-us/accessibility/windows/navigate-and-explore-the-windows-taskbar
+            from pywinauto.keyboard import send_keys
+            send_keys("{VK_LWIN down}b{VK_LWIN up}", vk_packet=False)
+            self.record["notification_area_focus_shortcut_requested"] = "Win+B"
+            try:
+                button = wait_for(self.overflow_button,
+                                  "unique named notification-overflow button after Win+B",
+                                  max(0, min(3, deadline - time.monotonic())), child)
+            finally:
+                self.notification_area_diagnostic("after_notification_area_focus")
         self.invoke(button)
-        return wait_for(visible, "visible Windows notification overflow", timeout, child)
+        return wait_for(visible, "visible Windows notification overflow",
+                        max(0, deadline - time.monotonic()), child)
 
     def tray_icon(self, timeout=10):
         if not self.tray_roots():
