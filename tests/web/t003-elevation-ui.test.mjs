@@ -71,24 +71,39 @@ const setting = {
   Unit: "秒", Choices: [], ReadOnlyReason: null
 };
 const key = setting.GroupId + "/" + setting.SettingId;
+const otherSetting = {...setting, SettingId: "309dce9b-bef4-4119-9921-a851fb12f0f4",
+  Name: "另一个设置", AcValue: 20, DcValue: 10, Max: 100, Unit: ""};
+const otherKey = otherSetting.GroupId + "/" + otherSetting.SettingId;
 const plan = {id: "381b4222-f694-41f0-9685-ff5bb260df2e", name: "平衡", active: true,
   timeouts: {display: {ac: 600, dc: 300}, sleep: {ac: 1800, dc: 900}}};
 
 const state = {
-  saveError: null, saveCalls: 0, draftMarks: [], updated: 0
+  saveError: null, saveCalls: 0, saveRequests: [], draftMarks: [], updated: 0,
+  unknown: false, listError: null, listCalls: 0, snapshotCalls: 0, enforceExpected: false
 };
 const api = {
   operation(action, values) {
     if (action === "snapshot") {
+      state.snapshotCalls++;
       return Promise.resolve({value: {
-        Settings: [structuredClone(setting)], SettingsError: "", RawOutput: ""
+        Settings: [structuredClone(setting), structuredClone(otherSetting)], SettingsError: "", RawOutput: ""
       }});
     }
     if (action === "save") {
       state.saveCalls++;
-      if (state.saveError) return Promise.reject(new Error(state.saveError));
-      setting.AcValue = Number(values.ac);
-      setting.DcValue = Number(values.dc);
+      state.saveRequests.push(structuredClone(values));
+      if (state.unknown) return Promise.reject(new Error("上次写操作的结果未确认，请先刷新并核对。"));
+      if (state.saveError) {
+        state.unknown = state.saveError.includes("结果未确认");
+        return Promise.reject(new Error(state.saveError));
+      }
+      const current = [setting, otherSetting].find(item => item.SettingId === values.setting.SettingId);
+      if (state.enforceExpected && (current.AcValue !== values.setting.AcValue ||
+          current.DcValue !== values.setting.DcValue)) {
+        return Promise.reject(new Error("设置已被其他来源修改，已停止保存。"));
+      }
+      current.AcValue = Number(values.ac);
+      current.DcValue = Number(values.dc);
       return Promise.resolve({value: {
         BackupPath: "C:\\Backups\\elevation.pow", Changed: true
       }});
@@ -96,7 +111,12 @@ const api = {
     return Promise.reject(new Error("未知模拟操作：" + action));
   },
   mark_draft(value) { state.draftMarks.push(value); },
-  list_plans() { return [plan]; }
+  list_plans() {
+    state.listCalls++;
+    if (state.listError) return Promise.reject(new Error(state.listError));
+    state.unknown = false;
+    return [plan];
+  }
 };
 
 const document = buildFixture(new FakeDocument());
@@ -150,6 +170,12 @@ function setValue(node, value, eventType = "input") {
   node.dispatchEvent({type: eventType});
 }
 function fieldInput(id) { return document.getElementById(id).firstChild; }
+function selectSetting(settingKey) {
+  const button = [...document.getElementById("setting-list").children]
+    .find(node => node.dataset.key === settingKey);
+  assert.ok(button, "应能找到设置项 " + settingKey);
+  button.click();
+}
 
 const results = [];
 async function test(name, run) {
@@ -196,6 +222,10 @@ await test("T003 未知执行结果不误报成功且保留草稿", async () => 
 
 await test("T003 授权成功后只清除已保存项", async () => {
   state.saveError = null;
+  document.getElementById("refresh-settings").click();
+  await waitFor(() => !context.__t.working, "核对未知结果");
+  assert.equal(state.unknown, false);
+  assert.equal(context.__t.draftCount, 1);
   document.getElementById("save-setting").click();
   await waitFor(() => !context.__t.working && context.__t.draftCount === 0, "授权成功");
   assert.equal(state.saveCalls, 3);
@@ -203,6 +233,69 @@ await test("T003 授权成功后只清除已保存项", async () => {
   assert.match(document.getElementById("panel-message").textContent, /elevation\.pow/);
   assert.equal(document.getElementById("draft-status").textContent, "无待保存修改");
   assert.equal(fieldInput("ac-field").value, "900");
+});
+
+await test("T003 面板内刷新核对成功后保留全部草稿及编辑值", async () => {
+  await context.__t.openEditor(plan, "advanced");
+  selectSetting(key);
+  setValue(fieldInput("ac-field"), "1200");
+  selectSetting(otherKey);
+  setValue(fieldInput("dc-field"), "30");
+  state.saveError = "写入结果未确认，请刷新核对。";
+  document.getElementById("save-setting").click();
+  await waitFor(() => !context.__t.working, "未知结果保留两项草稿");
+  assert.equal(state.unknown, true);
+  const saves = state.saveCalls;
+  const reads = state.snapshotCalls;
+  const lists = state.listCalls;
+  document.getElementById("refresh-settings").click();
+  await waitFor(() => !context.__t.working, "保留草稿刷新");
+  assert.equal(state.listCalls, lists + 1);
+  assert.equal(state.snapshotCalls, reads + 1);
+  assert.equal(state.saveCalls, saves);
+  assert.equal(state.unknown, false);
+  assert.equal(document.getElementById("panel").open, true);
+  assert.equal(context.__t.draftCount, 2);
+  assert.equal(fieldInput("dc-field").value, "30");
+  selectSetting(key);
+  assert.equal(fieldInput("ac-field").value, "1200");
+  assert.match(document.getElementById("panel-message").textContent, /已刷新并核对.*草稿已保留/);
+});
+
+await test("T003 后端核对失败不继续读快照并保留草稿和错误提示", async () => {
+  document.getElementById("save-setting").click();
+  await waitFor(() => !context.__t.working, "再次出现未知结果");
+  assert.equal(state.unknown, true);
+  state.listError = "目标设置仍无法读回，新的写入和自动切换继续暂停。";
+  const reads = state.snapshotCalls;
+  document.getElementById("refresh-settings").click();
+  await waitFor(() => !context.__t.working, "核对失败");
+  assert.equal(state.snapshotCalls, reads);
+  assert.equal(state.unknown, true);
+  assert.equal(context.__t.draftCount, 2);
+  assert.equal(fieldInput("ac-field").value, "1200");
+  selectSetting(otherKey);
+  assert.equal(fieldInput("dc-field").value, "30");
+  assert.match(document.getElementById("panel-message").textContent, /仍无法读回.*继续暂停/);
+  assert.doesNotMatch(document.getElementById("panel-message").textContent, /已刷新并核对/);
+});
+
+await test("T003 刷新不改写草稿基线，再次保存仍拒绝覆盖外部变化", async () => {
+  const original = setting.AcValue;
+  setting.AcValue = 1230; // External change while the result was unknown.
+  state.listError = null;
+  state.saveError = null;
+  state.enforceExpected = true;
+  document.getElementById("refresh-settings").click();
+  await waitFor(() => !context.__t.working, "读回外部变化");
+  selectSetting(key);
+  assert.equal(fieldInput("ac-field").value, "1200");
+  document.getElementById("save-setting").click();
+  await waitFor(() => !context.__t.working, "保存前核对旧值");
+  assert.equal(state.saveRequests.at(-1).setting.AcValue, original);
+  assert.equal(setting.AcValue, 1230);
+  assert.equal(context.__t.draftCount, 2);
+  assert.match(document.getElementById("panel-message").textContent, /已被其他来源修改.*停止保存/);
 });
 
 console.log(results.join("\n"));

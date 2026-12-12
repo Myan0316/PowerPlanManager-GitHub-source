@@ -91,6 +91,14 @@ fs.mkdirSync(out,{recursive:true});
       });
       assert.deepEqual(errors,[],name+' text overflows its control');
       await page.locator('#save-setting').scrollIntoViewIfNeeded();
+      await page.locator('#refresh-settings').scrollIntoViewIfNeeded();
+      const refresh=await page.locator('#refresh-settings').evaluate(button=>{
+        const box=button.getBoundingClientRect(),panel=document.querySelector('#panel').getBoundingClientRect();
+        return {text:button.textContent,reachable:box.top>=0&&box.bottom<=innerHeight&&
+          box.left>=panel.left&&box.right<=panel.right};
+      });
+      assert.match(refresh.text,/刷新并核对.*保留草稿/);
+      assert.equal(refresh.reachable,true,name+' in-panel recovery control is reachable');
       await page.screenshot({path:path.join(out,name+'.png')});
       report.scenarios.push({width,height,name,passed:true});
     }

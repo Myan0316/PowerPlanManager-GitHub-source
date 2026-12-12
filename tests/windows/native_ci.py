@@ -63,6 +63,21 @@ class LUID_AND_ATTRIBUTES(C.Structure):
     _fields_ = [("Luid", LUID), ("Attributes", DWORD)]
 
 
+class ACL(C.Structure):
+    _fields_ = [("Revision", C.c_ubyte), ("Reserved", C.c_ubyte),
+                ("Size", C.c_uint16), ("Count", C.c_uint16), ("Reserved2", C.c_uint16)]
+
+
+class TRUSTEE(C.Structure):
+    _fields_ = [("MultipleTrustee", PTR), ("MultipleTrusteeOperation", C.c_int),
+                ("TrusteeForm", C.c_int), ("TrusteeType", C.c_int), ("Name", PTR)]
+
+
+class EXPLICIT_ACCESS(C.Structure):
+    _fields_ = [("Permissions", DWORD), ("Mode", C.c_int),
+                ("Inheritance", DWORD), ("Trustee", TRUSTEE)]
+
+
 class STARTUPINFO(C.Structure):
     _fields_ = [
         ("cb", DWORD), ("lpReserved", C.c_wchar_p),
@@ -136,6 +151,9 @@ class Win32:
             (self.advapi, "OpenProcessToken", [HANDLE, DWORD, C.POINTER(HANDLE)], BOOL),
             (self.advapi, "GetTokenInformation", [HANDLE, C.c_int, PTR, DWORD, LPDWORD], BOOL),
             (self.advapi, "SetTokenInformation", [HANDLE, C.c_int, PTR, DWORD], BOOL),
+            (self.advapi, "GetAce", [PTR, DWORD, C.POINTER(PTR)], BOOL),
+            (self.advapi, "SetEntriesInAclW", [DWORD, C.POINTER(EXPLICIT_ACCESS), PTR, C.POINTER(PTR)], DWORD),
+            (self.advapi, "GetSecurityInfo", [HANDLE, C.c_int, DWORD, C.POINTER(PTR), C.POINTER(PTR), C.POINTER(PTR), C.POINTER(PTR), C.POINTER(PTR)], DWORD),
             (self.advapi, "ConvertStringSidToSidW", [C.c_wchar_p, C.POINTER(PTR)], BOOL),
             (self.advapi, "ConvertSidToStringSidW", [PTR, C.POINTER(PTR)], BOOL),
             (self.advapi, "GetLengthSid", [PTR], DWORD),
@@ -154,7 +172,8 @@ class Win32:
         for dll, name, arguments, result in bindings:
             function = getattr(dll, name)
             function.argtypes, function.restype = arguments, result
-        if C.sizeof(JOB_EXTENDED_LIMIT) != 144 or C.sizeof(STARTUPINFO) != 104:
+        if (C.sizeof(JOB_EXTENDED_LIMIT) != 144 or C.sizeof(STARTUPINFO) != 104
+                or C.sizeof(EXPLICIT_ACCESS) != 48):
             raise Blocked("Win32 structure sizes do not match the x64 ABI.")
 
     @staticmethod
@@ -199,6 +218,82 @@ class Win32:
         self.check(self.advapi.ConvertStringSidToSidW(text, C.byref(result)),
                    "ConvertStringSidToSidW")
         return result
+
+    def acl_summary(self, pointer, user):
+        """Describe relevant ACEs without exposing account or logon SIDs."""
+        if not pointer:
+            return {"null_dacl": True, "aces": []}
+        acl = C.cast(pointer, C.POINTER(ACL)).contents
+        entries = []
+        for index in range(acl.Count):
+            ace = PTR()
+            self.check(self.advapi.GetAce(pointer, index, C.byref(ace)), "GetAce")
+            kind = C.c_ubyte.from_address(ace.value).value
+            flags = C.c_ubyte.from_address(ace.value + 1).value
+            entry = {"type": kind, "flags": flags}
+            # Default DACLs use ordinary ACCESS_ALLOWED/DENIED ACEs. Keep
+            # unfamiliar ACEs intact and do not pretend to interpret them.
+            if kind in (0, 1):
+                sid = self.sid_text(ace.value + 8)
+                entry.update(trustee={user: "same_user", ADMIN_SID: "administrators",
+                                      "S-1-5-18": "system"}.get(sid, "other"),
+                             mask=f"0x{DWORD.from_address(ace.value + 4).value:08x}")
+            entries.append(entry)
+        return {"null_dacl": False, "aces": entries}
+
+    def default_dacl(self, token, user):
+        buffer = self.information(token, 6)
+        return self.acl_summary(PTR.from_buffer(buffer).value, user)
+
+    def configure_default_dacl(self, token, user):
+        """Grant this user access to objects its new token will create.
+
+        TokenOwner and TokenDefaultDacl are separate token fields. A filtered
+        administrator token may retain a default DACL granting only BA/SYSTEM;
+        BA is now deny-only, so even anonymous pipes or the process's own
+        objects can be inaccessible. Merge an explicit same-user allowance in
+        this new token only, preserving existing ACEs (including denies).
+        This does not change access to any existing system object or file.
+        """
+        old = self.information(token, 6)
+        old_acl = PTR.from_buffer(old).value
+        user_sid, system_sid, new_acl = PTR(), PTR(), PTR()
+        try:
+            user_sid = self.sid(user)
+            system_sid = self.sid("S-1-5-18")
+            # A NULL original DACL has no ACEs to preserve. Use the same user
+            # and SYSTEM instead of propagating an unrestricted NULL DACL.
+            sids = [user_sid] if old_acl else [user_sid, system_sid]
+            entries = (EXPLICIT_ACCESS * len(sids))()
+            for entry, sid in zip(entries, sids):
+                entry.Permissions = 0x10000000  # GENERIC_ALL on newly created objects
+                entry.Mode = 1  # GRANT_ACCESS merges; never SET_ACCESS/REVOKE_ACCESS
+                entry.Trustee.TrusteeForm = 0  # TRUSTEE_IS_SID
+                entry.Trustee.TrusteeType = 1  # TRUSTEE_IS_USER
+                entry.Trustee.Name = sid
+            code = self.advapi.SetEntriesInAclW(len(sids), entries, old_acl, C.byref(new_acl))
+            if code:
+                raise OSError(code, "SetEntriesInAclW: " + C.FormatError(code))
+            self.check(self.advapi.SetTokenInformation(
+                token, 6, C.byref(new_acl), C.sizeof(new_acl)),
+                "SetTokenInformation(TokenDefaultDacl)")
+        finally:
+            self.kernel.LocalFree(new_acl)
+            self.kernel.LocalFree(user_sid)
+            self.kernel.LocalFree(system_sid)
+
+    def object_dacl(self, handle, user):
+        owner, dacl, descriptor = PTR(), PTR(), PTR()
+        code = self.advapi.GetSecurityInfo(
+            handle, 6, 0x1 | 0x4, C.byref(owner), None,
+            C.byref(dacl), None, C.byref(descriptor))
+        if code:
+            raise OSError(code, "GetSecurityInfo: " + C.FormatError(code))
+        try:
+            return {"owner_is_same_user": bool(owner and self.sid_text(owner) == user),
+                    "dacl": self.acl_summary(dacl, user)}
+        finally:
+            self.kernel.LocalFree(descriptor)
 
     def describe_token(self, token):
         user = self.information(token, 1)
@@ -377,6 +472,11 @@ class Child:
             self.record["token"] = public_token(actual, expected_user)
             if not medium_gate(actual, expected_user):
                 raise Blocked("Actual child token is not restricted, same-account, unelevated Medium.")
+            try:
+                self.record["process_security"] = win.object_dacl(self.process, expected_user)
+                self.record["thread_security"] = win.object_dacl(self.thread, expected_user)
+            except OSError as error:
+                self.record["security_query_error"] = str(error)
             self.record["pid"] = self.pid
             self.record["created"] = win.creation_time(self.process)
             result = win.kernel.ResumeThread(self.thread)
@@ -453,6 +553,7 @@ class Child:
                 self.win.check(self.win.kernel.GetExitCodeProcess(
                     self.process, C.byref(code)), "GetExitCodeProcess")
                 self.record["exit_code"] = int(code.value)
+                self.record["exit_code_hex"] = f"0x{code.value:08x}"
                 return int(code.value)
             time.sleep(0.05)
         raise TimeoutError("Instance did not exit before the test deadline.")
@@ -498,7 +599,13 @@ def safe_text(value, substitutions):
     if isinstance(value, str):
         for original, replacement in substitutions:
             if original:
-                value = value.replace(original, replacement)
+                # OSError embeds repr(filename); tracebacks and nested JSON can
+                # contain escaped backslashes instead of the native path.
+                forms = {original, original.replace("\\", "/"),
+                         original.replace("\\", "\\\\"),
+                         original.replace("\\", "\\\\\\\\")}
+                for form in sorted(forms, key=len, reverse=True):
+                    value = value.replace(form, replacement)
         return value
     if isinstance(value, list):
         return [safe_text(item, substitutions) for item in value]
@@ -538,6 +645,90 @@ def helper_test_child(output):
         report.update(status="BLOCKED", error=str(error))
     save(output, report)
     return 0 if report["status"] == "PASS" else 2
+
+
+def environment_probe_child(output):
+    """Check native process/pipe prerequisites without importing the product."""
+    report = {"status": "BLOCKED", "steps": {}}
+    try:
+        import _winapi
+        win = Win32()
+        actual = win.process_token()
+        user = actual["_user_sid"]
+        report["token"] = public_token(actual, user)
+        if not medium_gate(actual, user):
+            raise Blocked("Environment probe does not have the required restricted token.")
+        token = win.token()
+        try:
+            report["default_dacl"] = win.default_dacl(token, user)
+        finally:
+            win.close(token)
+
+        def check_step(name, operation):
+            try:
+                details = operation()
+                report["steps"][name] = {"status": "PASS", **(details or {})}
+            except Exception as error:
+                report["steps"][name] = {"status": "BLOCKED", "error": str(error),
+                                          "winerror": getattr(error, "winerror", None)}
+
+        def own_process():
+            handle = win.check(win.kernel.OpenProcess(0x1000 | 0x40, False, os.getpid()),
+                               "OpenProcess(self, QUERY_LIMITED_INFORMATION | DUP_HANDLE)")
+            win.close(handle)
+
+        def pipes():
+            handles = []
+            try:
+                handles.extend(_winapi.CreatePipe(None, 0))
+                current = _winapi.GetCurrentProcess()
+                handles.append(_winapi.DuplicateHandle(
+                    current, handles[1], current, 0, True, _winapi.DUPLICATE_SAME_ACCESS))
+            finally:
+                for handle in handles:
+                    _winapi.CloseHandle(handle)
+
+        def read_plans(capture):
+            command = [str(Path(os.environ["SystemRoot"]) / "System32" / "powercfg.exe"), "/list"]
+            result = subprocess.run(command, capture_output=capture, timeout=15,
+                                    creationflags=0x08000000)
+            if result.returncode:
+                raise Blocked(f"Read-only powercfg /list returned {result.returncode}.")
+            return {"exit_code": 0, "stdout_sha256": hashlib.sha256(result.stdout).hexdigest()} if capture else {"exit_code": 0}
+
+        check_step("open_own_process", own_process)
+        check_step("anonymous_pipe_and_duplicate_handle", pipes)
+        check_step("powercfg_without_redirection", lambda: read_plans(False))
+        check_step("powercfg_with_captured_output", lambda: read_plans(True))
+        if all(item["status"] == "PASS" for item in report["steps"].values()):
+            report["status"] = "PASS"
+    except Exception as error:
+        report["error"] = str(error)
+    save(output, report)
+    return 0 if report["status"] == "PASS" else 2
+
+
+def environment_probe(report, name, win, token, user, environment, directory, output):
+    output.unlink(missing_ok=True)
+
+    def action(child, entry):
+        try:
+            code = child.wait(40)
+        except TimeoutError as error:
+            raise Blocked("Native process/pipe preflight timed out.") from error
+        child.clean_naturally()
+        entry["exit_code_hex"] = f"0x{code:08x}"
+        if not output.is_file():
+            raise Blocked("Python could not initialize the environment probe; no report was produced.")
+        data = json.loads(output.read_text(encoding="utf-8"))
+        entry["probe"] = data
+        if code or data.get("status") != "PASS":
+            raise Blocked("Restricted-token process/pipe prerequisites are not available.")
+
+    return record_case(report, name, win, token, user,
+                       [sys.executable, "-X", "utf8", str(Path(__file__).resolve()),
+                        "--environment-probe-child", str(output)],
+                       environment, directory, action)
 
 
 def extract_archive(archive, destination):
@@ -667,6 +858,32 @@ def run_checks(archive, output):
         before = power_state()
         report["power_state_before"] = before
 
+        # Diagnose the exact cloned-token setup before changing its default
+        # new-object ACL. Both probes use the same Python, command and profile;
+        # no existing file, process, desktop or system policy ACL is modified.
+        probe_environment = isolated_environment(base / "environment-profile")
+        probe_output = base / "environment-probe.json"
+        report["environment_probes"] = {}
+        try:
+            report["default_dacl_before"] = win.default_dacl(token, user)
+        except OSError as error:
+            raise Blocked("Could not query the new token's default DACL: " + str(error)) from error
+        environment_probe({"checks": report["environment_probes"]},
+                          "before_default_dacl", win, token, user,
+                          probe_environment, ROOT, probe_output)
+        try:
+            win.configure_default_dacl(token, user)
+            report["default_dacl_after"] = win.default_dacl(token, user)
+            adjusted = win.describe_token(token)
+        except OSError as error:
+            raise Blocked("Could not configure the new token's own-object DACL: " + str(error)) from error
+        if adjusted != restricted or not medium_gate(adjusted, user):
+            raise Blocked("Default DACL setup changed the restricted token's security identity.")
+        report["token_identity_unchanged_by_dacl_setup"] = True
+        environment_ready = environment_probe(
+            report, "restricted_environment", win, token, user,
+            probe_environment, ROOT, probe_output)
+
         environment = isolated_environment(base / "helper-profile")
         helper_output = base / "helper-rejection.json"
 
@@ -677,11 +894,6 @@ def run_checks(archive, output):
             entry["test"] = data
             if code or data.get("status") != "PASS" or data.get("skipped"):
                 raise AssertionError("Existing non-elevated helper test did not execute and pass.")
-
-        record_case(report, "source_helper_rejection", win, token, user,
-                    [sys.executable, "-X", "utf8", str(Path(__file__).resolve()),
-                     "--helper-test-child", str(helper_output)],
-                    environment, ROOT, helper_action)
 
         def rejected_helper(child, entry):
             code = child.wait(15)
@@ -696,6 +908,17 @@ def run_checks(archive, output):
                      "--parent-pid", str(os.getpid()), "--parent-created", str(win.creation_time()),
                      "--operation", "activate", "--plan-id", "11111111-1111-4111-8111-111111111111"],
                     environment, extract, rejected_helper)
+
+        if not environment_ready:
+            for name in ("source_helper_rejection", "packaged_webview2_smoke", "normal_gui_close"):
+                report["checks"][name] = {"status": "BLOCKED", "error":
+                    "Native process/pipe preflight failed; product behavior was not tested."}
+            raise Blocked("Restricted-token process/pipe environment is unavailable; see preflight evidence.")
+
+        record_case(report, "source_helper_rejection", win, token, user,
+                    [sys.executable, "-X", "utf8", str(Path(__file__).resolve()),
+                     "--helper-test-child", str(helper_output)],
+                    environment, ROOT, helper_action)
 
         smoke_output = base / "native-smoke.json"
 
@@ -805,11 +1028,14 @@ def main():
     parser.add_argument("--zip", type=Path)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--helper-test-child", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--environment-probe-child", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.helper_test_child:
-        if args.zip or args.output_dir:
-            parser.error("Internal helper-test mode does not accept archive arguments.")
-        return helper_test_child(args.helper_test_child.resolve())
+    if args.helper_test_child or args.environment_probe_child:
+        if args.zip or args.output_dir or (args.helper_test_child and args.environment_probe_child):
+            parser.error("Internal fixed-probe modes do not accept other modes or archive arguments.")
+        if args.helper_test_child:
+            return helper_test_child(args.helper_test_child.resolve())
+        return environment_probe_child(args.environment_probe_child.resolve())
     if not args.zip or not args.output_dir:
         parser.error("--zip and --output-dir are required.")
     archive = args.zip.resolve(strict=True)
