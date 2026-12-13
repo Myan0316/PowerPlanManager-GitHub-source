@@ -47,6 +47,13 @@ def observe(archive, expected, output, draft_close):
         report["tray_icon_observed"] = True
         report["owned_menu_observed"] = True
         ui.invoke(menu["显示主窗口"])
+        # UIA Invoke can return before the native popup releases input.
+        # Do not type or post SC_CLOSE while it still owns the interaction.
+        desktop.wait_for(lambda: win.user.IsWindowVisible(ui.hwnd)
+                         and all(w.element_info.handle == ui.hwnd for w in ui.owned_windows()),
+                         "main window restored without a tray popup", child=child)
+        ui.control("高级设置", "Button")
+        report["main_window_ready_after_menu"] = True
         if draft_close:
             # Only change the isolated profile. Never select a plan or save an edit.
             ui.click("自动切换与托盘")

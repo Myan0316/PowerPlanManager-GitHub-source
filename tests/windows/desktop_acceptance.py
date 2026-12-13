@@ -356,7 +356,8 @@ class DesktopUI:
                         "numeric value through UIA: " + label, child=self.child)
 
     def set_text(self, label, value, numeric=False):
-        control = self.control(label, ("Spinner", "Edit") if numeric else "Edit")
+        kind = ("Spinner", "Edit") if numeric else "Edit"
+        control = self.control(label, kind)
         control.set_focus()
         wait_for(control.has_keyboard_focus, "keyboard focus: " + label, child=self.child)
 
@@ -365,14 +366,27 @@ class DesktopUI:
                 raise native.Blocked("Lost keyboard focus: " + label)
             control.type_keys(keys, with_spaces=True, pause=0.03, set_foreground=False)
 
-        # Never retry keystrokes on a stale or unfocused provider.
-        send("^a")
-        # Allow the WebView renderer to apply the selection. A number provider
-        # need not expose an empty intermediate value through RangeValue.
-        time.sleep(0.2)
-        send(str(value))
-        wait_for(lambda: self.input_value(control, numeric) == str(value),
-                 "typed value: " + label, child=self.child)
+        def replace():
+            send("^a")
+            time.sleep(0.2)
+            send(str(value))
+
+        replace()
+        # Only replace an uncommitted edit. Re-resolve the unique enabled
+        # field and require continued focus; never replay Tab or Save.
+        deadline = time.monotonic() + 2
+        while self.input_value(control, numeric) != str(value):
+            if not control.has_keyboard_focus():
+                raise native.Blocked("Lost keyboard focus: " + label)
+            if time.monotonic() >= deadline:
+                control = self.control(label, kind)
+                if self.input_value(control, numeric) != str(value):
+                    self.record.setdefault("edit_replacements", []).append(label)
+                    replace()
+                    wait_for(lambda: self.input_value(control, numeric) == str(value),
+                             "typed value: " + label, child=self.child)
+                break
+            time.sleep(0.1)
         send("{TAB}")
         wait_for(lambda: self.input_value(control, numeric) == str(value),
                  "keyboard edit read-back through UIA: " + label, child=self.child)
@@ -940,7 +954,27 @@ class DesktopUI:
     def open_tray_menu(self, *labels):
         try:
             self.tray_icon().click_input(button="right")
-            return wait_for(lambda: self.menu_snapshot(labels), "unique commands in one owned tray menu",
+            retry_at = time.monotonic() + 2
+            can_retry = True
+
+            def observe():
+                nonlocal can_retry
+                menu = self.menu_snapshot(labels)
+                if menu or not can_retry:
+                    return menu
+                # Never click again if a popup appeared, even if its commands
+                # were ambiguous or disabled. Only the opening gesture can retry.
+                if any(w.element_info.handle != self.hwnd for w in self.owned_windows()):
+                    can_retry = False
+                elif time.monotonic() >= retry_at:
+                    can_retry = False
+                    icon = self.tray_icon(timeout=3)
+                    if not any(w.element_info.handle != self.hwnd for w in self.owned_windows()):
+                        self.record["tray_menu_reopens"] = self.record.get("tray_menu_reopens", 0) + 1
+                        icon.click_input(button="right")
+                return None
+
+            return wait_for(observe, "unique commands in one owned tray menu",
                             child=self.child)
         except Exception as error:
             self.record["requested_menu_labels_sha256"] = [

@@ -61,12 +61,23 @@ class DesktopControlTests(unittest.TestCase):
         self.control.toggle.assert_called_once_with()
 
     def test_input_waits_for_focus_and_readback(self):
-        self.control.has_keyboard_focus.side_effect = [False, True, True, True, True]
+        self.control.has_keyboard_focus.side_effect = [False, True, True, True, True, True]
         self.ui.input_value.side_effect = ["old", "app.exe", "app.exe"]
         with patch.object(desktop.time, "sleep"):
             desktop.DesktopUI.set_text(self.ui, "name", "app.exe")
         self.assertEqual([c.args[0] for c in self.control.type_keys.call_args_list],
                          ["^a", "app.exe", "{TAB}"])
+
+    def test_incomplete_edit_rechecks_unique_focused_field_before_replacing(self):
+        self.ui.record = {}
+        fresh = Mock()
+        self.ui.control.side_effect = [self.control, fresh]
+        self.ui.input_value.side_effect = ["36", "36", "360", "360"]
+        with patch.object(desktop.time, "monotonic", side_effect=range(0, 40, 3)):
+            with patch.object(desktop.time, "sleep"):
+                desktop.DesktopUI.set_text(self.ui, "value", "360", numeric=True)
+        self.assertEqual([c.args[0] for c in self.control.type_keys.call_args_list], ["^a", "360"])
+        self.assertEqual([c.args[0] for c in fresh.type_keys.call_args_list], ["^a", "360", "{TAB}"])
 
     def test_lost_focus_stops_input(self):
         self.control.has_keyboard_focus.side_effect = [True, True, False]
@@ -100,6 +111,29 @@ class DesktopControlTests(unittest.TestCase):
         with patch.object(desktop.time, "monotonic", side_effect=range(20)), patch.object(desktop.time, "sleep"):
             self.assertIs(desktop.DesktopUI.tray_icon(self.ui), item)
         self.ui.invoke.assert_called_once_with(self.ui.overflow_button.return_value)
+
+    def test_missing_tray_popup_reacquires_icon_only_once(self):
+        self.ui.record = {}
+        self.ui.owned_windows.return_value = []
+        first, second = Mock(), Mock()
+        self.ui.tray_icon.side_effect = [first, second]
+        self.ui.menu_snapshot.side_effect = [None, None, None, {"A": self.control}]
+        with patch.object(desktop.time, "monotonic", side_effect=range(20)), patch.object(desktop.time, "sleep"):
+            menu = desktop.DesktopUI.open_tray_menu(self.ui, "A")
+        self.assertIs(menu["A"], self.control)
+        for icon in (first, second):
+            icon.click_input.assert_called_once_with(button="right")
+        self.assertEqual(self.ui.record["tray_menu_reopens"], 1)
+        self.control.invoke.assert_not_called()
+
+    def test_existing_ambiguous_popup_prevents_reopen_even_after_disappearing(self):
+        self.ui.record = {}
+        self.ui.owned_windows.side_effect = [[Mock()], []]
+        self.ui.menu_snapshot.return_value = None
+        with patch.object(desktop.time, "monotonic", side_effect=range(20)), patch.object(desktop.time, "sleep"):
+            with self.assertRaises(desktop.native.Blocked):
+                desktop.DesktopUI.open_tray_menu(self.ui, "A")
+        self.ui.tray_icon.assert_called_once_with()
 
     def test_panel_title_alone_does_not_allow_close(self):
         self.ui.text_present.return_value = True
