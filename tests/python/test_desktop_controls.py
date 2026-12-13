@@ -74,16 +74,28 @@ class DesktopControlTests(unittest.TestCase):
         self.ui.control.side_effect = [self.control, fresh]
         self.ui.input_value.side_effect = ["36", "36", "360", "360"]
         with patch.object(desktop.time, "monotonic", side_effect=range(0, 40, 3)):
-            with patch.object(desktop.time, "sleep"):
+            with patch.object(desktop.time, "sleep"), patch.dict(sys.modules, {"pywinauto.uia_defines": Mock()}):
                 desktop.DesktopUI.set_text(self.ui, "value", "360", numeric=True)
         self.assertEqual([c.args[0] for c in self.control.type_keys.call_args_list], ["^a", "360"])
-        self.assertEqual([c.args[0] for c in fresh.type_keys.call_args_list], ["^a", "360", "{TAB}"])
+        fresh.iface_value.SetValue.assert_called_once_with("360")
+        self.assertEqual([c.args[0] for c in fresh.type_keys.call_args_list], ["{TAB}"])
 
     def test_lost_focus_stops_input(self):
         self.control.has_keyboard_focus.side_effect = [True, True, False]
         with self.assertRaises(desktop.native.Blocked):
             desktop.DesktopUI.set_text(self.ui, "value", "360", numeric=True)
         self.assertEqual(self.control.type_keys.call_count, 1)
+
+    def test_refetched_unfocused_field_never_receives_uia_value(self):
+        fresh = Mock()
+        fresh.has_keyboard_focus.return_value = False
+        self.ui.control.side_effect = [self.control, fresh]
+        self.ui.input_value.return_value = "old"
+        with patch.object(desktop.time, "monotonic", side_effect=range(0, 40, 3)), patch.object(desktop.time, "sleep"):
+            with self.assertRaisesRegex(desktop.native.Blocked, "Lost keyboard focus"):
+                desktop.DesktopUI.set_text(self.ui, "name", "app.exe")
+        fresh.iface_value.SetValue.assert_not_called()
+        fresh.type_keys.assert_not_called()
 
     def test_close_uses_system_command_for_owned_window(self):
         desktop.DesktopUI.close_request(self.ui)
