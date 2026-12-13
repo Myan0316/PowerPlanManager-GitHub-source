@@ -381,8 +381,16 @@ class DesktopUI:
             if time.monotonic() >= deadline:
                 control = self.control(label, kind)
                 if self.input_value(control, numeric) != str(value):
-                    self.record.setdefault("edit_replacements", []).append(label)
-                    replace()
+                    if not control.has_keyboard_focus():
+                        raise native.Blocked("Lost keyboard focus: " + label)
+                    from pywinauto.uia_defines import NoPatternInterfaceError
+                    self.record.setdefault("uia_edit_replacements", []).append(label)
+                    try:
+                        control.iface_value.SetValue(str(value))
+                    except NoPatternInterfaceError:
+                        if not numeric:
+                            raise
+                        control.iface_range_value.SetValue(float(value))
                     wait_for(lambda: self.input_value(control, numeric) == str(value),
                              "typed value: " + label, child=self.child)
                 break
