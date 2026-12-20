@@ -36,6 +36,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from native_ci import Blocked, Win32, extract_archive, public_token, save
 
 IMPORT_STAGING_NODE = "StagingImport"
+CLI_PLAN_NAME = re.compile(r"\s*\((.*)\)\s*\*?\s*")
 
 
 def require(condition, message):
@@ -682,15 +683,20 @@ class Acceptance:
         require(result["Complete"] and not result["Unconfirmed"] and not result["Failed"],
                 "Preset did not complete: " + json.dumps(result, ensure_ascii=False))
         native_name = self.power._read_plan_name(identifier)
-        cli_names = [match.group(2) for line in self.system.powercfg("/list").splitlines()
-                     if (match := self.power.PLAN.search(line)) and match.group(1).lower() == identifier]
+        # PLAN_ID consumes the GUID prefix. PLAN only checks the remaining
+        # suffix in production, where the exact name comes from PowrProf.
+        cli_rows = [CLI_PLAN_NAME.fullmatch(line[prefix.end():])
+                    for line in self.system.powercfg("/list").splitlines()
+                    if (prefix := self.power.PLAN_ID.match(line)) and prefix[1].lower() == identifier]
         require(native_name == expected_name, "The created preset's exact Unicode name did not read back.")
-        require(len(cli_names) == 1, "The created preset could not be located in CLI name evidence.")
+        require(len(cli_rows) == 1 and cli_rows[0] is not None,
+                "The created preset could not be located in CLI name evidence.")
+        cli_name = cli_rows[0][1]
         name_evidence = {"expected_sha256": digest(expected_name.encode("utf-8")),
                          "native_sha256": digest(native_name.encode("utf-8")),
-                         "cli_sha256": digest(cli_names[0].encode("utf-8")),
+                         "cli_sha256": digest(cli_name.encode("utf-8")),
                          "native_matches_expected": native_name == expected_name,
-                         "cli_matches_native": cli_names[0] == native_name,
+                         "cli_matches_native": cli_name == native_name,
                          "scope": "only this run's newly created preset; original names omitted"}
         value_hash = self.verify_values(identifier, expected, native_keys)
         require(snapshot_values(self.settings.snapshot(base, True)) == self.original[base]["values"],
