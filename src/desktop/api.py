@@ -36,6 +36,7 @@ class PlanApi:
         self._monitor_paused = False
         self._settings = app_settings.read_settings()
         self._switcher = AutoSwitcher(guard=self._background_guard, notify=self._notify)
+        self._switcher.configure(self._settings["AutoSwitch"])
         self._tray = None
         self._closing = False
 
@@ -56,8 +57,13 @@ class PlanApi:
             self._mark_unknown(event.get("recovery"))
         if event.get("switched") or event.get("type") == "override":
             self._previous = None
+        # A native error may include paths. Keep the detailed explanation in
+        # the live alert only, never copy arbitrary exception text to history.
+        summary = event.get("message", "")
+        if event["type"] == "paused":
+            summary = "切换结果未确认，已暂停。" if event.get("unconfirmed") else "自动切换已暂停。"
         self._history.append({"time": datetime.now().strftime("%H:%M:%S"),
-                              "type": event["type"], "message": event.get("message", ""),
+                              "type": event["type"], "message": summary,
                               "plan": event.get("plan")})
         if self._tray and not self._closing:
             self._tray.post(event)
@@ -123,7 +129,7 @@ class PlanApi:
         return ("正在等待 " + names[0] + (f" 等 {len(names)} 个应用" if len(names) > 1 else "")
                 if names else "正在等待应用")
 
-    def _finish_decision(self, decision, round_id, *, skip):
+    def _finish_decision(self, decision, round_id, *, skip, saving=False):
         status = self._switcher.status()
         if not status["engaged"]:
             return
@@ -132,6 +138,10 @@ class PlanApi:
                 raise ValueError("本轮尚未结束，请重新确认恢复或保留当前计划。")
             if decision == "restore":
                 self._require_known_state()
+        if saving and (decision != "restore" or status["overridden"]):
+            # Keeping the plan needs no power operation. Do not change the old
+            # round until its replacement has been persisted successfully.
+            return
         self._switcher.finish_now(decision == "restore", skip=skip)
 
     def switch_control(self, action, decision=None, round_id=None):
@@ -168,8 +178,13 @@ class PlanApi:
                 self._validate_targets(auto)
             changed = auto != self._settings["AutoSwitch"]
             if changed:
-                self._finish_decision(decision, round_id, skip=True)
-            self._settings = app_settings.save_settings(config)
+                self._finish_decision(decision, round_id, skip=True, saving=True)
+            try:
+                self._settings = app_settings.save_settings(config)
+            except OSError as error:
+                if changed and decision == "restore" and self._switcher.status()["skipped"]:
+                    raise RuntimeError("已按规则恢复，保存失败。仍保留旧规则，本轮不再切换。") from error
+                raise
             if changed:
                 if self._switcher.status()["engaged"]:
                     self._switcher.release(reason="replaced")
@@ -259,6 +274,9 @@ class PlanApi:
     def _mark_unknown(self, target):
         self._pending_recovery = target
         self._unknown_state = True
+        status = self._switcher.status()
+        if status["enabled"] and not status["paused"]:
+            self._switcher.pause("电源操作结果未确认，请刷新核对后再继续监测。")
 
     def _note_error(self, error, target):
         if isinstance(error, elevation.ElevationError) and error.unconfirmed:
@@ -267,6 +285,7 @@ class PlanApi:
     def _clear_unknown(self):
         self._unknown_state = False
         self._pending_recovery = None
+        self._switcher.reconciled()
 
     def _verify_pending_write(self, plans):
         if self._unknown_state:
@@ -285,8 +304,11 @@ class PlanApi:
             self._verify_pending_write(plans)
             return plans
 
-    def plan_overview(self):
+    def plan_overview(self, reconcile=True):
         with self._exclusive():
+            if self._unknown_state and reconcile is not True:
+                return {"status": "partial", "plans": [],
+                        "message": "上次写入结果未确认，请手动刷新并核对。"}
             try:
                 plans = power_plans.list_plans()
             except power_plans.PlanListError as error:
@@ -306,6 +328,11 @@ class PlanApi:
                     p["id"] == self._previous["from"] and p["active"] for p in plans):
                 self._previous = None
             return {"status": "ready", "plans": plans, "message": ""}
+
+    def active_plan(self):
+        """One read on returning from another app. Never clear a write guard."""
+        with self._exclusive():
+            return power_plans.get_active_plan_id()
 
     def mark_draft(self, pending):
         webview.windows[0].confirm_close = bool(pending)

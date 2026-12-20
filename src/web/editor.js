@@ -161,8 +161,9 @@ function openEditor(plan, target) {
     const changed = draftChanged(draft);
     const count = changedDrafts(drafts);
     const readOnly = !current || !!current.ReadOnlyReason;
-    el("save-setting").disabled = readOnly || !changed;
-    el("save-all").disabled = !count;
+    const locked = !!window.workspace?.unknown();
+    el("save-setting").disabled = locked || readOnly || !changed;
+    el("save-all").disabled = locked || !count;
     el("draft-status").textContent = count ? count + " 项待保存" : "无待保存修改";
     el("draft-status").dataset.count = String(count);
     const others = Math.max(0, count - (changed ? 1 : 0));
@@ -407,7 +408,7 @@ function openEditor(plan, target) {
     el("cancel-drafts").onclick = () => dialog.close();
     const save = el("confirm-drafts");
     save.textContent = closeAfter ? "保存全部并关闭" : "确认保存全部";
-    save.disabled = invalid;
+    save.disabled = invalid || !!window.workspace?.unknown();
     save.onclick = () => {
       dialog.close();
       return runAction(() => saveAll(pending, closeAfter));
@@ -417,7 +418,7 @@ function openEditor(plan, target) {
   }
 
   el("save-all").onclick = () => reviewDrafts(false);
-  el("search").oninput = () => { filter(); showStep("settings", false); };
+  el("search").oninput = () => { filter(); showStep(!steps?.matches && current ? "detail" : "settings", false); };
   el("raw").onchange = () => { remember(); drawInputs(); };
   el("hidden-settings").onchange = () => {
     const wanted = el("hidden-settings").checked;
@@ -446,7 +447,8 @@ function openEditor(plan, target) {
     return notice || "已刷新并核对实际状态，未保存的草稿已保留。";
   });
   refresh.id = "refresh-settings";
-  el("save-setting").parentNode.append(refresh);
+  if (stepBack) el("save-all").before(refresh);
+  else el("save-setting").parentNode.append(refresh);
   if (stepBack) {
     refresh.replaceChildren("刷新并核对", element("span", "（保留草稿）"));
     refresh.setAttribute("aria-label", "刷新并核对（保留草稿）");
@@ -458,7 +460,7 @@ function openEditor(plan, target) {
     });
     activate.id = "activate-edited";
     activate.hidden = true;
-    refresh.after(activate);
+    el("save-setting").after(activate);
   }
   el("visibility").onclick = () => {
     const body = el("panel-body");

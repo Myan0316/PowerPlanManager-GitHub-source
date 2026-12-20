@@ -33,6 +33,7 @@ window.workspace = (() => {
         el("message").textContent = "未能记住界面模式。" + text(error);
       });
     }
+    renderStatus();
     layout();
   }
 
@@ -121,6 +122,10 @@ window.workspace = (() => {
   function renderStatus() {
     const current = active();
     const state = home.status || {};
+    if (home.unknown && el("save-all")) {
+      el("save-all").disabled = true;
+      el("save-setting").disabled = true;
+    }
     el("current").dataset.verified = String(!!current);
     el("live-plan").setAttribute("aria-label", "当前启用 · " + (current?.name || "无法确认") + " · " + reason());
     el("reason").textContent = reason();
@@ -372,10 +377,22 @@ window.workspace = (() => {
   // Coalesce native notifications that arrive during a confirmed operation.
   function needRefresh() {
     visibleRefresh = true;
-    if (working || busy) return;
+    if (working || busy || document.hidden || window.desktopVisible === false) return;
     visibleRefresh = false;
-    if (planStatus === "ready" && !home.unknown) update();
+    if (planStatus === "ready" && !home.unknown) update(false, false);
     else sync();
+  }
+
+  async function checkOnReturn() {
+    if (!api?.active_plan || busy || working || !active() || home.unknown ||
+        el("panel").open || document.hidden || window.desktopVisible === false) return;
+    const previous = active().id;
+    try {
+      const now = await api.active_plan();
+      if (now !== previous && previous === active()?.id) needRefresh();
+    } catch {
+      if (!working && !busy && !scenario) needRefresh();
+    }
   }
 
   function afterAction() {
@@ -412,8 +429,9 @@ window.workspace = (() => {
     });
     compact.addEventListener("change", layout);
     narrow.addEventListener("change", layout);
+    window.addEventListener("focus", checkOnReturn);
   }
 
   return {init, mode, renderStatus, sync, afterAction, needRefresh, showDetail, monitorVisible, decision,
-    restoreRound, editorTools, isParked: () => !!parked, cancelPreview};
+    restoreRound, editorTools, isParked: () => !!parked, cancelPreview, unknown: () => !!home.unknown};
 })();

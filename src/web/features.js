@@ -256,7 +256,7 @@ function behaviorPanel() {
   const title = "自动切换与托盘";
   const body = openPanel(title);
   return runAction(async () => {
-    const {settings, apps} = await api.behavior();
+    const {settings, apps, status} = await api.behavior();
     let auto = settings.AutoSwitch;
     const form = element("div", "", "rule-form");
     const actions = element("div", "", "actions sticky-actions");
@@ -388,6 +388,10 @@ function behaviorPanel() {
       create.disabled = planStatus !== "ready";
       check.disabled = !process;
       save.textContent = enabled.checked ? "保存并启用" : "保存设置";
+      if (status?.paused && enabled.checked && auto.Enabled) {
+        summary.textContent += " 已暂停的原规则需在首页选择“继续监测”。";
+        save.textContent = "保存设置";
+      }
     }
     names.oninput = updateNames;
     form.addEventListener("input", describe);
@@ -420,8 +424,8 @@ function showHardware(data) {
   line("供电", [["", data.power], ["电量 ", data.battery, "%"],
     [data.rate > 0 ? "充电 " : "放电 ", data.rate == null ? null : Math.abs(data.rate), " W", 1],
     ["热区 ", data.thermal, " ℃", 1], ["", data.thermalNote]]);
-  panel.replaceChildren(...lines);
-  panel.hidden = !lines.length;
+  panel.replaceChildren(...(lines.length ? lines : [element("span", "当前设备未提供可用读数。")]));
+  panel.hidden = false;
 }
 
 let monitorTimer;
@@ -443,7 +447,10 @@ async function sampleHardware(generation = monitorGeneration) {
     const data = await api.hardware_status(generation, monitorSession);
     if (data && generation === monitorGeneration && monitorVisible()) showHardware(data);
   } catch {
-    if (generation === monitorGeneration && monitorVisible()) el("monitor").hidden = true;
+    if (generation === monitorGeneration && monitorVisible()) {
+      el("monitor").textContent = "硬件读数暂时不可用。";
+      el("monitor").hidden = false;
+    }
   } finally {
     if (samplingGeneration === generation) samplingGeneration = undefined;
     if (generation === monitorGeneration && monitorVisible()) {
@@ -489,10 +496,8 @@ window.desktopEvent = async event => {
     if (working || busy) return;
     if (event.tool === "preset" && planStatus !== "ready") return;
     if (el("panel").open) {
-      if (!allowClose()) return;
-      returnToEditor = null;
-      if (!window.workspace?.isParked()) setDirty(false);
-      el("close-panel").textContent = "关闭";
+      el("panel-message").textContent = "请先完成或关闭当前面板，再打开其他工具。";
+      return;
     }
     return tool(event.tool);
   }

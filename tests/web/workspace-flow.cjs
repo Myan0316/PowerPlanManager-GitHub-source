@@ -1,0 +1,478 @@
+// Chromium, local mock bridge. The scenario data below never ships with the app.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const {pathToFileURL} = require("node:url");
+const {chromium} = require("playwright");
+const url = pathToFileURL(path.resolve(__dirname, "../../src/web/index.html")).href;
+const out = process.env.PPM_BROWSER_OUTPUT;
+if (!out) throw Error("Set PPM_BROWSER_OUTPUT to an external evidence directory");
+fs.mkdirSync(out, {recursive: true});
+
+function fixture() {
+  const key = i => "00000000-0000-4000-8000-" + String(i).padStart(12,"0");
+  const plan = (name, i) => ({name, id: key(i), active: i === 1,
+    timeouts: {display: {ac: 600, dc: 180}, sleep: {ac: 1800, dc: 900}}});
+  const test = window.fixture = {
+    plans: [plan("日常办公", 1), plan("工作室", 2), plan("渲染", 3)],
+    preferences: {Mode: "Light", Accent: "Ocean", Workspace: "normal"},
+    settings: {CloseAction: "exit", AutoSwitch: {Enabled: false, Processes: [], TargetPlan: null,
+      Restore: "previous", RestorePlan: null, CooldownSeconds: 8, IntervalSeconds: 4}},
+    copies: {}, writes: [], scans: [], samples: 0, pauses: 0, controls: [], reads: [],
+    active: 1, zone: "none", overview: "ready", history: [], mark: false, previewDelay: 0,
+    rules: [], snapshots: Array.from({length: 26}, (_, i) => ({
+      Name: ["关闭显示器时间", "睡眠时间", "最大处理器状态"][i] || "设置选项 " + (i + 1),
+      GroupName: ["显示", "睡眠", "处理器"][i] || "其他设置", GroupId: key(15 + Math.min(i, 3)),
+      SettingId: key(100 + i), AcValue: 20, DcValue: 10, Min: 0, Max: 100,
+      Increment: 1, Choices: [], ReadOnlyReason: i === 25 ? "本机参数只读" : ""
+    }))
+  };
+  const copy = value => structuredClone(value);
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  function activate(id, record = true) {
+    const previous = test.plans.find(item => item.active).id;
+    test.previous = record ? {from: id, to: previous} : null;
+    for (const p of test.plans) p.active = p.id === id;
+    return copy(test.plans);
+  }
+  window.pywebview = {api: {
+    operation: async (action, values) => {
+      if (action === "appearance") return {value: copy(test.preferences)};
+      if (action === "setAppearance") {
+        Object.assign(test.preferences, {Mode: values.mode, Accent: values.accent});
+        return {value: copy(test.preferences)};
+      }
+      if (action === "snapshot") return {value: {Settings: copy(test.snapshots)}};
+      if (action === "save") {
+        test.writes.push(["save", values.setting.Name, values.ac, values.dc]);
+        await wait(40);
+        if (test.failOn === values.setting.Name) {
+          test.unknown = true;
+          throw Error("结果未确认，请刷新核对。");
+        }
+        const entry = test.snapshots.find(s => s.SettingId === values.setting.SettingId);
+        entry.AcValue = Number(values.ac);
+        entry.DcValue = Number(values.dc);
+        if (test.copies[values.id]) test.copies[values.id].custom = true;
+        return {value: {BackupPath: "isolated.pow"}};
+      }
+      if (action === "presets") return {value: [{Id:"quiet", Name:"清凉静音", BaseId:key(1),
+        Scene:"静音", Summary:"限制峰值性能"}]};
+      if (action === "previewPreset") return {value:{Items:[]}};
+      if (action === "createPreset") {
+        if (test.failCreate) throw Error("已取消授权");
+        test.writes.push(["create", values.activate]);
+        const created = plan(values.name, test.plans.length + 1);
+        test.plans.push(created);
+        return {value: {Complete:true, Failed:[], Activated:false, PlanId:created.id, Name:created.name}};
+      }
+      throw Error("Unexpected operation " + action);
+    },
+    system_accent: async () => "#2563eb",
+    set_workspace: async value => { test.preferences.Workspace = value; },
+    set_window_size: async value => { test.preferences.WindowSize = value; test.zone = "none"; },
+    window_zone: async () => test.zone,
+    set_window_zone: async zone => test.zone = zone,
+    plan_overview: async () => {
+      test.unknown = false;
+      return {plans: test.overview === "failed" ? [] : copy(test.plans), status:test.overview,
+        message: test.overview === "ready" ? "" : "无法读取系统返回值，详细原因请查看日志。".repeat(10)};
+    },
+    list_plans: async () => { test.unknown = false; return copy(test.plans); },
+    mark_draft: value => { test.mark = value; },
+    activate: async id => { test.writes.push(["activate", id]); return activate(id); },
+    home_status: async () => ({
+      settings: copy(test.settings), status: {enabled: test.settings.AutoSwitch.Enabled, round: 8,
+        target: test.settings.AutoSwitch.TargetPlan, ...test.runtime},
+      summary: test.runtime?.paused ? "已暂停" : test.runtime?.engaged ? "game.exe 等 2 个应用 · 已自动切换" :
+        test.settings.AutoSwitch.Enabled ? "正在等待 game.exe" : "自动切换已关闭",
+      previous: test.previous, copies: copy(test.copies), unknown: test.unknown, history: test.history
+    }),
+    behavior: async () => ({settings: copy(test.settings), apps: [
+      {name:"game.exe", title:"游戏"}, {name:"GAME.EXE", title:"另一个窗口"}
+    ]}),
+    check_processes: async names => { test.scans.push(names); return names.filter(n => n === "game.exe"); },
+    save_behavior: async (value, choice, round) => {
+      if (test.failRule) throw Error("设置文件不可写");
+      test.rules.push([copy(value), choice, round]);
+      test.settings = copy(value);
+      test.runtime = {};
+      return copy(value);
+    },
+    switch_control: async (action, choice, round) => {
+      test.controls.push([action, choice, round]);
+      test.runtime = {paused: action === "pause"};
+      return "已按选择处理。";
+    },
+    preview_scenario: async preset => {
+      test.reads.push(preset);
+      await wait(test.previewDelay);
+      const found = Object.entries(test.copies).find(([, item]) => item.preset === preset);
+      const choice = found && test.plans.find(p => p.id === found[0]);
+      const unsupported = preset === "battery";
+      return {
+        preset, token: preset, baseName:"日常办公", newName:"清凉静音", previousName:"日常办公",
+        options: found ? [{...choice, kind:found[1].custom ? "custom" : "verified", stamp:"ok"}] : [],
+        default: found ? (found[1].custom ? "" : found[0]) : unsupported ? "" : "new",
+        create: !unsupported && (!found || found[1].custom),
+        targets: [{Ac:99, Name:"限制最高频率"}], skipped: [{name:"无线网卡",reason:"本机不可用"}],
+        unavailable: unsupported ? "本机未检测到电池，离电参数无法生效。" : ""
+      };
+    },
+    apply_scenario: async (preset, token, choice) => {
+      if (preset !== token) throw Error("错误的预览");
+      test.writes.push(["scenario", preset, choice]);
+      await wait(70);
+      if (test.partial) return {Complete:false, Name:"清凉静音", Failed:[{Name:"限制最高频率",Side:"Ac",Error:"权限不足"}]};
+      const p = choice === "new" ? plan("清凉静音", test.plans.length + 1) : test.plans.find(p => p.id === choice);
+      if (choice === "new") {
+        test.plans.push(p);
+        test.copies[p.id] = {preset, custom:false};
+      }
+      activate(p.id);
+      return {PlanId:p.id, Complete:true, Activated:true, Name:p.name};
+    },
+    restore_previous: async (from, to) => { test.writes.push(["restore", from, to]); return activate(to, false); },
+    begin_hardware: async () => 1,
+    hardware_status: async () => {
+      test.samples++;
+      return {cpu:2,mean:2.33,base:3.2,peak:4.2,power:"接通电源",gpu:[{name:"GPU",usage:12,temperature:48}]};
+    },
+    pause_hardware: async () => { test.pauses++; }
+  }};
+}
+
+function inspectFrame() {
+  const issues = [];
+  if (document.body.scrollHeight > innerHeight + 1 || document.body.scrollWidth > innerWidth + 1 ||
+      document.documentElement.scrollHeight > innerHeight + 1 || document.documentElement.scrollWidth > innerWidth + 1) {
+    issues.push("page scrolling");
+  }
+  const shown = el => el && el.getClientRects().length && !el.closest("[hidden]");
+  const check = el => {
+    if (!shown(el)) return;
+    const r = el.getBoundingClientRect();
+    if (r.x < -1 || r.y < -1 || r.right > innerWidth + 1 || r.bottom > innerHeight + 1 || r.height < 1 || r.width < 1) {
+      issues.push("outside " + (el.id || el.dataset.preset || el.className || el.tagName));
+    }
+    const hit = document.elementFromPoint(r.x + r.width/2, r.y + r.height/2);
+    if (!el.contains(hit) && hit !== el) issues.push("covered " + (el.id || el.className || el.tagName) + " by " + hit?.id);
+  };
+  const panel = document.querySelector("#panel");
+  if (panel.open) {
+    panel.querySelectorAll(".section button, #search, #save-all, #save-setting, #visibility, #refresh-settings, .sticky-actions button, #step-back").forEach(check);
+    if (panel.scrollWidth > panel.clientWidth + 1 || panel.scrollHeight > panel.clientHeight + 1) issues.push("dialog overflow");
+  } else {
+    document.querySelectorAll("header button,#current button,#automation button,#verify,#scenarios button,#scenario-preview button,article button:not(#management button),#back-to-plan,.tools button").forEach(check);
+    for (const node of document.querySelectorAll("#current,#automation,#normal-view,#pro-view,article,#scenarios,.plan-actions,.mode-switch,.utility,#scenario-preview")) {
+      if (shown(node) && (node.scrollHeight > node.clientHeight + 1 || node.scrollWidth > node.clientWidth + 1)) {
+        issues.push((node.id || node.tagName) + " overflow " + (node.scrollWidth-node.clientWidth) + "x" + (node.scrollHeight-node.clientHeight));
+      }
+    }
+    const active = document.querySelector("#active-plan");
+    if (!active.getBoundingClientRect().width) issues.push("active plan hidden");
+  }
+  return [...new Set(issues)];
+}
+
+function geometry(scale) {
+  const cases = [];
+  const entry = (kind, w, h) => {
+    const supported = w / scale >= 380 && h / scale >= (w / scale >= 620 ? 340 : 400);
+    cases.push({kind, scale, w, h, supported, width:Math.floor(w / scale) - 16, height:Math.floor(h / scale) - 39});
+  };
+  for (const [name,w,h] of [["Compact",800,560],["Standard",940,620],["Large",1200,800]]) {
+    entry(name, Math.min(1920, w * scale), Math.min(1040, h * scale));
+  }
+  for (const [w,h] of [[1920,1040],[2560,1400]]) {
+    for (const [part,names] of [[2,["left","right"]],[3,["leftThird","middleThird","rightThird"]],
+      [1.5,["leftWide","rightWide"]]]) for (const name of names) entry(w+"-"+name, Math.floor(w/part), h);
+    for (const name of ["topLeft","topRight","bottomLeft","bottomRight"]) entry(w+"-"+name, w/2, h/2);
+  }
+  return cases;
+}
+
+(async () => {
+  const browser = await chromium.launch({channel:"chrome",headless:true});
+  const report = {version:browser.version(), checks:[], errors:[], layout:[], failures:[]};
+  const testPage = async (density = 1) => {
+    const page = await browser.newPage({viewport:{width:924,height:581}, deviceScaleFactor:density});
+    page.setDefaultTimeout(4000);
+    page.on("pageerror", e => report.errors.push(e.stack));
+    page.on("dialog", d => d.accept());
+    await page.addInitScript(fixture);
+    await page.goto(url);
+    await page.waitForFunction(() => document.querySelector("#plans").dataset.status === "ready" && !busy);
+    return page;
+  };
+  try {
+    const p = await testPage();
+    const click = selector => p.locator(selector).click();
+    const idle = () => p.waitForFunction(() => !working && !busy);
+    const shot = name => p.screenshot({path:path.join(out,name+".png")});
+    const read = key => p.evaluate(key => fixture[key],key);
+    const card = name => '[data-preset="' + name + '"]';
+    const preview = async name => {
+      await click(card(name));
+      await p.waitForFunction(() => !document.querySelector("#preview-impact").textContent.includes("正在核对"));
+    };
+    const checkFrame = async name => assert.deepEqual(await p.evaluate(inspectFrame),[],name);
+    assert.equal(await read("samples"),0);
+    await shot("home-normal");
+    await checkFrame("normal");
+    for (const reducedMotion of ["no-preference","reduce"]) {
+      await p.emulateMedia({reducedMotion});
+      const rect = await p.locator(card("quiet")).boundingBox();
+      await p.mouse.move(rect.x+30,rect.y+30);
+      await p.mouse.down();
+      assert.equal(await p.locator(card("quiet")).evaluate(n => n.matches(":active")),true);
+      await p.mouse.move(1,1);
+      await p.mouse.up();
+      assert.deepEqual(await read("reads"), reducedMotion === "reduce" ? ["quiet","overnight","quiet"] : []);
+      await p.evaluate(() => {fixture.previewDelay = 100;});
+      await click(card("quiet"));
+      await p.evaluate(() => {
+        document.querySelector("[data-preset=performance]").click();
+        document.querySelector("[data-preset=overnight]").click();
+      });
+      await p.waitForFunction(() => document.querySelector("#apply-preview").disabled === false);
+      assert.equal(await p.locator("#preview-title").textContent(),"夜间挂机");
+      await p.keyboard.press("Escape");
+      assert.equal(await p.evaluate(()=>document.activeElement.dataset.preset),"overnight");
+      await p.locator(card("quiet")).focus();
+      await p.keyboard.press("Enter");
+      await p.waitForFunction(() => !document.querySelector("#apply-preview").disabled);
+      await p.keyboard.press("Escape");
+      assert.equal(await p.evaluate(()=>document.activeElement.dataset.preset),"quiet");
+      assert.deepEqual(await read("writes"),[]);
+    }
+    report.checks.push("press and drag out, superseded previews, keyboard cancellation, focus return, reduced motion");
+    await p.evaluate(() => {fixture.previewDelay = 0;});
+    await preview("battery");
+    assert.match(await p.locator("#preview-impact").textContent(),/未检测到电池/);
+    assert.ok(await p.locator("#apply-preview").isDisabled());
+    await preview("quiet");
+    await shot("home-preview");
+    await checkFrame("preview");
+    await p.evaluate(() => { const button = document.querySelector("#apply-preview"); button.click(); button.click(); });
+    assert.equal(await p.locator("#active-plan").textContent(),"日常办公");
+    await idle();
+    assert.equal((await read("writes")).length,1);
+    assert.equal(await p.locator("#active-plan").textContent(),"清凉静音");
+    assert.match(await p.locator("#restore-plan").textContent(),/日常办公/);
+    await shot("home-applied");
+    await click("#restore-plan");
+    await idle();
+    assert.equal(await p.locator("#active-plan").textContent(),"日常办公");
+    await preview("quiet");
+    await click("#apply-preview");
+    await idle();
+    assert.equal((await read("plans")).length,4);
+    await click("#mode-pro");
+    await p.waitForFunction(() => fixture.samples > 0);
+    await click("#plans button:last-child");
+    await shot("home-pro");
+    await checkFrame("pro");
+    const y = () => p.locator("#activate").evaluate(n=>n.getBoundingClientRect().y);
+    const initial = await y();
+    await p.evaluate(() => showHardware({cpu:100,mean:4,peak:5.35,power:"接通电源",gpu:[{name:"显卡".repeat(80),usage:100,clock:3500}]}));
+    assert.equal(initial,await y());
+    report.checks.push("battery unavailable, double commit blocked, apply and restore, reuse, numeric width changes");
+    await click("[data-tool=advanced]");
+    await idle();
+    const pauseCount = await read("pauses");
+    assert.ok(pauseCount >= 1);
+    await p.locator(".category-choice").filter({hasText:"显示"}).click();
+    await click(".setting-choice");
+    await p.locator("#ac-field input").fill("31");
+    await p.locator(".category-choice").filter({hasText:"睡眠"}).click();
+    await click(".setting-choice");
+    await p.locator("#dc-field input").fill("19");
+    await p.locator("#search").fill("睡眠");
+    await p.locator("#dc-field input").focus();
+    await click("#editor-appearance");
+    await click(".window-sizes button:first-child");
+    await idle();
+    await p.locator("#window-zone").selectOption("leftThird");
+    await idle();
+    await p.setViewportSize({width:420,height:630});
+    await click("#close-panel");
+    assert.equal(await p.locator("#search").inputValue(),"睡眠");
+    await click("#editor-normal");
+    await p.locator("#return-drafts").waitFor({state:"visible"});
+    assert.match(await p.locator("#return-drafts").textContent(),/2 项待保存/);
+    await shot("home-parked");
+    await click("[data-tool=appearance]");
+    await click("#close-panel");
+    assert.equal(await read("mark"),true);
+    await click("#return-drafts");
+    assert.equal(await p.locator("#dc-field input").inputValue(),"19");
+    assert.equal(await p.locator("#search").inputValue(),"睡眠");
+    await click("#save-all");
+    assert.equal(await p.locator("#draft-changes li").count(),2);
+    await p.keyboard.press("Escape");
+    assert.equal(await p.evaluate(()=>document.activeElement.id),"save-all");
+    assert.equal((await read("writes")).length,3);
+    await p.evaluate(()=>{fixture.failOn="睡眠时间";});
+    await click("#save-all");
+    await click("#confirm-drafts");
+    await idle();
+    assert.equal(await p.evaluate(()=>draftCount),1);
+    assert.match(await p.locator("#panel-message").textContent(),/已保存并核对 1 项/);
+    await click("#refresh-settings");
+    await idle();
+    await p.evaluate(()=>{fixture.failOn=null;});
+    await click("#save-all");
+    await click("#confirm-drafts");
+    await idle();
+    assert.equal(await p.evaluate(()=>draftCount),0);
+    assert.equal((await read("writes")).filter(w=>w[1]==="关闭显示器时间").length,1);
+    await click("#close-panel");
+    await click("#mode-normal");
+    assert.match(await p.locator(card("quiet")).textContent(),/自定义/);
+    await preview("quiet");
+    assert.ok(await p.locator("#apply-preview").isDisabled());
+    await p.keyboard.press("Escape");
+    report.checks.push("drafts across groups, size and mode changes, no implicit save, partial stop, reconcile and retry, custom copy");
+    await p.setViewportSize({width:924,height:581});
+    await click("#configure-rule");
+    await idle();
+    await p.locator("#rule-names").fill("Game.EXE, game.exe, test.exe");
+    await click("#check-processes");
+    await idle();
+    assert.deepEqual(await read("scans"),[["game.exe","test.exe"]]);
+    assert.deepEqual(await read("rules"),[]);
+    await click("#rule-create");
+    await idle();
+    await click("#close-panel");
+    assert.equal(await p.locator("#rule-names").inputValue(),"Game.EXE, game.exe, test.exe");
+    await click("#rule-create");
+    await idle();
+    await p.evaluate(()=>{fixture.failCreate=true;});
+    await click(".sticky-actions .primary");
+    await idle();
+    assert.match(await p.locator("#panel-message").textContent(),/取消授权/);
+    await p.evaluate(()=>{fixture.failCreate=false;});
+    await click(".sticky-actions .primary");
+    await idle();
+    assert.deepEqual((await read("writes")).at(-1),["create",false]);
+    assert.equal(await p.locator("#rule-target-plan").inputValue(),(await read("plans")).at(-1).id);
+    await click("#rule-enabled");
+    assert.match(await p.locator("#rule-preview").textContent(),/game.exe、test.exe.*8 秒.*触发前.*退出/);
+    await shot("rule-wizard");
+    await p.evaluate(()=>{fixture.failRule=true;});
+    await click("#rule-save");
+    await idle();
+    assert.deepEqual(await read("rules"),[]);
+    await p.evaluate(()=>{fixture.failRule=false;});
+    await click("#rule-save");
+    await idle();
+    assert.equal((await read("rules"))[0][0].AutoSwitch.Enabled,true);
+    await click("#close-panel");
+    await p.evaluate(async () => {
+      fixture.runtime = {engaged:true, process:"game.exe", count:2, restore:fixture.plans[0].id};
+      await workspace.sync();
+    });
+    await click("#control-rule");
+    await click("#finish-rule [value=cancel]");
+    await idle();
+    assert.deepEqual(await read("controls"),[]);
+    await click("#control-rule");
+    await click("#finish-rule [value=keep]");
+    await idle();
+    assert.deepEqual((await read("controls"))[0],["pause","keep",8]);
+    await click("#control-rule");
+    await idle();
+    assert.equal((await read("controls")).at(-1)[0],"resume");
+    report.checks.push("one-shot matching, cancel and fail copy, choose new GUID, save failure, rule choices and resume");
+    await p.evaluate(()=>{fixture.partial=true;});
+    await preview("performance");
+    await click("#apply-preview");
+    await idle();
+    assert.match(await p.locator("#message").textContent(),/权限不足/);
+    for (const value of ["partial","failed","ready"]) {
+      await p.evaluate(v=>{fixture.overview=v;},value);
+      await click("#refresh");
+      await idle();
+      if(value!=="ready") {
+        assert.equal(await p.locator("#active-plan").textContent(),"无法确认");
+        assert.equal(await p.locator(card("quiet")).isDisabled(),true);
+        await checkFrame(value);
+      }
+    }
+    await p.emulateMedia({forcedColors:"active",reducedMotion:"reduce"});
+    await preview("performance");
+    await p.locator("#cancel-preview").focus();
+    await shot("home-contrast");
+    await p.keyboard.press("Escape");
+    await p.emulateMedia({forcedColors:"none"});
+    await p.evaluate(()=>{document.documentElement.dataset.dark="true";});
+    await shot("home-dark");
+    report.checks.push("partial apply, read failure and refresh, forced colors and dark mode");
+    await p.close();
+
+    for (const scale of [1,1.25,1.5,2]) {
+      const page = await testPage(scale);
+      const sizes = geometry(scale);
+      report.layout.push(...sizes);
+      const screenSizes = new Map(sizes.filter(s=>s.supported).map(s=>[s.width+"x"+s.height,s]));
+      if (scale===1) for (const [width,height] of [[364,361],[604,301],[624,307],[420,460],[704,481],[720,486],[750,490]]) {
+        screenSizes.set(width+"x"+height,{width,height});
+      }
+      await page.evaluate(async () => {
+        fixture.plans[0].name="日常 · 非常长的设备配置名称".repeat(8);
+        fixture.plans[1].name="新计划".repeat(40);
+        fixture.plans[0].timeouts.sleep={ac:93600,dc:12345};
+        fixture.plans.push(...Array.from({length:60},(_,i)=>({...fixture.plans[1],id:"n"+i,name:"备用计划 "+i})));
+        fixture.previous={from:fixture.plans[0].id,to:fixture.plans[1].id};
+        fixture.settings.AutoSwitch.Enabled=true;
+        fixture.settings.AutoSwitch.TargetPlan=fixture.plans[2].id;
+        await update();
+      });
+      const inspect = async (name, size) => {
+        const issues = await page.evaluate(inspectFrame);
+        if (issues.length) {
+          const id = name+"-"+size.width+"x"+size.height+"-"+scale;
+          if (report.failures.length < 12) await page.screenshot({path:path.join(out,"problem-"+id+".png")});
+          report.failures.push({id,issues});
+        }
+      };
+      for (const size of screenSizes.values()) {
+        await page.setViewportSize({width:size.width,height:size.height});
+        await page.evaluate(()=>{ workspace.mode("normal"); el("message").textContent=""; });
+        await inspect("normal",size);
+        await page.evaluate(()=>document.querySelector("[data-preset=quiet]").click());
+        await page.waitForFunction(()=>!document.querySelector("#apply-preview").disabled);
+        await inspect("preview",size);
+        await page.evaluate(()=>workspace.mode("pro"));
+        await inspect("pro",size);
+        await page.evaluate(()=>{el("message").textContent="核对失败，请刷新后重试。".repeat(12);});
+        await inspect("pro-warning",size);
+        await page.evaluate(()=>{el("message").textContent=""; document.querySelector("[data-tool=advanced]").click();});
+        await page.waitForFunction(()=>!working);
+        await inspect("editor",size);
+        if(await page.locator(".step-nav").isVisible()) {
+          await page.locator(".category-choice").first().click();
+          await page.locator(".setting-choice").first().click();
+          await inspect("step-detail",size);
+          await page.locator("#step-back").click();
+          assert.ok(await page.locator(".setting-choice").first().isVisible());
+          await page.locator("#step-back").click();
+          assert.ok(await page.locator(".category-choice").first().isVisible());
+        }
+        await page.locator("#close-panel").click();
+      }
+      await page.close();
+    }
+    assert.deepEqual(report.failures,[]);
+    assert.deepEqual(report.errors,[]);
+    report.checks.push("three fixed sizes and eleven in-app zones at four scale factors; long names, warnings and edit steps");
+    report.passed = true;
+  } catch (error) { report.failure=error.stack; process.exitCode=1; }
+  finally {
+    fs.writeFileSync(path.join(out,"workspace.json"),JSON.stringify(report,null,2));
+    console.log(JSON.stringify({...report, layout:report.layout.length, failures:report.failures.slice(0,6),
+      failure:report.failure?.slice(0,600)},null,2));
+    await browser.close();
+  }
+})();

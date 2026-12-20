@@ -222,12 +222,17 @@ class AutoSwitcher:
             self._reason = ""
             self._manual_generation += 1
 
-    def pause(self):
+    def pause(self, message="已手动暂停。恢复监测后，下一次检查会按规则处理。"):
         with self._lock:
             self._paused = True
             self._manual_generation += 1
-            self._reason = "已手动暂停。恢复监测后，下一次检查会按规则处理。"
+            self._reason = message
         self._emit({"type": "paused", "message": self._reason})
+
+    def reconciled(self):
+        with self._lock:
+            if self._paused:
+                self._reason = "已重新读取系统状态，请核对后选择继续监测。"
 
     def finish_now(self, restore, *, skip=False):
         """Called under the desktop operation guard, never from a tick.

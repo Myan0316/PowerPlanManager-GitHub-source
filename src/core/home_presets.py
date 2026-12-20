@@ -26,8 +26,9 @@ def fingerprint(identifier):
     snapshot = settings.snapshot(identifier, True)
     if snapshot["PlanId"] != identifier or snapshot["SettingsError"] or not snapshot["Settings"]:
         raise ValueError("无法核对副本的参数。")
-    return _digest(sorted((s["GroupId"], s["SettingId"], s.get("AcValue"), s.get("DcValue"))
-                          for s in snapshot["Settings"]))
+    rows = [(s.get("GroupId") or "", s.get("SettingId") or "", s.get("AcValue"), s.get("DcValue"))
+            for s in snapshot["Settings"]]
+    return _digest(sorted(rows, key=lambda row: row[:2]))
 
 
 def _index():

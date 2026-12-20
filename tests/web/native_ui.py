@@ -13,7 +13,7 @@ import webview
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'src'))
-OUT = ROOT / 'tasks/T001-ui-flow/evidence/native'
+OUT = Path(os.environ.get("PPM_NATIVE_OUTPUT", ROOT / 'tasks/T001-ui-flow/evidence/native'))
 OUT.mkdir(parents=True, exist_ok=True)
 SETTINGS = [dict(GroupId=str(uuid.UUID(int=i+1)), GroupName='' if i > 1 else ['显示', '睡眠'][i],
     SettingId=str(uuid.UUID(int=100+i)), Name='多行设置名称与很长的说明文字用于验证列表不重叠 ' + str(i),
@@ -109,6 +109,8 @@ def run():
         report['dpi']=int(window.native.DeviceDpi)
         from System import Action
         window.native.Invoke(Action(lambda: report.update(runtime=str(window.native.browser.webview.CoreWebView2.Environment.BrowserVersionString))))
+        check("document.documentElement.dataset.mode==='normal'",'first launch starts in normal workspace')
+        js("document.querySelector('#mode-pro').click()")
         capture('home')
         js("document.querySelector('[data-tool=advanced]').click()")
         wait_for("document.querySelectorAll('.setting-choice').length===18 && !working")
@@ -116,7 +118,7 @@ def run():
             window.resize(width,height); time.sleep(.3); layout(name)
         window.resize(1000,700)
         from System import Action
-        for factor in [1.25,1.5]:
+        for factor in [1.25,1.5,2.0]:
             window.native.Invoke(Action(lambda: setattr(window.native.browser.webview,'ZoomFactor',factor)))
             time.sleep(.3); layout('webview-zoom-'+str(factor))
         window.native.Invoke(Action(lambda: setattr(window.native.browser.webview,'ZoomFactor',1.0)))
@@ -152,7 +154,7 @@ def run():
 if __name__=='__main__':
     watchdog=threading.Timer(90,lambda: os._exit(124)); watchdog.daemon=True; watchdog.start()
     try:
-        webview.start(run,gui='edgechromium',storage_path=str(ROOT/'.local/native-webview-cache'))
+        webview.start(run,gui='edgechromium',storage_path=str(OUT/'native-webview-cache'))
     except Exception as error:
         report.update(passed=False,error=str(error),stage='native startup')
         (OUT/'results.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')

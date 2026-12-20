@@ -155,7 +155,18 @@ function render() {
     const values = plan?.timeouts[setting];
     el(setting + "-row").hidden = !values || (values.ac == null && values.dc == null);
     for (const source of ["ac", "dc"]) {
-      el(setting + "-" + source).textContent = values ? duration(values[source]) : "—";
+      const cell = el(setting + "-" + source);
+      const seconds = values?.[source];
+      const label = values ? duration(seconds) : "—";
+      cell.textContent = label;
+      if (seconds > 0 && label.length > 8 && window.workspace) {
+        const two = n => String(n).padStart(2, "0");
+        const short = element("span", [Math.floor(seconds / 3600), two(Math.floor(seconds / 60) % 60),
+          two(seconds % 60)].join(":"), "short-time");
+        short.setAttribute("aria-label", label);
+        cell.replaceChildren(element("span", label, "long-time"), short);
+        cell.title = label;
+      } else cell.removeAttribute("title");
     }
   }
   el("state").textContent = plan
@@ -169,7 +180,7 @@ function render() {
   window.workspace?.renderStatus();
 }
 
-async function update(activate = false) {
+async function update(activate = false, reconcile = true) {
   if (busy || !api || (activate && planStatus !== "ready")) return;
   busy = true;
   const expected = plans.find(plan => plan.active)?.id;
@@ -179,7 +190,7 @@ async function update(activate = false) {
   message.textContent = activate ? "正在切换…" : "正在读取…";
   try {
     if (!activate && api.plan_overview) {
-      const overview = await api.plan_overview();
+      const overview = await api.plan_overview(reconcile);
       plans = overview.plans;
       planStatus = overview.status;
       if (planStatus === "ready") message.textContent = "";

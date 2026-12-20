@@ -180,7 +180,8 @@ article {
 }
 #name, #state { grid-column: 1; }
 #name { font-size: clamp(1.22rem, 2.45vw, 1.95rem); }
-#browse-plans { grid-column: 2; grid-row: 1 / span 2; }
+#browse-plans { grid-column: 2; grid-row: 1 / span 2; flex: none; white-space: nowrap; }
+.plan-body { display: contents; }
 #back-to-plan, #browse-plans, #show-monitor { display: none; }
 article table { flex: none; }
 article caption { padding: 12px 0 6px; }
@@ -199,6 +200,11 @@ article th, article td { padding-block: 6px; }
 #management h2 { margin-bottom: 10px; }
 #management .actions { display: grid; grid-template-columns: 1fr 1fr; }
 #guid { display: block; }
+.short-time { display: none; }
+@container planview (max-width: 490px) or (max-height: 165px) {
+  .long-time { display: none; }
+  .short-time { display: inline; }
+}
 @container planview (max-height: 390px) {
   article caption { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; }
   .plan-heading { flex-basis: 60px; min-height: 60px; padding-block: 4px; }
@@ -222,6 +228,17 @@ article th, article td { padding-block: 6px; }
   thead th:first-child { width: 31%; }
   article td, article th { padding-inline: 3px; }
   #manage-plan { margin-left: 0; }
+}
+@container planview (max-height: 165px) and (min-width: 515px) {
+  .plan-body { display: grid; grid-template-columns: minmax(0,1fr) 204px; gap: 10px; flex: 1; align-items: center; }
+  .plan-actions { display: grid; grid-template-columns: 1fr 1fr; padding: 0; gap: 4px; }
+  .plan-actions button, #activate { padding-inline: 5px; }
+  .plan-actions button::before, thead th::before, tbody button::before { display: none; }
+  #manage-plan { margin-left: 0; }
+  article td, article th { padding-inline: 3px; }
+  thead th:first-child { width: 28%; }
+  #pro-view[data-monitor=true] .plan-body { display: contents; }
+  #pro-view[data-monitor=true] .plan-actions { display: flex; align-self: flex-end; margin-bottom: 3px; }
 }
 @media (max-width: 850px) {
   #source { display: none; }
@@ -290,6 +307,13 @@ article th, article td { padding-block: 6px; }
   #restore-plan, #return-drafts { max-width: 38%; }
   #automation button, #current button { padding-block: 2px; }
 }
+@media (max-width: 490px) and (max-height: 414px) {
+  #current:has(#restore-plan:not([hidden])):has(#return-drafts:not([hidden])) {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+  }
+  #current:has(#return-drafts:not([hidden])) #live-plan { grid-column: 1/-1; }
+  #current:has(#return-drafts:not([hidden])):has(#restore-plan:not([hidden])) button { max-width: 100%; }
+}
 
 /* Dialog chrome and editor actions stay in place while longer content scrolls. */
 #panel[open], #draft-review[open], #finish-rule[open] {
@@ -334,6 +358,7 @@ article th, article td { padding-block: 6px; }
 }
 #setting-detail .actions button, #save-setting:enabled { padding: 6px 10px; font-size: .94rem; }
 #refresh-settings span { display: none; }
+#refresh-settings { flex: none; padding-inline: 9px; white-space: nowrap; }
 #draft-review .actions, #finish-rule .actions { margin: 10px 0 0; flex: none; }
 #draft-review > p { margin: 4px 0; }
 #draft-changes { min-height: 0; margin-block: 6px; }
@@ -369,7 +394,9 @@ article th, article td { padding-block: 6px; }
   #draft-review .actions button, #finish-rule .actions button { padding: 5px 7px; }
 }
 @media (max-width: 575px) {
-  #panel-body:has(#search) .editor-toolbar { display: grid; grid-template-columns: 1fr auto; }
+  #panel-body:has(#search) .editor-toolbar { display: grid; grid-template-columns: 1fr auto auto; }
+  #panel-body:has(#search) .search-field { grid-column: 1 / span 2; }
+  #refresh-settings { padding: 4px 7px; }
   #draft-status { justify-self: start; padding: 2px 6px; }
   #panel > .section { gap: 4px; }
   #panel > .section button { padding-inline: 5px; }

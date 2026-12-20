@@ -33,7 +33,7 @@
     <div id="scenarios">
       <button data-preset="quiet" aria-pressed="false">
         <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M8 15h17a5 5 0 1 0-5-5M5 24h31a6 6 0 1 0-6-6M10 33h15a5 5 0 1 1-5 5"/></svg>
-        <span><strong>清凉静音</strong><span>适合浏览和办公，重负载时峰值性能可能受限。</span></span>
+        <span><strong>清凉静音</strong><span>适合日常办公，峰值性能可能受限。</span></span>
         <small></small>
       </button>
       <button data-preset="performance" aria-pressed="false">
@@ -77,7 +77,7 @@
       <h1 id="name">正在读取…</h1>
       <p id="state">—</p>
     </div>
-    <table><caption>空闲时的电源设置</caption>
+    <div class="plan-body"><table><caption>空闲时的电源设置</caption>
       <thead><tr><th scope="col">操作</th><th scope="col" class="plug">接通电源</th><th scope="col" class="battery">使用电池</th></tr></thead>
       <tbody>
         <tr id="display-row"><th scope="row"><button data-tool="display" title="调整关闭屏幕时间">关闭屏幕</button></th><td id="display-ac">—</td><td id="display-dc">—</td></tr>
@@ -86,6 +86,7 @@
     </table>
     <div class="actions plan-actions"><button id="activate" disabled>启用此计划</button><button data-tool="advanced">高级设置</button>
       <button id="show-monitor">监控</button><button id="manage-plan" popovertarget="management">管理</button></div>
+    </div>
     <section id="monitor" aria-label="实时硬件状态" hidden></section>
     <div id="management" popover="auto"><h2>计划管理与技术详情</h2><code id="guid">—</code>
       <div class="actions"><button data-tool="copy">复制为新计划</button><button data-tool="rename">重命名</button>

@@ -75,6 +75,8 @@ def run_window(args):
                 time.sleep(.2)
             dual = window.evaluate_js("!!document.querySelector('#mode-pro')")
             modes = ["normal", "monitor"] if dual else ["monitor"]
+            if dual and args.modes and "cycles" in args.modes:
+                modes.append("cycles")
             for mode in modes + ["minimized", "tray"]:
                 if args.modes and mode not in args.modes:
                     continue
@@ -89,9 +91,18 @@ def run_window(args):
                 start = time.monotonic()
                 initial = counts.copy()
                 (directory / (mode + ".start")).touch()
-                time.sleep(args.duration)
+                cycles = 0
+                if mode == "cycles":
+                    while time.monotonic() - start + 2 < args.duration:
+                        for name in ("pro", "normal"):
+                            window.evaluate_js(f"document.querySelector('#mode-{name}').click()")
+                            time.sleep(1)
+                        cycles += 1
+                time.sleep(max(0, args.duration - (time.monotonic() - start)))
                 changes = {key: counts[key] - initial[key] for key in counts}
                 result = dict(mode=mode, auto=args.auto, seconds=time.monotonic() - start, **changes)
+                if cycles:
+                    result["cycles"] = cycles
                 result["before"] = before
                 result["after"] = native.power_state()
                 result["stable"] = before == result["after"]
@@ -195,7 +206,7 @@ def main():
     parser.add_argument("--warmup", type=int, default=60)
     parser.add_argument("--duration", type=int, default=300)
     parser.add_argument("--rule", choices=("both", "on", "off"), default="both")
-    parser.add_argument("--modes", nargs="+", choices=("normal", "monitor", "minimized", "tray"))
+    parser.add_argument("--modes", nargs="+", choices=("normal", "monitor", "minimized", "tray", "cycles"))
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -215,7 +226,7 @@ def main():
     for result in results:
         if not result["stable"] or result["before"] != results[0]["before"]:
             raise RuntimeError("Power state changed. Remeasure affected modes; do not compare unlike states.")
-        if bool(result["samples"]) != (result["mode"] == "monitor"):
+        if bool(result["samples"]) != (result["mode"] in ("monitor", "cycles")):
             raise RuntimeError("Unexpected hardware sampling state.")
         if bool(result["scans"]) != result["auto"]:
             raise RuntimeError("Unexpected auto-switch scan state.")
