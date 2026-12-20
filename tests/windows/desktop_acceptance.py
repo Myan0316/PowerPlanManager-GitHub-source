@@ -445,9 +445,25 @@ class DesktopUI:
         self.control("高级设置", "Button")
 
     def tray_roots(self, include_hidden=False):
-        return [window for window in self.desktop.windows()
-                if window.element_info.class_name in TRAY_CLASSES
-                and (include_hidden or window.is_visible())]
+        roots = []
+        for window in self.desktop.windows():
+            info = window.element_info
+            if info.class_name not in TRAY_CLASSES:
+                continue
+            if include_hidden or window.is_visible():
+                roots.append(window)
+                continue
+            # Windows 11 can report the primary UIA Pane as offscreen even
+            # with a visible HWND and visible notification buttons. A second
+            # taskbar may still report visible. Never admit a hidden overflow.
+            if (info.class_name not in OVERFLOW_CLASSES and info.handle
+                    and self.win.user.IsWindowVisible(info.handle)
+                    and any(item.is_visible() and item.is_enabled() and
+                            str(item.element_info.class_name).startswith("SystemTray.")
+                            for item in window.descendants(control_type="Button"))):
+                roots.append(window)
+                self.record["native_taskbar_visibility_confirmed"] = True
+        return roots
 
     def main_window_icon_diagnostic(self):
         """Read icon metadata from the verified instance; never copy pixels.
@@ -908,6 +924,21 @@ class DesktopUI:
 
                 match = wait_for(in_overflow, "this application's notification icon", timeout, self.child)
             container, item = match
+            if self.record.get("native_taskbar_visibility_confirmed"):
+                # Re-check the exact accessible button under the pointer
+                # destination. Never click through a different foreground app.
+                center = item.rectangle().mid_point()
+                hit = self.desktop.from_point(center.x, center.y)
+                wanted = item.element_info.runtime_id
+                for _ in range(5):
+                    if wanted and hit.element_info.runtime_id == wanted:
+                        break
+                    hit = hit.parent()
+                    if hit is None:
+                        raise native.Blocked("The notification icon is obscured.")
+                else:
+                    raise native.Blocked("The notification icon could not be hit-tested.")
+                self.record["notification_icon_hit_tested"] = True
             self.tray_containers_seen.add(container)
             self.record["tray_icon_containers_observed"] = sorted(self.tray_containers_seen)
             return item

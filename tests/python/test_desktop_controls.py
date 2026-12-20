@@ -124,6 +124,28 @@ class DesktopControlTests(unittest.TestCase):
             self.assertIs(desktop.DesktopUI.tray_icon(self.ui), item)
         self.ui.invoke.assert_called_once_with(self.ui.overflow_button.return_value)
 
+    def test_offscreen_taskbar_requires_real_visible_hwnd_and_live_buttons(self):
+        taskbar, overflow, button = Mock(), Mock(), Mock()
+        taskbar.element_info.class_name = "Shell_TrayWnd"
+        taskbar.element_info.handle = 4
+        taskbar.is_visible.return_value = False
+        taskbar.descendants.return_value = [button]
+        button.element_info.class_name = "SystemTray.NormalButton"
+        button.is_visible.return_value = button.is_enabled.return_value = True
+        overflow.element_info.class_name = "NotifyIconOverflowWindow"
+        overflow.is_visible.return_value = False
+        self.ui.desktop.windows.return_value = [taskbar, overflow]
+        self.ui.record = {}
+        self.ui.win.user.IsWindowVisible.return_value = True
+        self.assertEqual([taskbar], desktop.DesktopUI.tray_roots(self.ui))
+        self.assertTrue(self.ui.record["native_taskbar_visibility_confirmed"])
+        self.ui.win.user.IsWindowVisible.return_value = False
+        self.assertEqual([], desktop.DesktopUI.tray_roots(self.ui))
+        self.ui.win.user.IsWindowVisible.return_value = True
+        button.is_visible.return_value = False
+        self.assertEqual([], desktop.DesktopUI.tray_roots(self.ui))
+        self.assertEqual([taskbar, overflow], desktop.DesktopUI.tray_roots(self.ui, include_hidden=True))
+
     def test_missing_tray_popup_reacquires_icon_only_once(self):
         self.ui.record = {}
         self.ui.owned_windows.return_value = []

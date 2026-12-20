@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import support
-from core import app_settings, appearance, hardware, home_presets, power_plans, presets, processes
+from core import app_settings, appearance, elevation, hardware, home_presets, power_plans, presets, processes, system
 from desktop.api import PlanApi
 from desktop.autoswitch import AutoSwitchUnconfirmed
 from desktop.placement import bounds, ZONES
@@ -201,6 +201,53 @@ class WorkspaceTests(unittest.TestCase):
         self.api.clear_history()
         self.assertEqual([], self.api.home_status()["history"])
 
+    def test_failed_keep_save_does_not_release_the_old_round(self):
+        old = self.begin()
+        with patch.object(app_settings, "save_settings", side_effect=OSError("read-only")):
+            with self.assertRaises(OSError):
+                self.api.save_behavior(app_settings.defaults(), "keep", old)
+        self.assertFalse(self.switch.status()["overridden"])
+        self.running.clear()
+        self.switch.tick()
+        self.now += 9
+        self.switch.tick()
+        self.assertEqual([B, A], self.writes)
+
+    def test_failed_save_after_requested_restore_does_not_reengage(self):
+        old = self.begin()
+        with patch.object(app_settings, "save_settings", side_effect=OSError("read-only")):
+            with self.assertRaisesRegex(RuntimeError, "已按规则恢复"):
+                self.api.save_behavior(app_settings.defaults(), "restore", old)
+        self.assertTrue(self.switch.status()["skipped"])
+        self.assertTrue(self.api._settings["AutoSwitch"]["Enabled"])
+        self.switch.tick()
+        self.assertEqual([B, A], self.writes)
+
+    def test_external_unknown_needs_explicit_refresh_then_manual_resume(self):
+        self.begin()
+        self.api._mark_unknown({"kind": "active"})
+        self.assertTrue(self.switch.status()["paused"])
+        with patch.object(power_plans, "get_active_plan_id", return_value=A) as read:
+            self.assertEqual("partial", self.api.plan_overview(False)["status"])
+            read.assert_not_called()
+            self.assertTrue(self.api._unknown_state)
+            self.assertEqual("ready", self.api.plan_overview()["status"])
+        self.assertFalse(self.api._unknown_state)
+        self.assertTrue(self.switch.status()["paused"])
+        self.api.switch_control("resume")
+        self.assertFalse(self.switch.status()["paused"])
+
+    def test_expired_target_cannot_be_enabled_or_guessed_by_name(self):
+        self.begin()
+        self.inventory.pop()
+        self.inventory[0]["name"] = "工作"
+        new = dict(self.api._settings["AutoSwitch"], Restore="plan", RestorePlan=C)
+        with self.assertRaisesRegex(ValueError, "不存在"):
+            self.api.save_behavior({"AutoSwitch": new}, "restore", self.switch.status()["round"])
+        self.assertEqual(self.writes, [B])
+        self.assertEqual(self.api._settings["AutoSwitch"]["Restore"], "previous")
+        self.assertFalse(app_settings.settings_file().exists())
+
     def scenario(self):
         item = dict(Name="上限", GroupId=A, SettingId=B, Status="ok", Selected=True,
                     Ac={"Note": "", "Target": 99}, Dc={"Note": "保持基底", "Target": 20})
@@ -267,3 +314,110 @@ class WorkspaceTests(unittest.TestCase):
             self.api.apply_scenario("quiet", new["token"], "new")
         self.create.assert_not_called()
         self.activate.assert_not_called()
+
+
+class ScenarioIntegrationTests(unittest.TestCase):
+    """Real bridge, preset processing, backup and guards over an in-memory Windows boundary."""
+
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": directory}))
+        self.windows = support.MockPowerCfg()
+        self.enterContext(patch.object(system, "powercfg", self.windows))
+        self.enterContext(patch.object(power_plans, "_read_plan_name",
+                                       side_effect=self.windows.native_plan_name))
+        self.enterContext(patch.object(power_plans, "read_timeouts", return_value={}))
+        self.enterContext(patch.object(elevation, "is_process_elevated", return_value=False))
+        self.enterContext(patch.object(hardware, "Monitor"))
+        self.api = PlanApi()
+
+    def create(self):
+        data = self.api.preview_scenario("overnight")
+        self.assertFalse(self.windows.writes())
+        self.assertEqual(data["default"], "new")
+        return self.api.apply_scenario("overnight", data["token"], "new")
+
+    def test_initial_copy_restore_relaunch_reuse_and_custom(self):
+        base = self.windows.plans[A].copy()
+        result = self.create()
+        new = result["PlanId"]
+        self.assertTrue(result["Complete"] and result["Activated"])
+        self.assertEqual(new, self.windows.active)
+        self.assertEqual(self.windows.plans[new]["ac"], 300)
+        self.assertEqual(self.windows.plans[new]["dc"], base["dc"])
+        self.assertEqual(base, self.windows.plans[A])
+        self.assertNotIn("/setdcvalueindex", self.windows.verbs())
+        self.api.restore_previous(new, A)
+        self.assertEqual(self.windows.active, A)
+        self.assertEqual(3, len(self.windows.plans))
+
+        self.api = PlanApi()
+        self.windows.plans[new]["name"] = "重命名后仍应复用"
+        data = self.api.preview_scenario("overnight")
+        self.assertEqual(new, data["default"])
+        self.assertFalse(data["create"])
+        self.assertTrue(self.api.apply_scenario("overnight", data["token"], new)["Reused"])
+        self.assertEqual(3, len(self.windows.plans))
+        self.assertEqual(1, self.windows.verbs().count("/duplicatescheme"))
+        entry = self.api.operation("snapshot", {"id": new, "hidden": True})["value"]["Settings"][0]
+        result = self.api.operation("save", {"id": new, "setting": entry, "ac": 450, "dc": 30})
+        self.assertTrue(os.path.isfile(result["backup"]))
+        self.assertEqual("ready", self.api.plan_overview()["status"])
+        self.assertTrue(self.api.home_status()["copies"][new]["custom"])
+        data = self.api.preview_scenario("overnight")
+        self.assertEqual("", data["default"])
+        self.assertEqual(data["options"][0]["kind"], "custom")
+        self.assertTrue(data["create"])
+        self.assertEqual(450, self.windows.plans[new]["ac"])
+        self.assertEqual(base, self.windows.plans[A])
+
+    def test_edited_earlier_copy_is_never_adopted_even_after_rename(self):
+        result = self.create()
+        new = result["PlanId"]
+        self.api.restore_previous(new, A)
+        data = self.api.preview_scenario("overnight")
+        self.windows.plans[new]["dc"] = 600
+        with self.assertRaises(ValueError):
+            self.api.apply_scenario("overnight", data["token"], new)
+        self.assertEqual(self.windows.active, A)
+        self.assertEqual(1, self.windows.verbs().count("/duplicatescheme"))
+        self.api.plan_overview()
+        self.assertTrue(self.api.home_status()["copies"][new]["custom"])
+
+    def test_disputed_restore_never_touches_an_external_plan(self):
+        new = self.create()["PlanId"]
+        self.windows.active = B
+        writes = len(self.windows.writes())
+        with self.assertRaisesRegex(ValueError, "已改变"):
+            self.api.restore_previous(new, A)
+        self.assertEqual(writes, len(self.windows.writes()))
+        self.assertEqual(self.windows.active, B)
+        self.api.plan_overview()
+        self.assertIsNone(self.api.home_status()["previous"])
+
+    def test_partial_copy_preserves_active_plan_and_guards_all_writers(self):
+        self.windows.silent_ac = True
+        result = self.create()
+        self.assertFalse(result["Activated"])
+        self.assertTrue(result["Unconfirmed"])
+        self.assertEqual(A, self.windows.active)
+        self.assertNotIn("/setactive", self.windows.verbs())
+        self.assertIsNone(self.api.home_status()["previous"])
+        self.assertEqual(self.api.home_status()["copies"], {})
+        with self.assertRaises(RuntimeError):
+            self.api.activate(B)
+        self.assertEqual("ready", self.api.plan_overview()["status"])
+        preview = self.api.preview_scenario("overnight")
+        self.assertEqual("sameName", preview["options"][0]["kind"])
+        self.assertFalse(preview["default"])
+
+    def test_battery_capability_guard_survives_stale_client(self):
+        with patch.object(hardware, "battery_present", return_value=True):
+            preview = self.api.preview_scenario("battery")
+        with patch.object(hardware, "battery_present", return_value=False):
+            fresh = self.api.preview_scenario("battery")
+            self.assertIn("未检测到电池", fresh["unavailable"])
+            for token in (preview["token"], fresh["token"]):
+                with self.assertRaises(ValueError):
+                    self.api.apply_scenario("battery", token, "new")
+        self.assertEqual(self.windows.writes(), [])
