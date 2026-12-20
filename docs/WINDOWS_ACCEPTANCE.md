@@ -42,6 +42,8 @@ python -X utf8 tests/windows/packaged_tray_probe.py --zip $zip --expected-sha256
 
 将 `tray` 改为 `exit` 可检查关闭即退出。省略 `--draft-close` 只检查图标、菜单和正常关闭。脚本在隔离配置中操作，保持自动切换关闭，不保存电源参数。每次生成独立的 `tray-probe-*/packaged-tray.json`。OBSERVED 仅表示观测到所选行为，不计入 P0-04 的 20 轮。报告含本机诊断信息，分享前脱敏。
 
+托管桌面验收失败后的 `tray-diagnostic.json` 还记录源码进程的 Shell 查询。只有 `SOURCE_RECTANGLE_OBSERVED` 表示系统为该源码进程的通知图标返回了非空位置；查不到是未确认，并不等于图标未注册。这个结果不能替代最终 EXE 的托盘查找、菜单或退出检查。
+
 需要核对双模式首页时，可在装有 pywin32 和 Pillow 的环境中加 `--capture-home`。脚本通过 Windows 的 PrintWindow 请求本次应用窗口自行绘制，保存 `normal.png`、`professional.png`。若页面为空则停止，不读取桌面区域。截图可能包含计划名和设备信息，请仅在本地核对。另用 `tests/windows/package_check.py` 运行此包的只读启动测试。该测试在首次加载和刷新后，将前端呈现的名称、GUID、活动标记与 Windows 重新枚举的结果逐项核对，并记录列表摘要。在同一设备记录 `powercfg /list` 和 `powercfg /getactivescheme`，将 ZIP 散列、截图和命令结果一并留存。
 
 在独占的 Windows 11 测试桌面可追加 `--check-snap`。该选项只在测试窗口处于前台且没有按着修饰键或鼠标键时发出 Win + Z，记录窗口样式、前台归属、可见窗口数量变化和位置。它不选择系统分区。即使出现新窗口也不能据此判定系统分区、调整和还原成功。

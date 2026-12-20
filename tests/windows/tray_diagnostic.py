@@ -1,7 +1,9 @@
 """Read-only source tray diagnosis; natural loaded callback, never GUI acceptance.
-Only properties are observed; python.exe's icon is not the final EXE's icon.
+Only properties and Shell geometry are observed; python.exe's icon is not
+the final EXE's icon.
 """
 import argparse
+import ctypes as C
 import hashlib
 import importlib.metadata
 import json
@@ -20,6 +22,75 @@ from desktop_acceptance import prepare_token
 from power_acceptance import require
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+class NotifyIconIdentifier(C.Structure):
+    _fields_ = [("cbSize", C.c_uint32), ("hWnd", C.c_void_p), ("uID", C.c_uint32),
+                ("guidItem", C.c_ubyte * 16)]
+
+
+class IconRect(C.Structure):
+    _fields_ = [(name, C.c_int32) for name in ("left", "top", "right", "bottom")]
+
+
+def icon_identity(icon):
+    # Diagnostic-only use of WinForms internals. Fail closed on an unfamiliar
+    # layout; do not enumerate other applications or guess an HWND or icon ID.
+    from System.Reflection import BindingFlags
+    kind = icon.GetType()
+    flags = BindingFlags.Instance | BindingFlags.NonPublic
+    for window_name, id_name in (("window", "id"), ("_window", "_id")):
+        window_field = kind.GetField(window_name, flags)
+        id_field = kind.GetField(id_name, flags)
+        if window_field is None or id_field is None:
+            continue
+        notification_window = window_field.GetValue(icon)
+        if notification_window is None:
+            return None
+        handle = int(notification_window.Handle.ToInt64())
+        identifier = int(id_field.GetValue(icon))
+        if handle > 0 and 0 < identifier <= 0xffffffff:
+            return handle, identifier
+        return None
+    return None
+
+
+def read_shell_rectangle(identifier, rectangle):
+    # See https://learn.microsoft.com/windows/win32/api/shellapi/nf-shellapi-shell_notifyicongetrect
+    if C.sizeof(C.c_void_p) != 8 or C.sizeof(NotifyIconIdentifier) != 40 or C.sizeof(IconRect) != 16:
+        raise RuntimeError("Unexpected x64 notification geometry ABI.")
+    shell = C.WinDLL("shell32.dll", winmode=0x00000800)  # System32
+    lookup = shell.Shell_NotifyIconGetRect
+    lookup.argtypes = [C.POINTER(NotifyIconIdentifier), C.POINTER(IconRect)]
+    lookup.restype = C.c_int32  # HRESULT, not BOOL or last error
+    return lookup(C.byref(identifier), C.byref(rectangle))
+
+
+def shell_rectangle(handle, icon_id, read):
+    identifier = NotifyIconIdentifier(C.sizeof(NotifyIconIdentifier), handle, icon_id)
+    rectangle = IconRect()
+    hresult = read(identifier, rectangle)
+    if hresult != 0:
+        state = "QUERY_NOT_CONFIRMED"
+    elif rectangle.right <= rectangle.left or rectangle.bottom <= rectangle.top:
+        state = "EMPTY_RECTANGLE"
+    else:
+        state = "RECTANGLE_OBSERVED"
+    return {"status": state, "hresult": f"0x{hresult & 0xffffffff:08X}"}
+
+
+def observe_shell_registration(icon):
+    if icon is None:
+        return {"status": "ICON_UNAVAILABLE"}
+    try:
+        identity = icon_identity(icon)
+        if identity is None:
+            return {"status": "IDENTITY_UNAVAILABLE"}
+        return shell_rectangle(*identity, read_shell_rectangle)
+    except Exception as error:
+        # Optional evidence, not a GUI acceptance gate. A negative or
+        # unavailable lookup does not prove the icon was never registered.
+        return {"status": "QUERY_UNAVAILABLE", "exception_type": type(error).__name__}
 
 
 def error_record(error):
@@ -103,8 +174,12 @@ def source_child(output):
                             "notify_icon_image_present": bool(icon is not None and icon.Icon is not None),
                             "notify_icon_visible": bool(icon is not None and icon.Visible),
                             "notify_icon_text_matches_title": bool(icon is not None and str(icon.Text) == TITLE),
-                            "notify_icon_menu_present": bool(icon is not None and icon.ContextMenuStrip is not None)})
+                            "notify_icon_menu_present": bool(icon is not None and icon.ContextMenuStrip is not None),
+                            "source_shell_geometry": observe_shell_registration(icon)})
                     window.native.Invoke(Action(snapshot))
+                if any(s["source_shell_geometry"]["status"] == "RECTANGLE_OBSERVED"
+                       for s in result["snapshots"]):
+                    result["notification_area_registration"] = "SOURCE_RECTANGLE_OBSERVED"
                 result["status"] = "OBSERVED"
             except Exception as error:
                 result["observation_error"] = error_record(error)
