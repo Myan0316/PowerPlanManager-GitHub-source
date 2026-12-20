@@ -49,5 +49,57 @@ class TrayShellObservationTests(unittest.TestCase):
         self.assertEqual(result, {"status": "QUERY_UNAVAILABLE", "exception_type": "OSError"})
 
 
+class TrayControlTests(unittest.TestCase):
+    def control(self, *, add_result=True, fail_read=False, delete_result=True):
+        calls = []
+        data = tray.ControlNotifyIcon(976, 901, 1, tray.NIF_ICON | tray.NIF_TIP, 0, 23)
+
+        def notify(operation, payload):
+            calls.append((operation, payload.hWnd, payload.uID, payload.uFlags))
+            return add_result if operation == tray.NIM_ADD else delete_result
+
+        def read(identifier, rect):
+            calls.append(("read", identifier.hWnd, identifier.uID))
+            if fail_read:
+                raise OSError("private data")
+            rect.right, rect.bottom = 20, 10
+            return 0
+
+        result = tray.control_round(data, notify, read, lambda seconds: calls.append(seconds))
+        self.assertEqual(calls[0], (tray.NIM_ADD, 901, 1, tray.NIF_ICON | tray.NIF_TIP))
+        self.assertEqual(calls[-1], (tray.NIM_DELETE, 901, 1, 0))
+        return result, calls[1:-1]
+
+    def test_sdk_unicode_x64_layout(self):
+        if ctypes.sizeof(ctypes.c_void_p) != 8:
+            self.skipTest("x64 ABI only")
+        kind = tray.ControlNotifyIcon
+        self.assertEqual(ctypes.sizeof(kind), 976)
+        self.assertEqual((kind.hWnd.offset, kind.hIcon.offset, kind.szTip.offset,
+                          kind.guidItem.offset, kind.hBalloonIcon.offset), (8, 32, 40, 952, 968))
+
+    def test_reports_rectangle_and_deletes_exact_control(self):
+        result, between = self.control()
+        self.assertTrue(result["add_returned_true"])
+        self.assertTrue(result["delete_returned_true"])
+        self.assertEqual(between, [0, ("read", 901, 1), 0.25, ("read", 901, 1),
+                                   1.0, ("read", 901, 1)])
+        self.assertEqual([row["status"] for row in result["observations"]],
+                         ["RECTANGLE_OBSERVED"] * 3)
+
+    def test_add_false_does_not_read_or_infer_registration(self):
+        result, between = self.control(add_result=False, delete_result=False)
+        self.assertFalse(result["add_returned_true"])
+        self.assertFalse(result["delete_returned_true"])
+        self.assertEqual((result["observations"], between), ([], []))
+
+    def test_shell_error_during_read_still_deletes(self):
+        result, between = self.control(fail_read=True)
+        self.assertTrue(result["delete_returned_true"])
+        self.assertEqual(result["observation_error_type"], "OSError")
+        self.assertEqual(between, [0, ("read", 901, 1)])
+        self.assertNotIn("private data", str(result))
+
+
 if __name__ == "__main__":
     unittest.main()

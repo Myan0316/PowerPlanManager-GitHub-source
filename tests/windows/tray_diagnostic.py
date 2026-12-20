@@ -1,6 +1,6 @@
 """Read-only source tray diagnosis; natural loaded callback, never GUI acceptance.
-Only properties and Shell geometry are observed; python.exe's icon is not
-the final EXE's icon.
+The optional temporary Win32 control uses no product icon, clicks, or power
+writes. Neither source nor control observations are final EXE evidence.
 """
 import argparse
 import ctypes as C
@@ -27,6 +27,25 @@ ROOT = Path(__file__).resolve().parents[2]
 class NotifyIconIdentifier(C.Structure):
     _fields_ = [("cbSize", C.c_uint32), ("hWnd", C.c_void_p), ("uID", C.c_uint32),
                 ("guidItem", C.c_ubyte * 16)]
+
+
+# Current Unicode SDK layout for Windows x64. WCHAR remains 16-bit when
+# the test module is imported on Linux. See Microsoft NOTIFYICONDATAW.
+class ControlNotifyIcon(C.Structure):
+    _fields_ = [
+        ("cbSize", C.c_uint32), ("hWnd", C.c_void_p), ("uID", C.c_uint32),
+        ("uFlags", C.c_uint32), ("uCallbackMessage", C.c_uint32), ("hIcon", C.c_void_p),
+        ("szTip", C.c_uint16 * 128), ("dwState", C.c_uint32), ("dwStateMask", C.c_uint32),
+        ("szInfo", C.c_uint16 * 256), ("uVersion", C.c_uint32),
+        ("szInfoTitle", C.c_uint16 * 64), ("dwInfoFlags", C.c_uint32),
+        ("guidItem", C.c_ubyte * 16), ("hBalloonIcon", C.c_void_p),
+    ]
+
+
+CONTROL_TOOLTIP = "PPM diagnostic control (temporary)"
+NIM_ADD, NIM_DELETE = 0, 2
+NIF_MESSAGE, NIF_ICON, NIF_TIP = 1, 2, 4
+CONTROL_CALLBACK = 0x8001  # WM_APP + 1, handled by the default window procedure
 
 
 class IconRect(C.Structure):
@@ -91,6 +110,72 @@ def observe_shell_registration(icon):
         # Optional evidence, not a GUI acceptance gate. A negative or
         # unavailable lookup does not prove the icon was never registered.
         return {"status": "QUERY_UNAVAILABLE", "exception_type": type(error).__name__}
+
+
+
+def control_round(data, notify, read, wait):
+    """Observe one exact control and always attempt deletion after ADD."""
+    observations = []
+    result = {"add_returned_true": None, "delete_returned_true": None,
+              "observations": observations}
+    try:
+        result["add_returned_true"] = bool(notify(NIM_ADD, data))
+        if result["add_returned_true"]:
+            for delay in (0, 0.25, 1.0):
+                wait(delay)
+                observations.append(shell_rectangle(data.hWnd, data.uID, read))
+    except Exception as error:
+        result["observation_error_type"] = type(error).__name__
+    finally:
+        # Use the SAME HWND and ID; send only identity fields for DELETE.
+        cleanup = ControlNotifyIcon(data.cbSize, data.hWnd, data.uID)
+        try:
+            result["delete_returned_true"] = bool(notify(NIM_DELETE, cleanup))
+        except Exception as error:
+            result["delete_error_type"] = type(error).__name__
+    return result
+
+
+def observe_control():
+    # Same restricted process, window station and desktop as source. Use
+    # a dedicated hidden, same-thread window and standard shared OS icon,
+    # no WinForms implementation, product resources, or balloon.
+    import win32con
+    import win32gui
+    if C.sizeof(C.c_void_p) != 8 or C.sizeof(ControlNotifyIcon) != 976:
+        raise RuntimeError("Unexpected x64 control notification ABI.")
+    shell = C.WinDLL("shell32.dll", winmode=0x00000800)
+    api = shell.Shell_NotifyIconW
+    api.argtypes = [C.c_uint32, C.POINTER(ControlNotifyIcon)]
+    api.restype = C.c_int32  # BOOL; do not interpret it as HRESULT or errno.
+    icon = win32gui.LoadIcon(0, win32con.IDI_APPLICATION)  # shared; do not destroy
+    handle = win32gui.CreateWindowEx(0, "Static", "", 0, 0, 0, 0, 0, 0, 0, 0, None)
+    result = {}
+    try:
+        data = ControlNotifyIcon(C.sizeof(ControlNotifyIcon), handle, 1,
+                                 NIF_MESSAGE | NIF_ICON | NIF_TIP, CONTROL_CALLBACK, icon)
+        for index, character in enumerate(CONTROL_TOOLTIP):
+            data.szTip[index] = ord(character)
+
+        def pump_wait(seconds):
+            deadline = time.monotonic() + seconds
+            while True:
+                win32gui.PumpWaitingMessages()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                time.sleep(min(remaining, .025))
+
+        result = control_round(data, lambda op, d: api(op, C.byref(d)),
+                               read_shell_rectangle, pump_wait)
+    finally:
+        try:
+            win32gui.DestroyWindow(handle)
+            result["window_destroyed"] = True
+        except Exception as error:
+            result["window_destroyed"] = False
+            result["destroy_error_type"] = type(error).__name__
+    return result
 
 
 def error_record(error):
@@ -180,6 +265,19 @@ def source_child(output):
                 if any(s["source_shell_geometry"]["status"] == "RECTANGLE_OBSERVED"
                        for s in result["snapshots"]):
                     result["notification_area_registration"] = "SOURCE_RECTANGLE_OBSERVED"
+                else:
+                    # Run the positive control only after measuring the source,
+                    # so it cannot change those results or delay a positive path.
+                    try:
+                        control = result["win32_shell_control"] = observe_control()
+                    except Exception as error:
+                        result["win32_shell_control"] = {
+                            "status": "UNAVAILABLE", "exception_type": type(error).__name__}
+                    else:
+                        require(control["window_destroyed"] and
+                                not control.get("delete_error_type") and
+                                (not control["add_returned_true"] or control["delete_returned_true"]),
+                                "Temporary Shell control cleanup was not confirmed.")
                 result["status"] = "OBSERVED"
             except Exception as error:
                 result["observation_error"] = error_record(error)
