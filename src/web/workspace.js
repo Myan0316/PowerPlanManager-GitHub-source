@@ -17,6 +17,7 @@ window.workspace = (() => {
   let previewQueue = Promise.resolve();
   let monitorPane = false;
   let visibleRefresh = false;
+  let pendingTool;
 
   function mode(value, persist = true) {
     if (working || (persist && busy)) return;
@@ -153,10 +154,11 @@ window.workspace = (() => {
       }), "恢复上一个计划");
     } else setPrevious(restore);
     el("rule-summary").textContent = home.summary || (api?.home_status ? "正在读取规则状态…" : "自动切换已关闭");
+    if (el("rule-runtime")) el("rule-runtime").textContent = el("rule-summary").textContent;
     el("rule-target").textContent = state.enabled
       ? "规则目标 · " + (find(state.target)?.name || "待核对") : "为游戏或应用指定电源计划";
     el("rule-status").title = el("rule-summary").textContent + " · " + el("rule-target").textContent;
-    el("automation").dataset.warning = String(!!(home.unknown || state.paused));
+    el("automation").dataset.warning = String(!!(home.unknown || state.paused || state.issue));
     el("configure-rule").textContent = state.enabled ? "规则设置" : "设置自动切换";
     el("control-rule").hidden = !state.enabled;
     el("control-rule").disabled = working || busy || (state.paused && home.unknown);
@@ -194,6 +196,7 @@ window.workspace = (() => {
         render();
       }
     } catch (error) {
+      if (request !== statusSequence) return;
       home = {summary: "无法读取自动切换状态。请刷新核对。"};
       el("auto-message").textContent = text(error);
     }
@@ -413,6 +416,34 @@ window.workspace = (() => {
   function afterAction() {
     renderStatus();
     if (visibleRefresh && !busy && !working) needRefresh();
+    if (pendingTool && !busy && !working) {
+      const action = pendingTool;
+      pendingTool = null;
+      openFromTray(action);
+    }
+  }
+
+  function openFromTray(action) {
+    // Restoring the window requests fresh plans before the menu event arrives.
+    // Keep the last requested panel, never replay a plan activation or a save.
+    if (el("panel").open || working) {
+      el(el("panel").open ? "panel-message" : "message").textContent =
+        "请先完成当前操作，再从托盘重试。";
+      return;
+    }
+    if (busy) {
+      pendingTool = action;
+      return;
+    }
+    if (action === "pause" || action === "resume") {
+      if (home.status?.enabled && !!home.status.paused === (action === "resume") && !home.unknown) {
+        return ruleControl();
+      }
+      el("message").textContent = "自动切换状态已改变，请核对后重试。";
+      return;
+    }
+    if (action === "preset" && planStatus !== "ready") return;
+    if (["preset", "diagnostics", "behavior"].includes(action)) return tool(action);
   }
 
   function init() {
@@ -451,6 +482,7 @@ window.workspace = (() => {
     window.addEventListener("focus", checkOnReturn);
   }
 
-  return {init, mode, renderStatus, sync, afterAction, needRefresh, showDetail, monitorVisible, decision,
-    restoreRound, editorTools, isParked: () => !!parked, cancelPreview, unknown: () => !!home.unknown};
+  return {init, mode, renderStatus, sync, afterAction, needRefresh, openFromTray, showDetail, monitorVisible, decision,
+    restoreRound, editorTools, isParked: () => !!parked, cancelPreview, unknown: () => !!home.unknown,
+    ruleState: () => ({summary: home.summary, paused: home.status?.paused})};
 })();

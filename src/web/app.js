@@ -180,10 +180,10 @@ function render() {
   window.workspace?.renderStatus();
 }
 
-async function update(activate = false, reconcile = true) {
+async function update(activate = false, reconcile = true, menuActive) {
   if (busy || !api || (activate && planStatus !== "ready")) return;
   busy = true;
-  const expected = plans.find(plan => plan.active)?.id;
+  const expected = menuActive ?? plans.find(plan => plan.active)?.id;
   if (!activate) planStatus = "loading";
   render();
   const message = el("message");

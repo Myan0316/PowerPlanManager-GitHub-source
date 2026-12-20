@@ -140,15 +140,21 @@ class Tray:
         except Exception:
             self._add("计划状态未确认，请打开主窗口刷新")
         else:
+            current = next(p["id"] for p in available if p["active"])
             for plan in available:
                 def activate(identifier=plan["id"]):
-                    self._send({"type": "activate", "plan": identifier})
+                    self._send({"type": "activate", "plan": identifier, "expected": current})
                 self._add(plan["name"], activate).Checked = plan["active"]
         self.menu.Items.Add(ToolStripSeparator())
         self._add("从预设创建", lambda: self._open("preset"))
         self._add("待机体检", lambda: self._open("diagnostics"))
         status = self.api._switcher.status()
         self._add(self.api._summary(status))
+        if status["enabled"] and not self.api._unknown_state:
+            if status["paused"]:
+                self._add("继续监测", lambda: self._open("resume"))
+            else:
+                self._add("暂停自动切换", lambda: self._open("pause"))
         if status["engaged"] and not status["overridden"] and not self.api._unknown_state:
             self._add("现在恢复并跳过本轮", lambda: self._send(
                 {"type": "restore-round", "round": status["round"]}))

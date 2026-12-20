@@ -62,7 +62,8 @@ def execute(action, **values):
         result = presets.preview(_required(values, "preset"), _required(values, "id"))
     elif action == "createPreset":
         result = presets.create(_required(values, "id"), _required(values, "name"),
-                                _required(values, "items"), _boolean(values, "activate"))
+                                _required(values, "items"), _boolean(values, "activate"),
+                                expected_active=values.get("expectedActive"))
     elif action == "diagnostics":
         result = {key: diagnostics.query(key) for key in diagnostics.REPORTS}
     elif action == "adminReport":

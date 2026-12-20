@@ -45,6 +45,10 @@ class AutoSwitchUnconfirmed(AutoSwitchDenied):
     unconfirmed = True
 
 
+class _ActiveUnavailable(Exception):
+    """The read before a possible switch failed. No write was attempted."""
+
+
 def activate_unprivileged(plan_id, expected_active=None):
     """Set the active plan with plain user rights and confirm by read-back.
 
@@ -109,6 +113,7 @@ class AutoSwitcher:
         self._thread = None
         self._paused = False
         self._reason = ""
+        self._issue = ""
         self._round = 0
         self._manual_generation = 0
         self._reset_round()
@@ -143,6 +148,7 @@ class AutoSwitcher:
             already = self._paused
             self._paused = True
             self._reason = message
+            self._issue = ""
         if not already or unconfirmed:
             event = {"type": "paused", "message": message,
                      "unconfirmed": unconfirmed}
@@ -180,6 +186,7 @@ class AutoSwitcher:
         with self._lock:
             was_enabled = self._config["Enabled"]
             self._config = config
+            self._issue = ""
             engaged = self._engaged
             if config["Enabled"] and not was_enabled:
                 self._paused = False
@@ -220,6 +227,7 @@ class AutoSwitcher:
         with self._lock:
             self._paused = False
             self._reason = ""
+            self._issue = ""
             self._manual_generation += 1
 
     def pause(self, message="已手动暂停。恢复监测后，下一次检查会按规则处理。"):
@@ -301,6 +309,7 @@ class AutoSwitcher:
                 "enabled": bool(self._config["Enabled"]),
                 "paused": self._paused,
                 "reason": self._reason,
+                "issue": self._issue,
                 "round": self._round,
                 "engaged": self._engaged,
                 "switched": self._switched,
@@ -321,6 +330,25 @@ class AutoSwitcher:
             return self._config["RestorePlan"]
         return self._previous
 
+    def _report_read(self, issue):
+        # Only report transitions. Never copy exception text, paths or window
+        # titles into the activity history, or count a failed scan as an exit.
+        with self._lock:
+            if self._issue == issue:
+                return
+            self._issue = issue
+        self._emit({"type": "unavailable" if issue else "available",
+                    "message": issue or "已恢复读取，继续按当前规则检查。"})
+
+    def _read_active(self):
+        try:
+            current = self._get_active()
+            if not current:
+                raise ValueError("Missing active plan")
+            return current
+        except Exception as error:
+            raise _ActiveUnavailable from error
+
     def tick(self):
         """Run one evaluation; never raises."""
         try:
@@ -336,8 +364,11 @@ class AutoSwitcher:
 
                 # Process enumeration is read-only. Do not reject foreground
                 # commands while waiting for the OS to return the snapshot.
-                running = {name.lower() for name in self._list_processes()}
-                matched = sorted(set(config["Processes"]) & running)
+                try:
+                    running = {name.lower() for name in self._list_processes()}
+                    matched = sorted(set(config["Processes"]) & running)
+                except Exception:
+                    matched = None
                 with self._guard() as acquired:
                     if not acquired:
                         return
@@ -345,7 +376,22 @@ class AutoSwitcher:
                         if (config is not self._config or manual != self._manual_generation
                                 or self._paused or self._stop.is_set()):
                             return
-                    self._evaluate(config, matched)
+                    if matched is None:
+                        self._report_read("无法读取进程列表，等待下次检查。")
+                        return
+                    try:
+                        self._evaluate(config, matched)
+                    except _ActiveUnavailable:
+                        # A confirmed reentry cancels an old cooldown even
+                        # when Windows cannot tell us which plan is active.
+                        with self._lock:
+                            if self._engaged and matched:
+                                self._cooldown_until = None
+                                self._count = len(matched)
+                                self._process = matched[0]
+                        self._report_read("无法读取当前计划，等待下次核对。")
+                    else:
+                        self._report_read("")
         except Exception:
             LOG.exception("auto-switch tick failed")
 
@@ -363,13 +409,9 @@ class AutoSwitcher:
         with self._lock:
             check = not self._overridden
             set_plan = self._set_plan
-        current = None
         if check:
-            try:
-                current = self._get_active()
-            except Exception:
-                LOG.exception("reading the active plan failed")
-            if current is not None and current != set_plan:
+            current = self._read_active()
+            if current != set_plan:
                 with self._lock:
                     self._overridden = True
                     process = self._process
@@ -405,11 +447,7 @@ class AutoSwitcher:
             self._finish()
 
     def _engage(self, process, target, count):
-        try:
-            previous = self._get_active()
-        except Exception:
-            LOG.exception("reading the active plan failed")
-            return
+        previous = self._read_active()
         switched = False
         if previous != target:
             try:
@@ -448,11 +486,7 @@ class AutoSwitcher:
             return
         switched = False
         if restore_plan:
-            try:
-                current = self._get_active()
-            except Exception:
-                LOG.exception("reading the active plan failed")
-                return  # try again next tick; nothing was changed
+            current = self._read_active()
             if current != set_plan:
                 # Changed behind our back between ticks: respect it.
                 with self._lock:

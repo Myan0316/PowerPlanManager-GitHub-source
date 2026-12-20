@@ -94,6 +94,53 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(app_settings.settings_file().exists())
         self.assertEqual(self.writes, [])
 
+    def test_picker_failure_still_allows_manual_configuration(self):
+        with patch.object(processes, "desktop_apps", side_effect=OSError("private title")):
+            state = self.api.behavior()
+        self.assertEqual([], state["apps"])
+        self.assertIn("手动", state["appsError"])
+        self.assertNotIn("private", str(state))
+        self.assertEqual(app_settings.defaults(), state["settings"])
+
+    def test_failed_scan_is_not_an_exit_or_a_success(self):
+        self.begin()
+        self.running.clear()
+        self.switch.tick()
+        self.now = 100
+        with patch.object(self.switch, "_list_processes", side_effect=OSError("private path")):
+            for _ in range(3):
+                self.switch.tick()
+        self.assertEqual([B], self.writes)
+        home = self.api.home_status()
+        self.assertTrue(home["status"]["engaged"])
+        self.assertIn("无法读取进程", home["summary"])
+        self.assertNotIn("private", str(home))
+        self.assertEqual(1, sum(e["type"] == "unavailable" for e in home["history"]))
+        self.running.add("game.exe")
+        self.switch.tick()
+        self.assertFalse(self.switch.status()["cooling"])
+        self.assertNotIn("无法", self.api.home_status()["summary"])
+        self.assertEqual([B], self.writes)
+
+    def test_failed_active_read_blocks_expired_cooldown_and_tracks_reentry(self):
+        self.begin()
+        self.running.clear()
+        self.switch.tick()
+        self.now = 12
+        with patch.object(self.switch, "_get_active", side_effect=OSError("private path")):
+            self.switch.tick()
+            self.assertIn("无法读取当前计划", self.api.home_status()["summary"])
+            self.running.add("game.exe")
+            self.switch.tick()
+        self.assertFalse(self.switch.status()["cooling"])
+        self.running.clear()
+        self.switch.tick()
+        self.assertEqual([B], self.writes)
+        self.assertIn("等待", self.api.home_status()["summary"])
+        self.now += 9
+        self.switch.tick()
+        self.assertEqual([B, A], self.writes)
+
     def test_runtime_status_match_cooldown_and_preferences(self):
         self.begin()
         self.assertIn("2 个应用", self.api.home_status()["summary"])
@@ -370,6 +417,21 @@ class ScenarioIntegrationTests(unittest.TestCase):
         self.assertTrue(data["create"])
         self.assertEqual(450, self.windows.plans[new]["ac"])
         self.assertEqual(base, self.windows.plans[A])
+
+    def test_professional_creation_respects_previewed_active_and_can_restore(self):
+        data = self.api.preview_scenario("overnight")
+        options = dict(id=data["base"], name="夜间下载自用", items=data["targets"],
+                       activate=True, preset="overnight", expectedActive=A)
+        self.windows.active = B
+        with self.assertRaisesRegex(ValueError, "已改变"):
+            self.api.operation("createPreset", options)
+        self.assertEqual([], self.windows.writes())
+        self.windows.active = A
+        result = self.api.operation("createPreset", options)["value"]
+        self.assertTrue(result["Activated"])
+        self.assertEqual({"to": A, "from": result["PlanId"]}, self.api.home_status()["previous"])
+        self.api.restore_previous(result["PlanId"], A)
+        self.assertEqual(A, self.windows.active)
 
     def test_edited_earlier_copy_is_never_adopted_even_after_rename(self):
         result = self.create()

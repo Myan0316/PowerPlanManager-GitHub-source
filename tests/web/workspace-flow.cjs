@@ -85,7 +85,11 @@ function fixture() {
     },
     list_plans: async () => { test.unknown = false; return copy(test.plans); },
     mark_draft: value => { test.mark = value; },
-    activate: async id => { test.writes.push(["activate", id]); return activate(id); },
+    activate: async (id, expected) => {
+      if (test.plans.find(p => p.active).id !== expected) throw Error("活动计划已变化");
+      test.writes.push(["activate", id]);
+      return activate(id);
+    },
     home_status: async () => ({
       settings: copy(test.settings), status: {enabled: test.settings.AutoSwitch.Enabled, round: 8,
         target: test.settings.AutoSwitch.TargetPlan, ...test.runtime},
@@ -471,6 +475,25 @@ function geometry(scale) {
     await checkFrame("wizard narrow");
     await click("#close-panel");
     report.checks.push("comparison and draft paging, visibility navigation, diagnostics and rule actions in minimum height");
+    await p.evaluate(async () => {
+      await desktopEvent({type:"visibility", visible:false});
+      for (const plan of fixture.plans) plan.active = plan === fixture.plans[1];
+      await desktopEvent({type:"activate", plan:fixture.plans[2].id, expected:fixture.plans[1].id});
+    });
+    assert.equal(await p.locator("#active-plan").textContent(),"渲染");
+    await p.evaluate(() => {
+      desktopEvent({type:"visibility", visible:true});
+      desktopEvent({type:"open", tool:"behavior"});
+    });
+    await p.locator("#rule-names").waitFor({state:"visible"});
+    await idle();
+    assert.equal(await p.locator("#rule-runtime").textContent(),await p.locator("#rule-summary").textContent());
+    await click("#close-panel");
+    await p.evaluate(()=>desktopEvent({type:"open", tool:"pause"}));
+    assert.equal((await read("controls")).at(-1)[0],"pause");
+    await p.evaluate(()=>desktopEvent({type:"open", tool:"resume"}));
+    assert.equal((await read("controls")).at(-1)[0],"resume");
+    report.checks.push("tray respects current menu plan, panel request survives show refresh, pause and resume");
     await p.close();
 
     for (const scale of [1,1.25,1.5,2]) {

@@ -30,8 +30,12 @@ function selector(parent, title, entries, current) {
 }
 
 function planOptions() {
-  return plans.map(p => [p.id, p.name + (plans.some(q => p !== q && q.name === p.name)
-    ? " · " + p.id.slice(0, 8) : "")]);
+  return plans.map(p => {
+    const same = plans.filter(q => q.name === p.name);
+    const note = same.length < 2 ? "" : " · 同名 " + (same.indexOf(p) + 1) +
+      (p.active ? "（当前启用）" : "");
+    return [p.id, p.name + note];
+  });
 }
 
 function formatted(setting, value) {
@@ -105,11 +109,12 @@ function presetPanel(back = null) {
     const actions = element("div", "", "actions sticky-actions");
     const activate = back ? null : checkbox(actions, "创建后立即启用");
     if (back) actions.append(element("span", "只创建副本，不立即启用", "muted"));
-    let readers;
+    let readers, previewActive;
     const create = actionButton("创建独立计划", async () => {
       const items = readers.map(read => read()).filter(Boolean);
       const result = (await api.operation("createPreset", {
-        id: base.value, name: name.value.trim(), items, activate: !!activate?.checked, preset: mode.value
+        id: base.value, name: name.value.trim(), items, activate: !!activate?.checked, preset: mode.value,
+        expectedActive: activate?.checked ? previewActive : null
       })).value;
       create.disabled = true;
       if (!back) selected = result.PlanId;
@@ -136,6 +141,7 @@ function presetPanel(back = null) {
     body.append(scroll, actions);
     async function preview(reset) {
       create.disabled = true;
+      previewActive = plans.find(p => p.active)?.id;
       list.replaceChildren();
       const preset = presets.find(p => p.Id === mode.value);
       if (reset) {
@@ -268,9 +274,13 @@ function behaviorPanel() {
   const title = "自动切换与托盘";
   const body = openPanel(title);
   return runAction(async () => {
-    const {settings, apps, status} = await api.behavior();
+    const {settings, apps, appsError} = await api.behavior();
+    await window.workspace.sync();
     let auto = settings.AutoSwitch;
     const form = element("div", "", "rule-form");
+    const runtime = element("p", window.workspace.ruleState().summary, "muted");
+    runtime.id = "rule-runtime";
+    form.append(runtime);
     const actions = element("div", "", "actions sticky-actions");
     const section = name => {
       const group = element("fieldset");
@@ -279,6 +289,7 @@ function behaviorPanel() {
       return group;
     };
     const appSection = section("1　选择游戏或应用");
+    if (appsError) appSection.append(element("p", appsError, "notice"));
     appSection.append(element("p", "同名进程均会匹配。请选择应用本体，常驻启动器会推迟恢复。", "muted"));
     const names = field(appSection, "触发进程名（用逗号分隔）", element("input"));
     names.id = "rule-names";
@@ -387,7 +398,7 @@ function behaviorPanel() {
       const fixed = restore.value === "plan";
       fallback.parentElement.hidden = !fixed;
       const process = [...parse()].join("、");
-      const findName = select => plans.find(p => p.id === select.value)?.name;
+      const findName = select => plans.some(p => p.id === select.value) ? select.selectedOptions[0]?.text : null;
       const fallbackText = fixed ? "切换至“" + (findName(fallback) || "待选择") + "”" : "恢复本轮触发前的计划";
       const missing = !findName(target) || (fixed && !findName(fallback));
       const invalid = planStatus !== "ready" || missing || !process || !cooldown.value || !cooldown.checkValidity();
@@ -400,7 +411,7 @@ function behaviorPanel() {
       create.disabled = planStatus !== "ready";
       check.disabled = !process;
       save.textContent = enabled.checked ? "保存并启用" : "保存设置";
-      if (status?.paused && enabled.checked && auto.Enabled) {
+      if (window.workspace.ruleState().paused && enabled.checked && auto.Enabled) {
         summary.textContent += " 已暂停的原规则需在首页选择“继续监测”。";
         save.textContent = "保存设置";
       }
@@ -408,7 +419,10 @@ function behaviorPanel() {
     names.oninput = updateNames;
     form.addEventListener("input", describe);
     form.addEventListener("change", describe);
-    enabled.onchange = describe;
+    enabled.onchange = () => {
+      describe();
+      confirmSection.scrollIntoView({block: "nearest"});
+    };
     describe();
   });
 }
@@ -505,13 +519,7 @@ window.desktopEvent = async event => {
   }
   if (event.type === "restore-round") return window.workspace?.restoreRound(event.round);
   if (event.type === "open") {
-    if (working || busy) return;
-    if (event.tool === "preset" && planStatus !== "ready") return;
-    if (el("panel").open) {
-      el("panel-message").textContent = "请先完成或关闭当前面板，再打开其他工具。";
-      return;
-    }
-    return tool(event.tool);
+    return window.workspace?.openFromTray(event.tool);
   }
   if (event.type === "activate") {
     if (working || busy || planStatus !== "ready") {
@@ -521,7 +529,7 @@ window.desktopEvent = async event => {
       return;
     }
     selected = event.plan;
-    await update(true);
+    await update(true, false, event.expected);
     return;
   }
   if (window.workspace && event.type !== "close-busy") {
@@ -529,8 +537,9 @@ window.desktopEvent = async event => {
       planStatus = "partial";
       render();
     }
-    if (event.plan && !event.unconfirmed) window.workspace.needRefresh();
-    else await window.workspace.sync();
+    if ((event.plan || event.type === "unavailable" || event.type === "available") && !event.unconfirmed) {
+      window.workspace.needRefresh();
+    } else await window.workspace.sync();
     return;
   }
   el("auto-message").textContent = event.message;

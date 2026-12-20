@@ -88,8 +88,12 @@ class PlanApi:
             self._monitor.close()
 
     def behavior(self):
-        return {"settings": self._settings, "status": self._switcher.status(),
-                "apps": processes.desktop_apps()}
+        result = {"settings": self._settings, "status": self._switcher.status()}
+        try:
+            result["apps"] = processes.desktop_apps()
+        except (OSError, ValueError, RuntimeError):
+            result.update(apps=[], appsError="无法读取运行中的应用。可手动填写进程文件名。")
+        return result
 
     def check_processes(self, names):
         selected = app_settings.validate_autoswitch({"Processes": names})["Processes"]
@@ -118,6 +122,8 @@ class PlanApi:
             return "已暂停 · " + status["reason"]
         if not status["enabled"]:
             return "自动切换已关闭"
+        if status.get("issue"):
+            return status["issue"]
         if status["overridden"]:
             return ("已恢复，跳过本轮" if status["skipped"] else "本轮让位，保留你的选择")
         if status["cooling"]:
@@ -452,7 +458,8 @@ class PlanApi:
                     target = recovery.operation_target(action, values)
                 result = execute(action, **values)
                 if action == "createPreset":
-                    self._record_preset(result["value"], values.get("preset"), custom=True)
+                    self._record_preset(result["value"], values.get("preset"),
+                                        values.get("expectedActive"), custom=True)
                 if action == "save" and result["value"].get("Changed"):
                     warning = home_presets.mark_custom(values["id"])
                     if warning:
