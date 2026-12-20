@@ -108,6 +108,8 @@ class AutoSwitcher:
         self._stop = threading.Event()
         self._thread = None
         self._paused = False
+        self._reason = ""
+        self._round = 0
         self._manual_generation = 0
         self._reset_round()
 
@@ -119,6 +121,9 @@ class AutoSwitcher:
         self._set_plan = None
         self._overridden = False
         self._cooldown_until = None
+        self._count = 0
+        self._skipped = False
+        self._switched = False
 
     def _emit(self, event):
         if self._notify is None:
@@ -137,7 +142,7 @@ class AutoSwitcher:
         with self._lock:
             already = self._paused
             self._paused = True
-            self._reset_round()
+            self._reason = message
         if not already or unconfirmed:
             event = {"type": "paused", "message": message,
                      "unconfirmed": unconfirmed}
@@ -178,6 +183,10 @@ class AutoSwitcher:
             engaged = self._engaged
             if config["Enabled"] and not was_enabled:
                 self._paused = False
+                self._reason = ""
+            elif not config["Enabled"]:
+                self._paused = False
+                self._reason = ""
         if not config["Enabled"] and engaged:
             self.release(restore=restore_on_disable, reason="disabled")
 
@@ -210,6 +219,58 @@ class AutoSwitcher:
     def resume(self):
         with self._lock:
             self._paused = False
+            self._reason = ""
+            self._manual_generation += 1
+
+    def pause(self):
+        with self._lock:
+            self._paused = True
+            self._manual_generation += 1
+            self._reason = "已手动暂停。恢复监测后，下一次检查会按规则处理。"
+        self._emit({"type": "paused", "message": self._reason})
+
+    def finish_now(self, restore, *, skip=False):
+        """Called under the desktop operation guard, never from a tick.
+
+        Keep the current round latched after an early restore, even when the
+        target was already active. A fresh process snapshot and the full
+        cooldown are required before another round can start.
+        """
+        with self._tick_lock:
+            with self._lock:
+                if not self._engaged:
+                    raise ValueError("本轮已结束。请刷新当前状态。")
+                self._manual_generation += 1
+                target = self._restore_target()
+                controlled = self._set_plan
+                overridden = self._overridden
+            switched = False
+            if restore and not overridden:
+                try:
+                    current = self._get_active()
+                    if current != controlled:
+                        overridden = True
+                    elif current != target:
+                        switched = self._write_active(target, current)
+                        if not switched:
+                            raise AutoSwitchDenied("自动切换已停止，未执行恢复。")
+                except Exception as error:
+                    self._pause(error)
+                    raise
+            with self._lock:
+                if skip:
+                    self._overridden = True
+                    self._skipped = restore and not overridden
+                else:
+                    self._reset_round()
+            if restore and not overridden:
+                event = {"type": "restored", "plan": target, "switched": switched,
+                         "message": "已按规则恢复。" + ("本轮不再自动切换。" if skip else "")}
+            else:
+                event = {"type": "released", "reason": "override" if overridden else "keep",
+                         "message": "已保留当前计划，本轮不再自动切换。"}
+            self._emit(event)
+            return event
 
     def note_manual_switch(self, plan_id):
         """Called by the GUI/tray after the user switches plans manually."""
@@ -234,7 +295,15 @@ class AutoSwitcher:
             return {
                 "enabled": bool(self._config["Enabled"]),
                 "paused": self._paused,
+                "reason": self._reason,
+                "round": self._round,
                 "engaged": self._engaged,
+                "switched": self._switched,
+                "count": self._count,
+                "target": self._config["TargetPlan"],
+                "restore": self._restore_target(),
+                "cooling": self._cooldown_until is not None,
+                "skipped": self._skipped,
                 "process": self._process,
                 "previous": self._previous,
                 "overridden": self._overridden,
@@ -282,7 +351,7 @@ class AutoSwitcher:
             engaged = self._engaged
         if not engaged:
             if matched:
-                self._engage(matched[0], config["TargetPlan"])
+                self._engage(matched[0], config["TargetPlan"], len(matched))
             return
 
         # Engaged: detect manual override (another plan became active).
@@ -304,10 +373,17 @@ class AutoSwitcher:
 
         if matched:
             with self._lock:
+                changed = (self._cooldown_until is not None or self._process != matched[0]
+                           or self._count != len(matched))
                 self._cooldown_until = None
                 self._process = matched[0]
+                self._count = len(matched)
+            if changed:
+                self._emit({"type": "matched", "process": matched[0],
+                            "message": f"本轮匹配 {len(matched)} 个应用，继续等待全部退出。"})
             return
         with self._lock:
+            self._count = 0
             if self._cooldown_until is None:
                 self._cooldown_until = now + config["CooldownSeconds"]
                 process = self._process
@@ -315,14 +391,15 @@ class AutoSwitcher:
             else:
                 start_cooldown = False
             due = now >= self._cooldown_until
-        if start_cooldown and not self._overridden:
+        if start_cooldown:
             self._emit({"type": "cooldown", "process": process,
                         "seconds": config["CooldownSeconds"],
-                        "message": "触发进程已退出，冷却确认后将回切电源计划。"})
+                        "message": ("匹配应用已退出，冷却后结束本轮，保留当前计划。"
+                                    if self._overridden else "触发进程已退出，冷却确认后将回切电源计划。")})
         if due:
             self._finish()
 
-    def _engage(self, process, target):
+    def _engage(self, process, target, count):
         try:
             previous = self._get_active()
         except Exception:
@@ -339,6 +416,9 @@ class AutoSwitcher:
             switched = True
         with self._lock:
             self._engaged = True
+            self._round += 1
+            self._switched = switched
+            self._count = count
             self._process = process
             self._previous = previous
             self._set_plan = target
@@ -346,7 +426,8 @@ class AutoSwitcher:
             self._cooldown_until = None
         self._emit({"type": "engaged", "process": process, "plan": target,
                     "previous": previous, "switched": switched,
-                    "message": f"检测到 {process}，已自动切换到目标电源计划。"})
+                    "message": f"检测到 {process}，" + (
+                        "已自动切换到目标电源计划。" if switched else "已在目标计划，无需切换。")})
 
     def _finish(self):
         with self._lock:

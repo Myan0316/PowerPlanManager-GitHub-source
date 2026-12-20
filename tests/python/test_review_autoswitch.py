@@ -199,7 +199,9 @@ class DesktopLifecycleTests(unittest.TestCase):
         self.assertFalse(worker.is_alive())
         self.assertEqual([(B, False)], writes)
         args = self.arguments()
-        self.tray._closing(None, args)
+        with patch.object(self.tray, "_confirm_exit", return_value="keep") as prompt:
+            self.tray._closing(None, args)
+            prompt.assert_called_once_with(False)
         self.assertFalse(args.Cancel)
         self.assertTrue(self.api._closing)
         self.switch.tick()

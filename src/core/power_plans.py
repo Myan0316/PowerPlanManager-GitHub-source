@@ -136,9 +136,12 @@ def get_active_plan_id():
     return resolve_guid(identifiers[0])
 
 
-def activate(plan_id):
+def activate(plan_id, *, expected_active=None):
     guid = resolve_guid(plan_id)
     current = list_plans()
+    if expected_active is not None and not any(
+            plan["active"] and plan["id"] == expected_active for plan in current):
+        raise ValueError("当前启用的计划已改变。请刷新后重新确认。")
     target = next((plan for plan in current if plan["id"] == guid), None)
     if target is None:
         raise ValueError("该计划已不存在，请刷新。")

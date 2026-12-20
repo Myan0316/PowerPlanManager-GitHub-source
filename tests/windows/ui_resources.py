@@ -1,0 +1,211 @@
+"""UI-05: compare idle WebView2 source builds with a read-only, isolated profile.
+
+Run on Windows under an ordinary account. --source is a trusted checkout or
+extracted source archive. This measures rendering and rule scanning, never
+switches a plan, and is independent of the packaged eight-hour soak.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import statistics
+import sys
+import tempfile
+import time
+
+import native_ci as native
+from resource_soak import Journal, ResourceAPI, ResourceSampler
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def run_window(args):
+    sys.path.insert(0, str(args.source / "src"))
+    import webview
+    from core import power_plans, processes
+    from desktop.api import PlanApi
+    from desktop.window import create_main_window
+
+    directory = args.output_dir
+    if not Path(os.environ["LOCALAPPDATA"]).resolve().is_relative_to(directory):
+        raise RuntimeError("The child profile must be isolated.")
+    counts = {"samples": 0, "scans": 0}
+
+    def scan():
+        counts["scans"] += 1
+        return processes.process_names()
+
+    def prevent_write(*args, **kwargs):
+        raise RuntimeError("The UI measurement is read-only.")
+
+    class ProbeApi(PlanApi):
+        activate = plan_file = save_behavior = apply_scenario = restore_previous = switch_control = prevent_write
+
+        def operation(self, action, values):
+            if action not in ("appearance", "presets", "snapshot", "previewPreset"):
+                prevent_write()
+            return super().operation(action, values)
+
+    api = ProbeApi()
+    sample = api._monitor.sample
+
+    def counted_sample():
+        counts["samples"] += 1
+        return sample()
+
+    api._monitor.sample = counted_sample
+    api._switcher._list_processes = scan
+    api._switcher._set_active = prevent_write
+    api._settings["AutoSwitch"].update(
+        Enabled=args.auto, TargetPlan=power_plans.get_active_plan_id(),
+        Processes=["ppm-ui-benchmark-absent.exe"])
+    window = create_main_window(api=api)
+    results = []
+
+    def observe():
+        try:
+            if not window.events.loaded.wait(30):
+                raise RuntimeError("WebView2 did not load")
+            deadline = time.monotonic() + 20
+            while not window.evaluate_js("document.querySelector('#plans').dataset.status === 'ready'"):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Failed to read the verified plan list")
+                time.sleep(.2)
+            dual = window.evaluate_js("!!document.querySelector('#mode-pro')")
+            modes = ["normal", "monitor"] if dual else ["monitor"]
+            for mode in modes + ["minimized", "tray"]:
+                if mode == "monitor" and dual:
+                    window.evaluate_js("document.querySelector('#mode-pro').click()")
+                elif mode == "minimized":
+                    window.minimize()
+                elif mode == "tray":
+                    window.hide()
+                time.sleep(args.warmup)
+                start = time.monotonic()
+                initial = counts.copy()
+                (directory / (mode + ".start")).touch()
+                time.sleep(args.duration)
+                changes = {key: counts[key] - initial[key] for key in counts}
+                result = dict(mode=mode, auto=args.auto, seconds=time.monotonic() - start, **changes)
+                results.append(result)
+                (directory / (mode + ".end")).write_text(json.dumps(result), encoding="utf-8")
+            (directory / "completed.json").write_text(json.dumps(results), encoding="utf-8")
+        finally:
+            window.destroy()
+
+    try:
+        webview.start(observe, gui="edgechromium")
+    finally:
+        api._shutdown()
+
+
+def gpu_peak(counters, pids):
+    if not counters.collect():
+        return None
+    engines = {}
+    for name, value in counters.read("gpu").items():
+        match = re.fullmatch(r"pid_(\d+)_(.+)", name)
+        if match and int(match[1]) in pids:
+            engines[match[2]] = engines.get(match[2], 0) + value
+    return max(engines.values(), default=None)
+
+
+def measure(args, auto):
+    from core.hardware import Counters
+
+    directory = Path(tempfile.mkdtemp(prefix="on-" if auto else "off-", dir=args.output_dir))
+    win = native.Win32()
+    token = win.process_token()
+    command = [sys.executable, "-B", str(Path(__file__).resolve()), "--child",
+               "--source", str(args.source), "--output-dir", str(directory),
+               "--warmup", str(args.warmup), "--duration", str(args.duration)]
+    if auto:
+        command.append("--auto")
+    before = native.power_state()
+    child = native.Child(win, None, token["_user_sid"], command,
+                         native.isolated_environment(directory / "profile"), directory,
+                         inherit_token=True)
+    journal = Journal(directory / "measurements.jsonl")
+    counters = None
+    sampler = None
+    try:
+        counters = Counters()
+        sampler = ResourceSampler(ResourceAPI(), child, journal)
+        deadline = time.monotonic() + 4 * (args.warmup + args.duration) + 120
+        readings = {}
+        interval = min(10, args.duration / 5)
+        while not child.exited():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("The measurement child timed out.")
+            for marker in directory.glob("*.start"):
+                mode = marker.stem
+                if marker.with_suffix(".end").exists():
+                    continue
+                rows = readings.setdefault(mode, [])
+                now = time.monotonic()
+                if rows and now - rows[-1]["time"] < interval:
+                    continue
+                record = sampler.sample(sampler.api.clock(), now - child.started, mode, auto, len(rows))
+                if not record["complete"]:
+                    raise RuntimeError("Incomplete process counters. See measurements.jsonl")
+                pids = {item["pid"] for item in record["processes"]}
+                rows.append(dict(record["job"], time=now, gpu=gpu_peak(counters, pids)))
+            time.sleep(.25)
+        if child.wait(2) or not child.clean_naturally():
+            raise RuntimeError("The application did not exit cleanly.")
+        if native.power_state() != before:
+            raise RuntimeError("Power state changed during measurement.")
+        results = json.loads((directory / "completed.json").read_text(encoding="utf-8"))
+        for result in results:
+            rows = readings[result["mode"]][1:]
+            if not rows:
+                raise RuntimeError("Insufficient samples.")
+            for key in ("cpu_machine_percent", "private_bytes", "handle_count", "thread_count", "gpu"):
+                values = [row[key] for row in rows if row[key] is not None]
+                result[key] = ({"mean": statistics.mean(values), "min": min(values), "max": max(values),
+                                "first": values[0], "last": values[-1]} if values else None)
+            result["observations"] = len(rows)
+            print(json.dumps(result), flush=True)
+        return results
+    finally:
+        if counters:
+            counters.close()
+        if sampler:
+            sampler.close()
+        journal.close()
+        child.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, default=ROOT)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--warmup", type=int, default=60)
+    parser.add_argument("--duration", type=int, default=300)
+    parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    args.source = args.source.resolve(strict=True)
+    args.output_dir = args.output_dir.resolve()
+    if args.warmup < 2 or args.duration < 6 or args.output_dir.is_relative_to(ROOT):
+        parser.error("Use an external directory, warmup >= 2 s and duration >= 6 s.")
+    if args.child:
+        run_window(args)
+        return
+    sys.path.insert(0, str(ROOT / "src"))
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    results = []
+    for auto in (False, True):
+        results.extend(measure(args, auto))
+        (args.output_dir / "ui-resources.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
+    for result in results:
+        if bool(result["samples"]) != (result["mode"] == "monitor"):
+            raise RuntimeError("Unexpected hardware sampling state.")
+        if bool(result["scans"]) != result["auto"]:
+            raise RuntimeError("Unexpected auto-switch scan state.")
+
+
+if __name__ == "__main__":
+    main()

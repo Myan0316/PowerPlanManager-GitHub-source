@@ -266,7 +266,8 @@ def _requested(items: Any) -> list[dict[str, Any]]:
     return result
 
 
-def create(base_id: str, name: str, items: Any, activate: bool = False) -> dict[str, Any]:
+def create(base_id: str, name: str, items: Any, activate: bool = False, *,
+           expected_active=None) -> dict[str, Any]:
     """Clone ``base_id`` into a new plan and batch-write the selected items.
 
     Runs in one write session (at most one UAC prompt).  Partial failures are
@@ -317,6 +318,8 @@ def create(base_id: str, name: str, items: Any, activate: bool = False) -> dict[
     # Do not silently replace an external plan switch made while creating the
     # preset. The helper independently checks this expected GUID at activation.
     previous_active = power_plans.get_active_plan_id() if activate else None
+    if expected_active is not None and previous_active != expected_active:
+        raise ValueError("当前启用的计划已改变。请刷新后重新预览。")
 
     def result(error="", unconfirmed=False):
         return _result(new_id, name, applied, failed, skipped, activated,

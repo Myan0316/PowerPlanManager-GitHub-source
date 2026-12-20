@@ -85,10 +85,33 @@ class Tray:
             args.Cancel = True
             self.form.Hide()
             return
-        if not self.api._begin_close():
+        try:
+            closed = self.api._begin_close(self._confirm_exit)
+        except Exception as error:
             args.Cancel = True
-            self._send({"type": "close-busy", "message":
-                        "电源操作仍在进行，窗口尚未退出。请等待操作完成后再次关闭。"})
+            self._show()
+            self._send({"type": "close-busy", "message": "未退出，恢复失败。请核对当前计划。" + str(error)})
+            return
+        if not closed:
+            args.Cancel = True
+            if not self.api._can_close():
+                self._send({"type": "close-busy", "message":
+                            "电源操作仍在进行，窗口尚未退出。请等待操作完成后再次关闭。"})
+
+    def _confirm_exit(self, unknown):
+        from System.Windows.Forms import DialogResult, MessageBox, MessageBoxButtons, MessageBoxDefaultButton, MessageBoxIcon
+        if unknown:
+            answer = MessageBox.Show(
+                self.form, "上次操作结果未确认，无法安全恢复。保留当前计划并退出？",
+                "退出电源计划管理器", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2)
+            return "keep" if answer == DialogResult.OK else None
+        answer = MessageBox.Show(
+            self.form, "自动切换仍在本轮中。是否按规则恢复后退出？\n\n"
+            "是　按规则恢复后退出\n否　保留当前计划并退出\n取消　继续监测",
+            "退出电源计划管理器", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question,
+            MessageBoxDefaultButton.Button3)
+        return {DialogResult.Yes: "restore", DialogResult.No: "keep"}.get(answer)
 
     def _closed(self, sender, args):
         self.icon.Visible = False
@@ -124,7 +147,11 @@ class Tray:
         self.menu.Items.Add(ToolStripSeparator())
         self._add("从预设创建", lambda: self._open("preset"))
         self._add("待机体检", lambda: self._open("diagnostics"))
-        label = "自动切换已暂停" if self.api._switcher.status()["paused"] else "自动切换与托盘"
-        self._add(label, lambda: self._open("behavior"))
+        status = self.api._switcher.status()
+        self._add(self.api._summary(status))
+        if status["engaged"] and not status["overridden"] and not self.api._unknown_state:
+            self._add("现在恢复并跳过本轮", lambda: self._send(
+                {"type": "restore-round", "round": status["round"]}))
+        self._add("自动切换与托盘", lambda: self._open("behavior"))
         self._add("彻底退出", self._exit)
         args.Cancel = False

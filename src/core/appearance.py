@@ -12,7 +12,13 @@ MODES = ("System", "Light", "Dark")
 ACCENTS = ("System", "Ocean", "Forest", "Iris", "Amber", "Rose", "Graphite")
 DEFAULT = {"Mode": "System", "Accent": "System"}
 WINDOW_SIZES = {"Compact": (800, 560), "Standard": (940, 620), "Large": (1200, 800)}
+WORKSPACES = ("normal", "pro")
 MAX_BYTES = 4096
+
+
+def _position(value):
+    return (isinstance(value, list) and len(value) == 2
+            and all(type(n) is int and abs(n) < 1_000_000 for n in value))
 
 
 def read_appearance(path=None):
@@ -30,6 +36,10 @@ def read_appearance(path=None):
             size = saved.get("WindowSize")
             if isinstance(size, str) and size in WINDOW_SIZES:
                 value["WindowSize"] = size
+            if saved.get("Workspace") in WORKSPACES:
+                value["Workspace"] = saved["Workspace"]
+            if _position(saved.get("Position")):
+                value["Position"] = saved["Position"]
             return value
     except (OSError, ValueError):
         # A damaged preference file must never prevent the application opening.
@@ -37,16 +47,23 @@ def read_appearance(path=None):
     return dict(DEFAULT)
 
 
-def save_appearance(mode, accent, path=None, *, size=None):
+def save_appearance(mode, accent, path=None, *, size=None, workspace=None, position=None):
     if mode not in MODES or accent not in ACCENTS:
         raise ValueError("外观选项无效。")
     target = Path(path) if path is not None else appearance_file()
     target.parent.mkdir(parents=True, exist_ok=True)
     pending = target.with_name(target.name + "." + uuid.uuid4().hex + ".tmp")
     backup_pending = pending.with_suffix(".bak.tmp")
-    value = {"Mode": mode, "Accent": accent}
-    if size is None:
-        size = read_appearance(target).get("WindowSize")
+    value = read_appearance(target)
+    value.update(Mode=mode, Accent=accent)
+    if workspace is not None:
+        if workspace not in WORKSPACES:
+            raise ValueError("界面模式无效。")
+        value["Workspace"] = workspace
+    if position is not None:
+        if not _position(position):
+            raise ValueError("窗口位置无效。")
+        value["Position"] = position
     if size is not None:
         if not isinstance(size, str) or size not in WINDOW_SIZES:
             raise ValueError("窗口尺寸无效。")

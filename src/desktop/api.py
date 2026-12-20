@@ -1,5 +1,7 @@
 import os
 from contextlib import contextmanager
+from collections import deque
+from datetime import datetime
 from pathlib import Path
 import subprocess
 import threading
@@ -7,7 +9,7 @@ import winreg
 
 import webview
 
-from core import app_settings, elevation, hardware, power_plans, processes
+from core import app_settings, appearance, elevation, hardware, home_presets, power_plans, processes, presets
 from desktop.autoswitch import AutoSwitcher
 from desktop.operations import SYSTEM32, execute
 from desktop import recovery
@@ -23,6 +25,9 @@ class PlanApi:
         self._appearance_lock = threading.Lock()
         self._unknown_state = False
         self._pending_recovery = None
+        self._previous = None
+        self._copies = {}
+        self._history = deque(maxlen=20)
         self._monitor = hardware.Monitor()
         self._monitor_lock = threading.Lock()
         self._monitor_issued_session = 0
@@ -49,6 +54,11 @@ class PlanApi:
         # non-reentrant lock again from the callback.
         if event.get("unconfirmed"):
             self._mark_unknown(event.get("recovery"))
+        if event.get("switched") or event.get("type") == "override":
+            self._previous = None
+        self._history.append({"time": datetime.now().strftime("%H:%M:%S"),
+                              "type": event["type"], "message": event.get("message", ""),
+                              "plan": event.get("plan")})
         if self._tray and not self._closing:
             self._tray.post(event)
 
@@ -75,17 +85,95 @@ class PlanApi:
         return {"settings": self._settings, "status": self._switcher.status(),
                 "apps": processes.desktop_apps()}
 
-    def save_behavior(self, settings):
+    def check_processes(self, names):
+        selected = app_settings.validate_autoswitch({"Processes": names})["Processes"]
+        if not selected:
+            raise ValueError("请先添加要检查的应用。")
+        running = {name.lower() for name in processes.process_names()}
+        return [name for name in selected if name in running]
+
+    def home_status(self):
+        # No process enumeration, powercfg, round transitions or auto-resume.
+        status = self._switcher.status()
+        return {"settings": self._settings, "status": status,
+                "summary": self._summary(status), "unknown": self._unknown_state,
+                "previous": self._previous, "copies": self._copies,
+                "history": list(reversed(self._history))}
+
+    def clear_history(self):
+        with self._exclusive():
+            self._history.clear()
+
+    def _summary(self, status):
+        rule = self._settings["AutoSwitch"]
+        if self._unknown_state:
+            return "结果未确认，请刷新并核对"
+        if status["paused"]:
+            return "已暂停 · " + status["reason"]
+        if not status["enabled"]:
+            return "自动切换已关闭"
+        if status["overridden"]:
+            return ("已恢复，跳过本轮" if status["skipped"] else "本轮让位，保留你的选择")
+        if status["cooling"]:
+            return f"应用已退出，等待 {rule['CooldownSeconds']} 秒后再次核对"
+        if status["engaged"]:
+            prefix = status["process"] + (f" 等 {status['count']} 个应用" if status["count"] > 1 else "")
+            return prefix + (" · 已自动切换" if status["switched"] else " · 已在目标计划")
+        names = rule["Processes"]
+        return ("正在等待 " + names[0] + (f" 等 {len(names)} 个应用" if len(names) > 1 else "")
+                if names else "正在等待应用")
+
+    def _finish_decision(self, decision, round_id, *, skip):
+        status = self._switcher.status()
+        if not status["engaged"]:
+            return
+        if not status["overridden"]:
+            if decision not in ("restore", "keep") or round_id != status["round"]:
+                raise ValueError("本轮尚未结束，请重新确认恢复或保留当前计划。")
+            if decision == "restore":
+                self._require_known_state()
+        self._switcher.finish_now(decision == "restore", skip=skip)
+
+    def switch_control(self, action, decision=None, round_id=None):
+        with self._exclusive():
+            status = self._switcher.status()
+            if not status["enabled"]:
+                raise ValueError("自动切换已关闭，请先配置规则。")
+            if action == "pause":
+                self._finish_decision(decision, round_id, skip=True)
+                self._switcher.pause()
+                return "本次运行已暂停监测。可在首页继续，或在设置中关闭规则。"
+            self._require_known_state()
+            if action == "resume":
+                self._validate_targets(self._settings["AutoSwitch"])
+                self._switcher.resume()
+                return "已恢复自动切换，下一次检查将按规则处理。"
+            if action == "restore" and status["round"] == round_id and not status["overridden"]:
+                return self._switcher.finish_now(True, skip=True)["message"]
+            raise ValueError("本轮状态已变化。请先刷新并核对。")
+
+    @staticmethod
+    def _validate_targets(auto):
+        existing = {p["id"] for p in power_plans.list_plans()}
+        if auto["TargetPlan"] not in existing or (
+                auto["Restore"] == "plan" and auto["RestorePlan"] not in existing):
+            raise ValueError("所选计划已不存在，请刷新后重新选择。")
+
+    def save_behavior(self, settings, decision=None, round_id=None):
         with self._exclusive():
             config = app_settings.validate_settings(settings)
             auto = config["AutoSwitch"]
             if auto["Enabled"]:
-                existing = {p["id"] for p in power_plans.list_plans()}
-                if auto["TargetPlan"] not in existing or (
-                        auto["Restore"] == "plan" and auto["RestorePlan"] not in existing):
-                    raise ValueError("所选计划已不存在，请刷新后重新选择。")
+                self._require_known_state()
+                self._validate_targets(auto)
+            changed = auto != self._settings["AutoSwitch"]
+            if changed:
+                self._finish_decision(decision, round_id, skip=True)
             self._settings = app_settings.save_settings(config)
-            self._configure()
+            if changed:
+                if self._switcher.status()["engaged"]:
+                    self._switcher.release(reason="replaced")
+                self._configure()
             return self._settings
 
     def begin_hardware(self):
@@ -131,11 +219,17 @@ class PlanApi:
     def _can_close(self):
         return not self._lock.locked()
 
-    def _begin_close(self):
+    def _begin_close(self, choose=None):
         """Reserve the final exit after the native draft prompt has accepted."""
         if not self._lock.acquire(blocking=False):
             return False
         try:
+            status = self._switcher.status()
+            if self._unknown_state or (status["engaged"] and not status["overridden"]):
+                decision = choose(self._unknown_state) if choose else None
+                if decision not in ("restore", "keep"):
+                    return False
+                self._finish_decision(decision, status["round"], skip=False)
             self._closing = True
             return True
         finally:
@@ -207,6 +301,10 @@ class PlanApi:
                 self._verify_pending_write(plans)
             except RuntimeError as error:
                 return {"status": "partial", "plans": plans, "message": str(error)}
+            self._copies = home_presets.labels({p["id"] for p in plans}, verify=True)
+            if self._previous and not any(
+                    p["id"] == self._previous["from"] and p["active"] for p in plans):
+                self._previous = None
             return {"status": "ready", "plans": plans, "message": ""}
 
     def mark_draft(self, pending):
@@ -220,27 +318,89 @@ class PlanApi:
         except OSError:
             return "#2563eb"
 
-    def activate(self, plan_id):
+    def _activated(self, plan_id, previous):
+        self._switcher.note_manual_switch(plan_id)
+        if previous and previous != plan_id:
+            self._previous = {"from": plan_id, "to": previous}
+
+    def activate(self, plan_id, expected_active=None):
         with self._exclusive():
             self._require_known_state()
             try:
-                result = power_plans.activate(plan_id)
-                self._switcher.note_manual_switch(plan_id)
+                result = (power_plans.activate(plan_id, expected_active=expected_active)
+                          if expected_active is not None else power_plans.activate(plan_id))
+                self._activated(plan_id, expected_active)
                 return result
             except Exception as error:
                 self._note_error(error, {"kind": "active"})
                 raise
 
-    def set_window_size(self, size):
-        from core import appearance
-        from desktop.window import apply_window_size
+    def restore_previous(self, expected_from, expected_to):
+        with self._exclusive():
+            self._require_known_state()
+            if self._previous != {"from": expected_from, "to": expected_to}:
+                raise ValueError("恢复记录已改变。请刷新后重新确认。")
+            try:
+                result = power_plans.activate(expected_to, expected_active=expected_from)
+                self._switcher.note_manual_switch(expected_to)
+                self._previous = None
+                return result
+            except Exception as error:
+                self._note_error(error, {"kind": "active"})
+                raise
 
+    def preview_scenario(self, preset):
+        with self._exclusive():
+            return home_presets.preview(preset)
+
+    def _record_preset(self, value, preset, previous=None, *, custom=False):
+        if value["Unconfirmed"]:
+            self._mark_unknown(None)
+            self._pending_recovery = recovery.preset_target(value)
+            return
+        if value["Activated"]:
+            self._activated(value["PlanId"], previous)
+        if preset and value.get("Complete"):
+            value["Notice"] = home_presets.remember(preset, value["PlanId"], custom=custom)
+
+    def apply_scenario(self, preset, token, choice):
+        with self._exclusive():
+            self._require_known_state()
+            data = home_presets.resolve_choice(preset, token, choice)
+            previous = data["active"]
+            try:
+                if choice == "new":
+                    result = presets.create(data["base"], data["newName"], data["targets"],
+                                            True, expected_active=previous)
+                    self._record_preset(result, preset, previous)
+                    return result
+                plans = power_plans.activate(choice, expected_active=previous)
+                self._activated(choice, previous)
+                return {"PlanId": choice, "Name": next(p["name"] for p in plans if p["active"]),
+                        "Complete": True, "Activated": True, "Reused": True}
+            except Exception as error:
+                self._note_error(error, {"kind": "plans" if choice == "new" else "active"})
+                raise
+
+    def set_window_size(self, size):
         if not isinstance(size, str) or size not in appearance.WINDOW_SIZES:
             raise ValueError("窗口尺寸无效。")
         with self._appearance_lock:
             prefs = appearance.read_appearance()
-            apply_window_size(webview.windows[0], size)
+            self._placement.change(size=size)
             appearance.save_appearance(prefs["Mode"], prefs["Accent"], size=size)
+
+    def set_workspace(self, workspace):
+        with self._appearance_lock:
+            prefs = appearance.read_appearance()
+            appearance.save_appearance(prefs["Mode"], prefs["Accent"], workspace=workspace)
+
+    def set_window_zone(self, zone):
+        with self._appearance_lock:
+            return self._placement.change(zone=zone)
+
+    def window_zone(self):
+        return self._placement.zone
 
     def operation(self, action, values):
         allowed = {
@@ -265,13 +425,13 @@ class PlanApi:
                     target = recovery.operation_target(action, values)
                 result = execute(action, **values)
                 if action == "createPreset":
-                    if result["value"]["Unconfirmed"]:
-                        # Mark first so malformed recovery metadata also fails
-                        # closed instead of allowing another system write.
-                        self._mark_unknown(None)
-                        self._pending_recovery = recovery.preset_target(result["value"])
-                    if result["value"]["Activated"]:
-                        self._switcher.note_manual_switch(result["value"]["PlanId"])
+                    self._record_preset(result["value"], values.get("preset"), custom=True)
+                if action == "save" and result["value"].get("Changed"):
+                    warning = home_presets.mark_custom(values["id"])
+                    if warning:
+                        result["value"]["Notice"] = warning
+                    if values["id"] in self._copies:
+                        self._copies[values["id"]]["custom"] = True
                 return result
             except Exception as error:
                 if action in MUTATING_ACTIONS:
