@@ -74,6 +74,7 @@ window.workspace = (() => {
     el("close-panel").textContent = "关闭";
     editorTools(true);
     if (!el("panel").open) el("panel").showModal();
+    el("save-all").dispatchEvent(new Event("editor-resumed"));
     for (const [node, value] of saved.scroll) node.scrollTop = value;
     if (saved.focus?.getClientRects().length) saved.focus.focus({preventScroll: true});
     else el("search").focus();
@@ -91,7 +92,7 @@ window.workspace = (() => {
 
   function monitorVisible() {
     return root.dataset.mode === "pro" && !el("panel").open && !el("finish-rule").open &&
-      !el("management").matches(":popover-open") && el("pro-view").dataset.pane === "detail" &&
+      !el("management").open && el("pro-view").dataset.pane === "detail" &&
       (!compact.matches || monitorPane);
   }
 
@@ -122,10 +123,14 @@ window.workspace = (() => {
   function renderStatus() {
     const current = active();
     const state = home.status || {};
+    el("refresh").disabled = working || busy || !api;
+    const appearanceButton = document.querySelector("header [data-tool=appearance]");
+    appearanceButton.disabled = working || busy || !api?.operation;
     if (home.unknown && el("save-all")) {
       el("save-all").disabled = true;
       el("save-setting").disabled = true;
     }
+    if (home.unknown && el("reveal")) el("reveal").disabled = el("restore-visibility").disabled = true;
     el("current").dataset.verified = String(!!current);
     el("live-plan").setAttribute("aria-label", "当前启用 · " + (current?.name || "无法确认") + " · " + reason());
     el("reason").textContent = reason();
@@ -319,12 +324,21 @@ window.workspace = (() => {
       (find(state.restore)?.name || "目标计划已不可用") + "”。" +
       (home.unknown ? "上次写入未确认，核对前只能保留现状。" : "已手动改换计划时将保留你的选择。");
     dialog.querySelector("[value=restore]").disabled = !!home.unknown || !find(state.restore);
-    dialog.returnValue = "cancel";
-    dialog.showModal();
+    // Hidden WebView2 can defer the dialog's close event until the next paint.
+    // Resolve the decision on submit/Escape so the operation lock is released.
+    const choice = await new Promise(resolve => {
+      const form = dialog.querySelector("form");
+      form.onsubmit = dialog.oncancel = event => {
+        event.preventDefault();
+        form.onsubmit = dialog.oncancel = null;
+        dialog.close();
+        resolve(event.submitter?.value || "cancel");
+      };
+      dialog.showModal();
+      syncMonitor();
+    });
     syncMonitor();
-    await new Promise(resolve => dialog.addEventListener("close", resolve, {once: true}));
-    syncMonitor();
-    return {choice: dialog.returnValue, round: state.round};
+    return {choice, round: state.round};
   }
 
   function restoreRound(round) {
@@ -361,16 +375,17 @@ window.workspace = (() => {
     if (home.history?.length) {
       body.append(element("h3", "本次运行记录"));
       const list = element("ol", "", "history");
-      for (const event of home.history) {
-        list.append(element("li", event.time + "　" + event.message + (find(event.plan) ? " · " + find(event.plan).name : "")));
-      }
+      const pager = element("nav", "", "pager");
+      pager.setAttribute("aria-label", "记录分页");
+      displayPages(list, pager, home.history, event => element("li",
+        event.time + "　" + event.message + (find(event.plan) ? " · " + find(event.plan).name : "")));
       const clear = actionButton("清空记录", async () => {
         await api.clear_history();
         await sync();
         statusPanel();
         return "已清空本次运行记录。";
       });
-      body.append(list, clear);
+      body.append(list, pager, clear);
     }
   }
 
@@ -418,7 +433,11 @@ window.workspace = (() => {
     };
     el("back-to-plan").onclick = () => showDetail();
     el("show-monitor").onclick = () => { monitorPane = !monitorPane; layout(); };
-    el("management").addEventListener("toggle", syncMonitor);
+    el("manage-plan").onclick = () => {
+      el("management").showModal();
+      syncMonitor();
+    };
+    el("management").addEventListener("close", syncMonitor);
     document.addEventListener("focusin", e => {
       if (el("panel-body").contains(e.target) && el("search")) lastEditorFocus = e.target;
     });

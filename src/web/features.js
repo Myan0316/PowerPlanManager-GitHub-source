@@ -181,16 +181,22 @@ function comparePanel() {
   search.type = "search";
   search.placeholder = "名称、分类或 GUID";
   const hidden = checkbox(fields, "包含系统隐藏项", true);
-  const count = element("p");
-  const results = element("div");
-  body.append(fields, count, results);
+  const count = element("p", "", "compare-count");
+  const results = element("div", "", "compare-results");
+  results.tabIndex = 0;
+  const choices = element("details", "", "comparison-filters");
+  choices.open = !matchMedia("(max-width: 650px), (max-height: 520px)").matches;
+  choices.append(element("summary", "选择计划与筛选条件"), fields);
+  const pages = element("nav", "", "pager");
+  pages.setAttribute("aria-label", "对比结果分页");
+  body.append(choices, count, results, pages);
   let rows = [];
   function draw() {
     const term = search.value.trim().toLowerCase();
     const visible = rows.filter(row => (filter.value === "all" || row[filter.value]) &&
       matchesSetting(row.setting, term));
-    count.textContent = "共 " + rows.filter(r => r.diff).length + " 项差异 · 当前显示 " + visible.length + " 项";
-    results.replaceChildren(...visible.map(row => {
+    count.textContent = "共 " + rows.filter(r => r.diff).length + " 项差异 · 筛选后 " + visible.length + " 项";
+    displayPages(results, pages, visible, row => {
       const line = element("div", "", "comparison");
       const title = element("div", categoryName(row.setting), "muted");
       title.append(element("strong", settingName(row.setting)));
@@ -206,7 +212,8 @@ function comparePanel() {
         line.append(col);
       }
       return line;
-    }));
+    });
+    if (!visible.length) results.append(emptyState("没有符合当前条件的设置。"));
   }
   async function compare() {
     rows = [];
@@ -230,23 +237,28 @@ function diagnosticsPanel() {
   const titles = {a: "睡眠状态", lastwake: "上次唤醒", waketimers: "唤醒定时器", requests: "阻止睡眠的活动"};
   function draw(reports) {
     body.replaceChildren();
+    const content = element("div", "", "diagnostics-content");
+    content.tabIndex = 0;
     const raw = element("details");
     raw.append(element("summary", "原始命令输出"));
     for (const [command, title] of Object.entries(titles)) {
       const report = reports[command];
-      body.append(element("h3", title), ...report.lines.map(line => element("div", line)));
-      if (report.admin) body.append(actionButton("授权查询" + title, async () => {
+      content.append(element("h3", title), ...report.lines.map(line => element("div", line)));
+      if (report.admin) content.append(actionButton("授权查询" + title, async () => {
         reports[command] = (await api.operation("adminReport", {command})).value;
         draw(reports);
       }));
       raw.append(element("pre", "powercfg /" + command + "\n" + report.raw));
     }
-    raw.append(actionButton("复制全部原文", async () => {
+    const actions = element("div", "", "actions sticky-actions");
+    actions.append(actionButton("复制全部原文", async () => {
       const content = [...raw.querySelectorAll("pre")].map(pre => pre.textContent).join("\n\n");
       await navigator.clipboard.writeText(content);
       return "已复制原始输出。";
     }));
-    body.append(raw, actionButton("重新体检", load));
+    content.append(raw);
+    actions.append(actionButton("重新体检", load));
+    body.append(content, actions);
   }
   async function load() { draw((await api.operation("diagnostics", {})).value); }
   return runAction(load);

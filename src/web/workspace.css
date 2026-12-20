@@ -325,15 +325,15 @@ article th, article td { padding-block: 6px; }
 #panel-title { flex: 1; font-size: 1.12rem; }
 #panel-body { min-height: 0; overflow: auto; padding: 3px; scrollbar-gutter: stable; }
 #panel-message:not(:empty) { flex: none; margin-top: 5px; }
-#panel:has(#search), #panel:has(.recipe-list), #panel:has(.rule-form) { height: min(750px, 95vh); }
-#panel-body:has(#search), #panel-body:has(.recipe-list), #panel-body:has(.rule-form) {
+#panel:has(.editor-grid, .recipe-list, .rule-form, .compare-results, .diagnostics-content) { height: min(750px, 95vh); }
+#panel-body:has(.editor-grid, .recipe-list, .rule-form, .compare-results, .diagnostics-content) {
   display: flex; flex-direction: column; flex: 1; overflow: hidden; scrollbar-gutter: auto;
 }
-#panel-body:has(#search) .editor-toolbar { margin: 0 0 6px; align-items: center; flex: none; gap: 10px; }
-#panel-body:has(#search) .editor-toolbar label { margin: 0; }
-#panel-body:has(#search) .search-field { flex: 1; min-width: 100px; }
+#panel-body .editor-toolbar { margin: 0 0 6px; align-items: center; flex: none; gap: 10px; }
+#panel-body .editor-toolbar label { margin: 0; }
+#panel-body .search-field { flex: 1; min-width: 100px; }
 .editor-toolbar .search-field span { display: none; }
-#search { margin: 0; }
+#search, #vis-search { margin: 0; }
 #save-all { flex: none; white-space: nowrap; }
 .editor-help { flex: none; margin: 0 0 5px; }
 .step-nav { display: none; }
@@ -353,10 +353,10 @@ article th, article td { padding-block: 6px; }
 .parameters .fields { grid-template-columns: 1fr 1fr; gap: 10px; }
 #setting-info { margin: 0; }
 #save-scope { margin: 6px 0; }
-#setting-detail .actions, .sticky-actions {
+.setting-detail .actions, .sticky-actions {
   flex: none; gap: 6px; padding: 8px 0 0; margin: 4px 0 0; border-top: 1px solid var(--line);
 }
-#setting-detail .actions button, #save-setting:enabled { padding: 6px 10px; font-size: .94rem; }
+.setting-detail .actions button, #save-setting:enabled { padding: 6px 10px; font-size: .94rem; }
 #refresh-settings span { display: none; }
 #refresh-settings { flex: none; padding-inline: 9px; white-space: nowrap; }
 #draft-review .actions, #finish-rule .actions { margin: 10px 0 0; flex: none; }
@@ -364,7 +364,17 @@ article th, article td { padding-block: 6px; }
 #draft-changes { min-height: 0; margin-block: 6px; }
 #draft-title, #finish-description { overflow: auto; max-height: 20vh; overflow-wrap: anywhere; }
 #finish-rule { padding: var(--pad); width: min(590px,94vw); }
-.rule-form, .recipe-list { flex: 1; min-height: 0; overflow: auto; padding: 3px 8px 3px 3px; }
+.rule-form, .recipe-list, .compare-results, .diagnostics-content {
+  flex: 1; min-height: 0; overflow: auto; padding: 3px 8px 3px 3px;
+}
+.comparison-filters { margin: 0; flex: none; overflow: auto; max-height: 39vh; }
+.comparison-filters summary { color: var(--ink); }
+.comparison-filters .fields { grid-template-columns: repeat(auto-fit, minmax(min(147px,100%),1fr)); gap: 6px; }
+.comparison-filters .fields label:not([hidden]) { margin: 4px 3px; }
+.compare-count { margin: 5px 0; }
+.pager:not(:empty) { display: flex; flex: none; gap: 12px; align-items: center; justify-content: center; margin-top: 5px; }
+.pager button { border-color: var(--control); padding: 4px 10px; }
+.pager span { font-variant-numeric: tabular-nums; }
 .rule-form h3 { margin: 8px 0; }
 .rule-form p { margin: 6px 0; }
 .rule-form label:not([hidden]) { margin: 8px 0; }
@@ -376,15 +386,16 @@ article th, article td { padding-block: 6px; }
 @media (max-width: 760px), (max-height: 505px) {
   .editor-help { display: none; }
   .step-nav { display: flex; align-items: center; gap: 10px; flex: none; min-height: 30px; }
-  #step-back { padding: 3px 7px; color: var(--ink); }
+  .step-nav button { padding: 3px 7px; color: var(--ink); }
   .editor-grid[data-step] { display: flex; margin-top: 4px; }
   .editor-grid[data-step] > * { flex: 1; }
   .editor-grid[data-step]:not([data-step=categories]) .category-nav,
   .editor-grid[data-step]:not([data-step=settings]) .setting-pane,
   .editor-grid[data-step]:not([data-step=detail]) .setting-detail { display: none; }
-  #setting-detail { padding: 0; border: none; }
-  #setting-detail .actions { padding-top: 5px; }
-  #setting-detail .actions button, #save-setting:enabled { padding: 4px 7px; }
+  #setting-detail, #vis-detail { padding: 0; border: none; }
+  .setting-detail .actions { padding-top: 5px; }
+  .setting-detail .actions button, #save-setting:enabled { padding: 4px 7px; }
+  #panel-body:has(#vis-detail) > .notice { margin: 0 0 5px; padding: 3px 7px; }
   #panel { --pad: 10px; padding-bottom: 7px; }
   #panel > .section { padding-block: 6px; margin-bottom: 4px; }
   #panel > .section button, #save-all { padding: 4px 7px; }

@@ -41,6 +41,36 @@ async function loadTheme() {
 }
 
 function option(value, label) { return new Option(label, value); }
+function displayPages(list, controls, items, toNode = item => item, size = 8) {
+  if (!controls || items.length <= size) {
+    controls?.replaceChildren();
+    list.replaceChildren(...items.map(toNode));
+    list.scrollTop = 0;
+    return;
+  }
+  const previous = element("button", "上一页");
+  const next = element("button", "下一页");
+  const label = element("span");
+  const total = Math.ceil(items.length / size);
+  label.setAttribute("role", "status");
+  previous.type = next.type = "button";
+  controls.replaceChildren(previous, label, next);
+  let current = 0;
+  function draw(index) {
+    current = index;
+    const start = index * size;
+    list.start = start + 1;
+    list.replaceChildren(...items.slice(start, start + size).map(toNode));
+    list.scrollTop = 0;
+    label.textContent = (index + 1) + " / " + total;
+    previous.disabled = index === 0;
+    next.disabled = index === total - 1;
+  }
+  previous.onclick = () => { draw(current - 1); if (previous.disabled) next.focus(); };
+  next.onclick = () => { draw(current + 1); if (next.disabled) previous.focus(); };
+  draw(0);
+}
+
 function actionButton(label, action) {
   const button = document.createElement("button");
   button.textContent = label;
@@ -194,7 +224,7 @@ async function planFile(action) {
 
 async function tool(action) {
   if (working || busy) return;
-  el("management")?.hidePopover?.();
+  if (el("management")?.open) el("management").close();
   const plan = plans.find(p => p.id === selected);
   if (action === "appearance") return appearancePanel();
   if (action === "preset") return presetPanel();

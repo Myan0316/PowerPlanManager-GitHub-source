@@ -43,6 +43,11 @@ function fixture() {
         return {value: copy(test.preferences)};
       }
       if (action === "snapshot") return {value: {Settings: copy(test.snapshots)}};
+      if (action === "visibility") return {value:{records:{},entries:test.snapshots.map(s=>({
+        ...copy(s),Key:s.GroupId+"/"+s.SettingId,Kind:"单项设置",Snapshot:{Kind:"DWord",Hidden:true}
+      }))}};
+      if (action === "diagnostics") return {value:Object.fromEntries(["a","lastwake","waketimers","requests"]
+        .map(key=>[key,{lines:Array(28).fill("较长的诊断记录"),raw:"raw"}]))};
       if (action === "save") {
         test.writes.push(["save", values.setting.Name, values.ac, values.dc]);
         await wait(40);
@@ -160,7 +165,7 @@ function inspectFrame() {
   };
   const panel = document.querySelector("#panel");
   if (panel.open) {
-    panel.querySelectorAll(".section button, #search, #save-all, #save-setting, #visibility, #refresh-settings, .sticky-actions button, #step-back").forEach(check);
+    panel.querySelectorAll(".section button, #search, #save-all, #save-setting, #visibility, #refresh-settings, .sticky-actions button, .step-nav button, #vis-detail button, .pager button").forEach(check);
     if (panel.scrollWidth > panel.clientWidth + 1 || panel.scrollHeight > panel.clientHeight + 1) issues.push("dialog overflow");
   } else {
     document.querySelectorAll("header button,#current button,#automation button,#verify,#scenarios button,#scenario-preview button,article button:not(#management button),#back-to-plan,.tools button").forEach(check);
@@ -273,6 +278,13 @@ function geometry(scale) {
     await click("#plans button:last-child");
     await shot("home-pro");
     await checkFrame("pro");
+    await click("#manage-plan");
+    assert.equal(await p.evaluate(()=>workspace.monitorVisible()),false);
+    assert.ok(await p.locator("#management [data-tool=delete]").isDisabled());
+    await p.keyboard.press("Escape");
+    await p.locator("#management").waitFor({state:"hidden"});
+    assert.equal(await p.evaluate(()=>document.activeElement.id),"manage-plan");
+    assert.equal(await p.evaluate(()=>workspace.monitorVisible()),true);
     const y = () => p.locator("#activate").evaluate(n=>n.getBoundingClientRect().y);
     const initial = await y();
     await p.evaluate(() => showHardware({cpu:100,mean:4,peak:5.35,power:"接通电源",gpu:[{name:"显卡".repeat(80),usage:100,clock:3500}]}));
@@ -374,6 +386,11 @@ function geometry(scale) {
       await workspace.sync();
     });
     await click("#control-rule");
+    await p.locator("#finish-rule").waitFor({state:"visible"});
+    await p.keyboard.press("Escape");
+    await idle();
+    assert.deepEqual(await read("controls"),[]);
+    await click("#control-rule");
     await click("#finish-rule [value=cancel]");
     await idle();
     assert.deepEqual(await read("controls"),[]);
@@ -409,6 +426,51 @@ function geometry(scale) {
     await p.evaluate(()=>{document.documentElement.dataset.dark="true";});
     await shot("home-dark");
     report.checks.push("partial apply, read failure and refresh, forced colors and dark mode");
+    await p.evaluate(()=>{document.documentElement.dataset.dark="false";fixture.partial=false;});
+    await click("#mode-pro");
+    await click("[data-tool=compare]");
+    await idle();
+    await p.locator(".comparison-filters select").nth(2).selectOption("all");
+    assert.equal(await p.locator(".comparison").count(),8);
+    await click(".pager button:last-child");
+    assert.match(await p.locator(".pager span").textContent(),/2 \/ 4/);
+    await p.locator(".comparison-filters input[type=search]").fill("睡眠");
+    assert.equal(await p.locator(".comparison").count(),1);
+    await click("#close-panel");
+    await click("[data-tool=advanced]");
+    await idle();
+    for (let i=0;i<10;i++) {
+      await p.locator(".setting-choice").nth(i).click();
+      await p.locator("#ac-field input").fill(String(40+i));
+    }
+    await click("#save-all");
+    assert.equal(await p.locator("#draft-changes li").count(),8);
+    await click("#draft-pages button:last-child");
+    assert.equal(await p.locator("#draft-changes li").count(),2);
+    await p.keyboard.press("Escape");
+    assert.equal(await p.evaluate(()=>draftCount),10);
+    await click("#visibility");
+    await idle();
+    await p.setViewportSize({width:364,height:361});
+    await p.locator("#vis-step-back").click();
+    await p.locator("#vis-list button").first().click();
+    await checkFrame("visibility narrow");
+    await shot("visibility-small");
+    await click("#close-panel");
+    await idle();
+    await click("#close-panel");
+    await click("#discard-drafts");
+    await p.locator("#panel").waitFor({state:"hidden"});
+    await click("#browse-plans");
+    await click("[data-tool=diagnostics]");
+    await idle();
+    await checkFrame("diagnostics narrow");
+    await click("#close-panel");
+    await click("#configure-rule");
+    await idle();
+    await checkFrame("wizard narrow");
+    await click("#close-panel");
+    report.checks.push("comparison and draft paging, visibility navigation, diagnostics and rule actions in minimum height");
     await p.close();
 
     for (const scale of [1,1.25,1.5,2]) {
@@ -416,7 +478,7 @@ function geometry(scale) {
       const sizes = geometry(scale);
       report.layout.push(...sizes);
       const screenSizes = new Map(sizes.filter(s=>s.supported).map(s=>[s.width+"x"+s.height,s]));
-      if (scale===1) for (const [width,height] of [[364,361],[604,301],[624,307],[420,460],[704,481],[720,486],[750,490]]) {
+      if (scale===1) for (const [width,height] of [[364,361],[604,301],[624,307],[420,460],[704,481],[720,486],[750,490],[837,1353],[1264,657],[1707,1353]]) {
         screenSizes.set(width+"x"+height,{width,height});
       }
       await page.evaluate(async () => {

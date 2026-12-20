@@ -122,6 +122,26 @@ function valueText(setting, value) {
   return choice ? choice.Name : String(value) + (setting.Unit ? " " + setting.Unit : "");
 }
 
+function editorSteps(prefix, target) {
+  const stepBack = el(prefix + "step-back");
+  const steps = stepBack && matchMedia("(max-width: 760px), (max-height: 505px)");
+  const grid = stepBack && el("panel-body").querySelector(".editor-grid");
+  function showStep(next, focus = true) {
+    if (!grid) return;
+    grid.dataset.step = next;
+    stepBack.hidden = next === "categories";
+    stepBack.textContent = next === "settings" ? "返回分类" : "返回设置";
+    el(prefix + "step-name").textContent = {categories: "1　选择分类", settings: "2　选择设置",
+      detail: prefix ? "3　查看影响" : "3　调整参数"}[next];
+    if (!focus || !steps.matches) return;
+    const button = target(next);
+    if (button && !button.disabled) button.focus();
+    else (stepBack.hidden ? el(prefix + "search") : stepBack).focus();
+  }
+  if (stepBack) stepBack.onclick = () => showStep(grid.dataset.step === "detail" ? "settings" : "categories");
+  return {stepBack, steps, showStep};
+}
+
 function openEditor(plan, target) {
   returnToEditor = null;
   openPanel(plan.name + " · 高级设置", "editor-template");
@@ -135,25 +155,10 @@ function openEditor(plan, target) {
   let categoryButtons = new Map();
   let settingButtons = new Map();
   let matchCount = 0;
-  const stepBack = el("step-back");
-  const steps = stepBack && matchMedia("(max-width: 760px), (max-height: 505px)");
-  const grid = stepBack && el("panel-body").querySelector(".editor-grid");
-  let step = "categories";
-  function showStep(next, focus = true) {
-    if (!grid) return;
-    step = next;
-    grid.dataset.step = step;
-    stepBack.hidden = next === "categories";
-    stepBack.textContent = next === "settings" ? "返回分类" : "返回设置";
-    el("step-name").textContent = {categories: "1　选择分类", settings: "2　选择设置", detail: "3　调整参数"}[step];
-    if (!focus || !steps.matches) return;
-    const button = next === "categories" ? categoryButtons.get(categoryId) :
+  const {stepBack, steps, showStep} = editorSteps("", next =>
+    next === "categories" ? categoryButtons.get(categoryId) :
       next === "settings" ? settingButtons.get(currentKey) || settingButtons.values().next().value :
-        el("ac-field").firstChild;
-    if (button && !button.disabled) button.focus();
-    else (stepBack.hidden ? el("search") : stepBack).focus();
-  }
-  if (stepBack) stepBack.onclick = () => showStep(step === "detail" ? "settings" : "categories");
+        el("ac-field").firstChild);
 
   function updateSaveState() {
     const key = current && settingKey(current);
@@ -383,7 +388,7 @@ function openEditor(plan, target) {
     if (working || !pending.length || dialog.open) return;
     el("draft-title").textContent = plan.name + " · " + pending.length + " 项待保存修改";
     let invalid = false;
-    el("draft-changes").replaceChildren(...pending.map(({baseline: s, ac, dc}) => {
+    const changes = pending.map(({baseline: s, ac, dc}) => {
       const item = document.createElement("li");
       const lines = [categoryName(s) + " / " + settingName(s)];
       for (const [label, old, value] of [["接通电源", s.AcValue, ac], ["使用电池", s.DcValue, dc]]) {
@@ -398,7 +403,8 @@ function openEditor(plan, target) {
       }
       item.textContent = lines.join("\n");
       return item;
-    }));
+    });
+    displayPages(el("draft-changes"), el("draft-pages"), changes);
     const discard = el("discard-drafts");
     discard.hidden = !closeAfter;
     discard.onclick = () => {
@@ -486,6 +492,7 @@ function openEditor(plan, target) {
     openVisibility(plan);
     el("close-panel").textContent = "返回编辑";
   };
+  el("save-all").addEventListener?.("editor-resumed", updateSaveState);
   updateSaveState();
   return runAction(() => load(true));
 }
@@ -499,6 +506,10 @@ function openVisibility(plan) {
   let categoryButtons = new Map();
   let itemButtons = new Map();
   let entryCount = 0;
+  const {steps, showStep} = editorSteps("vis-", next =>
+    next === "categories" ? categoryButtons.get(categoryId) :
+      next === "settings" ? itemButtons.get(selectedKey) || itemButtons.values().next().value :
+        el("vis-parameters"));
   const groupId = entry => entry.Key.split("/")[0];
   const entryName = entry => entry.Name || entry.Key;
   const entryGroupName = entry => String(entry.GroupName || "").trim() || groupId(entry);
@@ -588,9 +599,9 @@ function openVisibility(plan) {
       : "单个设置：只改变这一项的显示标记，参数数值和其他属性位保持原样。" +
         (current.ParentHidden ? " 所属分类也被隐藏，需要先解除分类隐藏，Windows 才可能显示此项。" : "");
     el("vis-state").textContent = "本机显示状态：" + state + "。此操作影响本机所有计划。";
-    el("reveal").disabled = !!current.Error || !snapshot || !snapshot.Hidden ||
+    el("reveal").disabled = !!window.workspace?.unknown() || !!current.Error || !snapshot || !snapshot.Hidden ||
       snapshot.Kind !== "DWord";
-    el("restore-visibility").disabled = !records()[current.Key];
+    el("restore-visibility").disabled = !!window.workspace?.unknown() || !records()[current.Key];
   }
 
   function selectEntry(key) {
@@ -598,6 +609,7 @@ function openVisibility(plan) {
     selectedKey = current?.Key;
     updateSelection();
     details();
+    showStep("detail");
   }
 
   function filter({ initial = false } = {}) {
@@ -609,11 +621,6 @@ function openVisibility(plan) {
     if (!next && initial) next = entries[0];
     current = next;
     selectedKey = next?.Key;
-    categoryButtons = categoryButtons.size
-      ? categoryButtons
-      : drawCategoryNav(el("vis-category-nav"), visibilityGroups(), categoryId,
-        id => { categoryId = id; filter(); },
-        (data?.entries || []).filter(entry => entry.Kind !== "整个分类").length);
     updateSelection();
     itemButtons = drawEntries(entries);
     el("vis-count").textContent = entries.length
@@ -627,13 +634,14 @@ function openVisibility(plan) {
     const groups = visibilityGroups();
     if (categoryId && !groups.some(group => group.id === categoryId)) categoryId = "";
     categoryButtons = drawCategoryNav(el("vis-category-nav"), groups, categoryId,
-      id => { categoryId = id; filter(); },
+      id => { categoryId = id; filter(); showStep("settings"); },
       (data?.entries || []).filter(entry => entry.Kind !== "整个分类").length);
     filter({initial});
+    if (initial) showStep(steps?.matches ? "categories" : "detail", false);
     return data.invalid ? data.invalid + " 份备份无效，无法用于恢复。" : "";
   }
 
-  el("vis-search").oninput = () => filter();
+  el("vis-search").oninput = () => { filter(); showStep("settings", false); };
   el("reveal").onclick = () => runAction(async () => {
     if (!current) return;
     const scope = current.Kind === "整个分类"

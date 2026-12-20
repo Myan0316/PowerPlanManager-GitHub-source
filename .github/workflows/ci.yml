@@ -53,6 +53,9 @@ jobs:
           $env:NODE_PATH = Join-Path $layoutRoot 'node_modules'
           node tests/web/browser-layout.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PPM_BROWSER_OUTPUT = Join-Path $env:RUNNER_TEMP 'ppm-workspace-layout'
+          node tests/web/workspace-flow.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test and build portable ZIP
         run: |
           python -X utf8 scripts/build-python.py --dist "$env:RUNNER_TEMP/ppm-dist" --work "$env:RUNNER_TEMP/ppm-work"
@@ -70,7 +73,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Chromium-layout-evidence
-          path: tasks/T001-ui-flow/evidence/browser-final
+          path: |
+            tasks/T001-ui-flow/evidence/browser-final
+            ${{ runner.temp }}/ppm-workspace-layout
           if-no-files-found: ignore
           retention-days: 14
       - name: Upload portable ZIP and checksum

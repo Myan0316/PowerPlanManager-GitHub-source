@@ -85,14 +85,14 @@
       </tbody>
     </table>
     <div class="actions plan-actions"><button id="activate" disabled>启用此计划</button><button data-tool="advanced">高级设置</button>
-      <button id="show-monitor">监控</button><button id="manage-plan" popovertarget="management">管理</button></div>
+      <button id="show-monitor">监控</button><button id="manage-plan" aria-haspopup="dialog">管理</button></div>
     </div>
     <section id="monitor" aria-label="实时硬件状态" hidden></section>
-    <div id="management" popover="auto"><h2>计划管理与技术详情</h2><code id="guid">—</code>
+    <dialog id="management" aria-labelledby="management-title"><h2 id="management-title">计划管理与技术详情</h2><code id="guid">—</code>
       <div class="actions"><button data-tool="copy">复制为新计划</button><button data-tool="rename">重命名</button>
       <button data-tool="delete">删除计划</button><button data-tool="technical">技术详情</button></div>
-      <button popovertarget="management" popovertargetaction="hide">返回</button>
-    </div>
+      <form method="dialog"><button>返回</button></form>
+    </dialog>
   </article>
   </section>
   <section id="automation" aria-label="自动切换">
@@ -127,6 +127,7 @@
   <dialog id="draft-review" aria-labelledby="draft-title">
     <h2 id="draft-title"></h2>
     <ol id="draft-changes" tabindex="0" aria-label="修改明细"></ol>
+    <nav id="draft-pages" class="pager" aria-label="变更明细分页"></nav>
     <p class="muted">逐项备份、写入并核对，可能需要分别授权。遇到错误会停止，已保存的项目仍然生效。</p>
     <div class="actions">
       <button type="button" id="discard-drafts">放弃修改并关闭</button>
@@ -154,22 +155,25 @@
   </div>
 </template>
 <template id="visibility-template">
-  <p class="notice">显示属性对本机所有计划共用。解除隐藏后请重新打开 Windows 高级电源设置；这不会解锁硬件本身不支持的能力。</p>
+  <p class="notice">显示属性影响本机所有计划，修改前会备份。</p>
   <div class="editor-toolbar">
-    <label class="search-field">搜索<input id="vis-search" type="search" placeholder="名称、分类或 GUID"></label>
+    <label class="search-field"><span>搜索</span><input id="vis-search" type="search" aria-label="搜索隐藏项" placeholder="名称、分类或 GUID"></label>
     <p id="vis-count" class="draft-status" role="status" aria-live="polite"></p>
   </div>
-  <p class="muted">分类入口只改变分类的显示标记；单个设置只改变该项。修改前会备份属性位，恢复时保留其他属性位。</p>
-  <div class="editor-grid">
+  <div class="step-nav"><button id="vis-step-back">返回</button><b id="vis-step-name"></b></div>
+  <div class="editor-grid" data-step="categories">
     <nav id="vis-category-nav" class="category-nav" aria-label="隐藏项分类"></nav>
     <div class="setting-pane">
       <p class="muted">在程序内浏览隐藏参数</p>
       <div id="vis-list" class="setting-list" role="group" aria-label="隐藏项列表"></div>
     </div>
     <section id="vis-detail" class="setting-detail" aria-live="polite">
+      <div id="vis-parameters" class="parameters" tabindex="0">
       <p id="vis-summary">请选择分类或设置。</p>
       <p id="vis-scope" class="muted"></p>
       <p id="vis-state" class="muted"></p>
+      <p class="muted">解除隐藏后重新打开 Windows 高级电源设置。硬件仍需支持该功能。</p>
+      </div>
       <div class="actions"><button id="reveal" disabled>显示所选项</button><button id="restore-visibility" disabled>恢复原隐藏状态</button></div>
     </section>
   </div>
