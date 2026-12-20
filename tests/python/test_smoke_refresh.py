@@ -1,0 +1,66 @@
+"""A stale ready page cannot satisfy the packaged read-only refresh check."""
+
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[2]
+with patch.object(sys, "path", [str(ROOT / "src"), str(ROOT / "tests" / "windows"), *sys.path]):
+    from desktop import smoke
+    import native_ci
+
+
+class SmokeRefreshTests(unittest.TestCase):
+    def exercise(self, refresh_started):
+        row = {"id": "plan", "name": "平衡", "active": True}
+        api = SimpleNamespace(list_plans=Mock(return_value=[row]))
+        window = Mock()
+        window.native = SimpleNamespace(DeviceDpi=96, Text="PPM")
+        rendered = {"rows": [["plan", "平衡", True]], "active": "平衡"}
+
+        def evaluate(script):
+            if "button.click()" in script or "#refresh" in script:
+                return refresh_started
+            if "Array.from" in script:
+                return rendered  # the cached startup view remains ready even on no-op
+            return "平衡"
+
+        window.evaluate_js.side_effect = evaluate
+        webview = SimpleNamespace(start=lambda callback, **_: callback(),
+                                  guilib=SimpleNamespace(renderer="edgechromium"))
+        with patch.dict(sys.modules, {"webview": webview,
+                                     "core": SimpleNamespace(power_plans=api),
+                                     "core.version": SimpleNamespace(TITLE="PPM"),
+                                     "desktop.window": SimpleNamespace(create_main_window=Mock(return_value=window))}), \
+             patch.object(smoke, "diagnose", return_value={"passed": True}), \
+             patch.object(smoke, "save_report") as save:
+            code = smoke.run(Path("unused-report.json"))
+        window.destroy.assert_called_once_with()
+        return code, save.call_args.args[1], api.list_plans.call_count
+
+    def test_cached_startup_page_does_not_pass_a_noop_refresh(self):
+        code, report, reads = self.exercise(False)
+        self.assertEqual(code, 1)
+        self.assertFalse(report["passed"])
+        self.assertIn("Refresh did not start", report["error"])
+        self.assertEqual(reads, 1)
+
+    def test_success_requires_separate_initial_and_refreshed_windows_reads(self):
+        code, report, reads = self.exercise(True)
+        self.assertEqual(code, 0)
+        self.assertTrue(report["passed"])
+        self.assertEqual(reads, 2)
+        self.assertTrue(native_ci.valid_plan_refresh_evidence(report["native"]))
+        for key, invalid in (("refresh_started", False), ("plan_count", True),
+                             ("refreshed_plan_count", 0),
+                             ("verified_plan_list_sha256", "not a digest"),
+                             ("refreshed_plan_list_sha256", None)):
+            with self.subTest(key=key):
+                self.assertFalse(native_ci.valid_plan_refresh_evidence(
+                    {**report["native"], key: invalid}))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -8,6 +8,17 @@ import time
 from desktop.startup import diagnose, save_report
 
 
+_START_REFRESH = """
+    (() => {
+        const button = document.querySelector('#refresh');
+        const list = document.querySelector('#plans');
+        if (!button || button.disabled || list?.dataset.status !== 'ready' || busy) return false;
+        button.click();
+        return busy === true && list.dataset.status === 'loading';
+    })()
+"""
+
+
 def _identity(rows):
     """Compare rendered names and IDs without exporting a user's plan list."""
     data = json.dumps(sorted(rows), ensure_ascii=True, separators=(",", ":"))
@@ -56,11 +67,13 @@ def run(output):
     def verify():
         try:
             count, first = wait_for_plans()
-            window.evaluate_js("document.querySelector('#refresh').click()")
+            if window.evaluate_js(_START_REFRESH) is not True:
+                raise RuntimeError("Refresh did not start a new plan-list read.")
             refreshed_count, refreshed = wait_for_plans()
             result['native']={'renderer':webview.guilib.renderer,'dpi':int(window.native.DeviceDpi),
                               'title':window.evaluate_js("document.querySelector('#name').textContent"),
                               'window_title':str(window.native.Text),
+                              'refresh_started':True,
                               'plan_count':count,'refreshed_plan_count':refreshed_count,
                               'verified_plan_list_sha256':first,'refreshed_plan_list_sha256':refreshed}
             if result['native']['window_title'] != TITLE:

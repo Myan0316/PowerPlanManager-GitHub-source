@@ -24,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import stat
 import subprocess
 import sys
@@ -45,6 +46,17 @@ MEDIUM_SID = "S-1-16-8192"
 TOKEN_ACCESS = 0x0001 | 0x0002 | 0x0008 | 0x0080
 WAIT_OBJECT_0 = 0
 WAIT_TIMEOUT = 258
+PLAN_REFRESH_FIELDS = ("refresh_started", "plan_count", "refreshed_plan_count",
+                       "verified_plan_list_sha256", "refreshed_plan_list_sha256")
+
+
+def valid_plan_refresh_evidence(native_report):
+    return (native_report.get("refresh_started") is True
+            and all(type(native_report.get(key)) is int and native_report[key] > 0
+                    for key in ("plan_count", "refreshed_plan_count"))
+            and all(isinstance(native_report.get(key), str)
+                    and re.fullmatch(r"[0-9a-f]{64}", native_report[key]) is not None
+                    for key in ("verified_plan_list_sha256", "refreshed_plan_list_sha256")))
 
 
 class Blocked(RuntimeError):
@@ -939,11 +951,13 @@ def run_checks(archive, output):
                 "passed", "error", "version", "frozen", "integrity", "elevated",
                 "webview2", "plan_count", "active_count")}
             native = data.get("native", {})
-            entry["native"] = {key: native.get(key) for key in ("renderer", "dpi", "window_title")}
+            entry["native"] = {key: native.get(key) for key in
+                               ("renderer", "dpi", "window_title", *PLAN_REFRESH_FIELDS)}
             if not (code == 0 and data.get("passed") and data.get("frozen")
                     and data.get("integrity") == "Medium" and data.get("elevated") is False
                     and data.get("version") == build["version"]
-                    and native.get("renderer") == "edgechromium"):
+                    and native.get("renderer") == "edgechromium"
+                    and valid_plan_refresh_evidence(native)):
                 raise AssertionError("Packaged native WebView2 smoke did not satisfy all evidence gates.")
 
         record_case(report, "packaged_webview2_smoke", win, token, user,
