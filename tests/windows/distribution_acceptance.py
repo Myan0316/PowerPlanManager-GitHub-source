@@ -340,6 +340,12 @@ def browser_chain(report, archive, download_report, browser_zip, work, win, toke
             entry["browser"] = {k: data.get(k) for k in (
                 "status", "browser_download", "real_internet_source", "browser_version",
                 "artifact_id", "run_id", "zone_id", "zone_stream_present", "artifact_sha256")}
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                current_run = os.environ.get("GITHUB_RUN_ID", "")
+                source_run = data.get("run_id")
+                if (not re.fullmatch(r"[1-9][0-9]*", current_run)
+                        or type(source_run) is not int or str(source_run) != current_run):
+                    raise native.Blocked("Real Chrome evidence does not belong to this GitHub Actions run.")
             if data.get("status") == "FAILED":
                 raise AssertionError("The browser downloader reported a failed evidence-integrity check.")
             if not (data.get("status") == "PASS" and data.get("browser_download")
