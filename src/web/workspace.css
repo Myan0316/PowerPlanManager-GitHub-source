@@ -360,9 +360,9 @@ article th, article td { padding-block: 6px; }
 #refresh-settings span { display: none; }
 #refresh-settings { flex: none; padding-inline: 9px; white-space: nowrap; }
 #draft-review .actions, #finish-rule .actions { margin: 10px 0 0; flex: none; }
-#draft-review > p { margin: 4px 0; }
+#draft-review > p { flex: none; margin: 4px 0; }
 #draft-changes { min-height: 0; margin-block: 6px; }
-#draft-title, #finish-description { overflow: auto; max-height: 20vh; overflow-wrap: anywhere; }
+#draft-title, #finish-description { flex: none; overflow: auto; max-height: 20vh; overflow-wrap: anywhere; }
 #finish-rule { padding: var(--pad); width: min(590px,94vw); }
 .rule-form, .recipe-list, .compare-results, .diagnostics-content {
   flex: 1; min-height: 0; overflow: auto; padding: 3px 8px 3px 3px;
@@ -411,6 +411,13 @@ article th, article td { padding-block: 6px; }
   #draft-status { justify-self: start; padding: 2px 6px; }
   #panel > .section { gap: 4px; }
   #panel > .section button { padding-inline: 5px; }
+}
+@media (max-height: 415px) {
+  #draft-review, #finish-rule { --pad: 10px; }
+  #draft-changes { margin-block: 2px; }
+  #draft-changes li { padding-block: 4px; }
+  #draft-title { max-height: 3em; }
+  #draft-review .actions, #finish-rule .actions { margin-top: 4px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::after, *::before { transition: none !important; animation: none !important; scroll-behavior: auto !important; }

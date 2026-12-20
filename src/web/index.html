@@ -109,7 +109,7 @@
 </dialog>
 <dialog id="finish-rule" aria-labelledby="finish-title">
   <h2 id="finish-title">本轮自动切换仍在生效</h2>
-  <p id="finish-description"></p>
+  <p id="finish-description" tabindex="0"></p>
   <form method="dialog" class="actions">
     <button value="cancel" autofocus>取消</button>
     <button value="keep">保留当前计划并继续</button>
@@ -125,7 +125,7 @@
   </div>
   <p class="muted editor-help">“保存全部”会列出所有分类的修改，包括筛选后看不到的项目。</p>
   <dialog id="draft-review" aria-labelledby="draft-title">
-    <h2 id="draft-title"></h2>
+    <h2 id="draft-title" tabindex="0"></h2>
     <ol id="draft-changes" tabindex="0" aria-label="修改明细"></ol>
     <nav id="draft-pages" class="pager" aria-label="变更明细分页"></nav>
     <p class="muted">逐项备份、写入并核对，可能需要分别授权。遇到错误会停止，已保存的项目仍然生效。</p>

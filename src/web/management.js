@@ -44,6 +44,7 @@ function option(value, label) { return new Option(label, value); }
 function displayPages(list, controls, items, toNode = item => item, size = 8) {
   if (!controls || items.length <= size) {
     controls?.replaceChildren();
+    list.start = 1;
     list.replaceChildren(...items.map(toNode));
     list.scrollTop = 0;
     return;

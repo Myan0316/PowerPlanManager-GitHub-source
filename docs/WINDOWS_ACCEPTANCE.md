@@ -42,6 +42,8 @@ python -X utf8 tests/windows/packaged_tray_probe.py --zip $zip --expected-sha256
 
 需要核对双模式首页时，可在支持按窗口截图的 Pillow 环境中加 `--capture-home`。脚本只截取本次启动的应用窗口，保存 `normal.png`、`professional.png`。截图可能包含计划名和设备信息，请仅在本地核对。另用 `tests/windows/package_check.py` 运行此包的只读启动测试。该测试在首次加载和刷新后，将前端呈现的名称、GUID、活动标记与 Windows 重新枚举的结果逐项核对，并记录列表摘要。在同一设备记录 `powercfg /list` 和 `powercfg /getactivescheme`，将 ZIP 散列、截图和命令结果一并留存。
 
+在独占的 Windows 11 测试桌面可追加 `--check-snap`。该选项只在测试窗口处于前台且没有按着修饰键或鼠标键时发出 Win + Z，记录窗口样式、前台归属、可见窗口数量变化和位置。它不选择系统分区。即使出现新窗口也不能据此判定系统分区、调整和还原成功。
+
 ## 1. 本机自动部分：一次启动
 
 ### 准备三个文件和一个测试环境

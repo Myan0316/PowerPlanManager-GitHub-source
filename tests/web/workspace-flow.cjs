@@ -168,7 +168,18 @@ function inspectFrame() {
     if (!el.contains(hit) && hit !== el) issues.push("covered " + (el.id || el.className || el.tagName) + " by " + hit?.id);
   };
   const panel = document.querySelector("#panel");
-  if (panel.open) {
+  const modal = document.querySelector("#draft-review[open],#finish-rule[open],#management[open]");
+  if (modal) {
+    modal.querySelectorAll("button").forEach(check);
+    const heading = modal.querySelector("h2");
+    if (heading.getBoundingClientRect().height < 19) issues.push("dialog title clipped");
+    if (modal.querySelector("#finish-description")?.clientHeight < 22) issues.push("decision hidden");
+    if (modal.scrollWidth > modal.clientWidth + 1 || modal.scrollHeight > modal.clientHeight + 1) {
+      issues.push(modal.id + " overflow");
+    }
+    const changes = modal.querySelector("#draft-changes");
+    if (changes && changes.clientHeight < 50) issues.push("insufficient space for change list " + changes.clientHeight);
+  } else if (panel.open) {
     panel.querySelectorAll(".section button, #search, #save-all, #save-setting, #visibility, #refresh-settings, .sticky-actions button, .step-nav button, #vis-detail button, .pager button").forEach(check);
     if (panel.scrollWidth > panel.clientWidth + 1 || panel.scrollHeight > panel.clientHeight + 1) issues.push("dialog overflow");
   } else {
@@ -283,6 +294,7 @@ function geometry(scale) {
     await shot("home-pro");
     await checkFrame("pro");
     await click("#manage-plan");
+    await checkFrame("management dialog");
     assert.equal(await p.evaluate(()=>workspace.monitorVisible()),false);
     assert.ok(await p.locator("#management [data-tool=delete]").isDisabled());
     await p.keyboard.press("Escape");
@@ -391,6 +403,10 @@ function geometry(scale) {
     });
     await click("#control-rule");
     await p.locator("#finish-rule").waitFor({state:"visible"});
+    await p.setViewportSize({width:364,height:361});
+    await shot("rule-decision-small");
+    await checkFrame("rule decision in narrow zone");
+    await p.setViewportSize({width:924,height:581});
     await p.keyboard.press("Escape");
     await idle();
     assert.deepEqual(await read("controls"),[]);
@@ -447,12 +463,18 @@ function geometry(scale) {
       await p.locator(".setting-choice").nth(i).click();
       await p.locator("#ac-field input").fill(String(40+i));
     }
+    await shot("advanced-with-drafts");
     await click("#save-all");
-    assert.equal(await p.locator("#draft-changes li").count(),8);
+    await shot("draft-review");
+    await checkFrame("draft review");
+    const perPage = await p.locator("#draft-changes li").count();
+    assert.ok(perPage > 0 && perPage < 10);
+    assert.ok(await p.locator("#draft-changes").evaluate(n=>n.scrollHeight <= n.clientHeight+1));
     await click("#draft-pages button:last-child");
-    assert.equal(await p.locator("#draft-changes li").count(),2);
+    assert.equal(await p.locator("#draft-changes").evaluate(n=>n.start),perPage+1);
     await p.keyboard.press("Escape");
     assert.equal(await p.evaluate(()=>draftCount),10);
+    assert.equal(await p.evaluate(()=>document.activeElement.id),"save-all");
     await click("#visibility");
     await idle();
     await p.setViewportSize({width:364,height:361});
@@ -463,6 +485,12 @@ function geometry(scale) {
     await click("#close-panel");
     await idle();
     await click("#close-panel");
+    for (const viewport of [{width:364,height:361},{width:604,height:301}]) {
+      await p.setViewportSize(viewport);
+      await shot("draft-close-"+viewport.width);
+      await checkFrame("save on close "+viewport.width);
+    }
+    await p.setViewportSize({width:364,height:361});
     await click("#discard-drafts");
     await p.locator("#panel").waitFor({state:"hidden"});
     await click("#browse-plans");

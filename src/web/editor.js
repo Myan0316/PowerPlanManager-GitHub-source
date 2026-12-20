@@ -386,7 +386,7 @@ function openEditor(plan, target) {
     const pending = [...drafts.values()].filter(draftChanged);
     const dialog = el("draft-review");
     if (working || !pending.length || dialog.open) return;
-    el("draft-title").textContent = plan.name + " · " + pending.length + " 项待保存修改";
+    el("draft-title").textContent = pending.length + " 项待保存修改 · " + plan.name;
     let invalid = false;
     const changes = pending.map(({baseline: s, ac, dc}) => {
       const item = document.createElement("li");
@@ -404,7 +404,12 @@ function openEditor(plan, target) {
       item.textContent = lines.join("\n");
       return item;
     });
-    displayPages(el("draft-changes"), el("draft-pages"), changes);
+    // Reserve one heading plus one line for each changed side. Extremely
+    // long localized values can still scroll without moving the actions.
+    const lines = changes.some(item => item.textContent.split("\n").length > 2) ? 3 : 2;
+    const usableHeight = Math.min((window.innerHeight || 600) * .42, (window.innerHeight || 600) - 238);
+    const pageSize = Math.max(1, Math.min(8, Math.floor(usableHeight / (18 + lines * 24))));
+    displayPages(el("draft-changes"), el("draft-pages"), changes, undefined, pageSize);
     const discard = el("discard-drafts");
     discard.hidden = !closeAfter;
     discard.onclick = () => {

@@ -38,7 +38,56 @@ def capture_workspaces(ui, run):
     ui.record["workspace_images"] = ["professional.png", "normal.png"]
 
 
-def observe(archive, expected, output, draft_close, capture_home=False):
+def probe_snap(ui):
+    """Observe Win+Z on the isolated fixed-size window, without selecting any zone."""
+    import win32api
+    import win32con
+    import win32gui
+    from pywinauto.keyboard import send_keys
+
+    def visible_windows():
+        handles = set()
+
+        def add_visible(hwnd, _):
+            if win32gui.IsWindowVisible(hwnd):
+                handles.add(hwnd)
+            return True
+
+        win32gui.EnumWindows(add_visible, None)
+        return handles
+
+    if sys.getwindowsversion().build < 22000:
+        raise native.Blocked("Win+Z observation requires Windows 11.")
+    ui.window.set_focus()
+    ui.control("刷新", "Button")
+    hwnd = ui.hwnd
+    if not hwnd or hwnd not in {h for h, _ in ui.win.windows(ui.child.sample(), ui.title)}:
+        raise native.Blocked("Main window ownership changed.")
+    style = win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE)
+    initial = win32gui.GetWindowRect(hwnd)
+    before = visible_windows()
+    modifiers = (win32con.VK_SHIFT, win32con.VK_CONTROL, win32con.VK_MENU,
+                 win32con.VK_LWIN, win32con.VK_RWIN, win32con.VK_LBUTTON, win32con.VK_RBUTTON)
+    if win32gui.GetForegroundWindow() != hwnd or any(win32api.GetAsyncKeyState(v) & 0x8000 for v in modifiers):
+        raise native.Blocked("Foreground or keyboard is in use. Win+Z skipped.")
+    send_keys("{VK_LWIN down}z{VK_LWIN up}", vk_packet=False)
+    time.sleep(1)
+    # Record only aggregate observations. A separate shell surface alone does
+    # not establish that layout selection/resize/restore is supported.
+    ui.record["snap"] = {
+        "windows_build": sys.getwindowsversion().build,
+        "maximize_box": bool(style & win32con.WS_MAXIMIZEBOX),
+        "size_box": bool(style & win32con.WS_THICKFRAME),
+        "win_z_sent": True,
+        "app_kept_foreground": win32gui.GetForegroundWindow() == hwnd,
+        "new_visible_window_count": len(visible_windows() - before),
+        "geometry_unchanged": win32gui.GetWindowRect(hwnd) == initial,
+        "native_zone_selected": False,
+    }
+    ui.window.set_focus()
+
+
+def observe(archive, expected, output, draft_close, capture_home=False, check_snap=False):
     report = {"diagnostic_only": True, "acceptance_pass": False, "status": "BLOCKED",
               "draft_close": draft_close}
     run = Path(tempfile.mkdtemp(prefix="tray-probe-", dir=output))
@@ -69,6 +118,8 @@ def observe(archive, expected, output, draft_close, capture_home=False):
         ui.ready()
         if capture_home:
             capture_workspaces(ui, run)
+        if check_snap:
+            probe_snap(ui)
         ui.notification_area_diagnostic("before_lookup")
         menu = ui.open_tray_menu()
         report["tray_icon_observed"] = True
@@ -140,10 +191,12 @@ if __name__ == "__main__":
     parser.add_argument("--draft-close", choices=("exit", "tray"))
     parser.add_argument("--capture-home", action="store_true",
                         help="Save both app views locally. Images can contain local plan names.")
+    parser.add_argument("--check-snap", action="store_true",
+                        help="Observe Win+Z on the foreground test instance without applying a layout.")
     args = parser.parse_args()
     output = args.output_dir.resolve()
     if output.is_relative_to(desktop.ROOT) or desktop.ROOT.is_relative_to(output):
         parser.error("Use a separate evidence directory outside the repository.")
     output.mkdir(parents=True, exist_ok=True)
     sys.exit(observe(args.zip.resolve(strict=True), args.expected_sha256, output, args.draft_close,
-                     args.capture_home))
+                     args.capture_home, args.check_snap))
