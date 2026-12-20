@@ -21,6 +21,43 @@ from resource_soak import Journal, ResourceAPI, ResourceSampler
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def wait_for_measurement_state(predicate, message):
+    deadline = time.monotonic() + 20
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise RuntimeError(message)
+        time.sleep(.1)
+
+
+def prepare_measurement_mode(window, mode, dual, transitions, counts):
+    def state():
+        return transitions[-1][1]
+
+    if state() == "tray":
+        window.show()
+    if state() != "visible":
+        window.restore()
+    wait_for_measurement_state(lambda: state() == "visible",
+                               "The window was not visible before " + mode)
+
+    # Each hidden mode must follow independently observed, visible sampling.
+    # In the combined run the tray case follows the minimized case.
+    if mode in ("monitor", "minimized", "tray"):
+        if dual:
+            window.evaluate_js("document.querySelector('#mode-pro').click()")
+        initial_samples = counts["samples"]
+        wait_for_measurement_state(lambda: counts["samples"] > initial_samples,
+                                   "The professional monitor was not sampling before " + mode)
+
+    if mode == "minimized":
+        window.minimize()
+    elif mode == "tray":
+        window.hide()
+    if mode in ("minimized", "tray"):
+        wait_for_measurement_state(lambda: state() == mode,
+                                   "The window did not reach the requested " + mode + " state")
+
+
 def run_window(args):
     sys.path.insert(0, str(args.source / "src"))
     import webview
@@ -95,27 +132,10 @@ def run_window(args):
             modes = ["normal", "monitor"] if dual else ["monitor"]
             if dual and args.modes and "cycles" in args.modes:
                 modes.append("cycles")
-            hidden = False
             for mode in modes + ["minimized", "tray"]:
                 if args.modes and mode not in args.modes:
                     continue
-                # An isolated minimize/tray retest must start with the monitor
-                # running. Hiding an already idle normal view proves nothing.
-                if mode in ("monitor", "minimized", "tray") and not hidden:
-                    if dual:
-                        window.evaluate_js("document.querySelector('#mode-pro').click()")
-                    deadline = time.monotonic() + 20
-                    initial_samples = counts["samples"]
-                    while counts["samples"] == initial_samples:
-                        if time.monotonic() >= deadline:
-                            raise RuntimeError("The professional monitor was not sampling before " + mode)
-                        time.sleep(.1)
-                if mode == "minimized":
-                    window.minimize()
-                    hidden = True
-                elif mode == "tray":
-                    window.hide()
-                    hidden = True
+                prepare_measurement_mode(window, mode, dual, transitions, counts)
                 time.sleep(args.warmup)
                 before = native.power_state()
                 start = time.monotonic()
