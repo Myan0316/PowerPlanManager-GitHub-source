@@ -13,7 +13,32 @@ import desktop_acceptance as desktop
 import native_ci as native
 
 
-def observe(archive, expected, output, draft_close):
+def capture_workspaces(ui, run):
+    """Optional evidence. Capture this process' own window only, never the desktop."""
+    from PIL import ImageGrab
+
+    def save(name):
+        ui.control("刷新", "Button", timeout=30)
+        if not ui.hwnd or ui.hwnd not in {
+                hwnd for hwnd, _ in ui.win.windows(ui.child.sample(), ui.title)}:
+            raise native.Blocked("The expected application window is unavailable.")
+        image = ImageGrab.grab(window=ui.hwnd)
+        if max(high - low for low, high in image.getextrema()) < 8:
+            raise native.Blocked("The application window image is blank.")
+        image.save(run / (name + ".png"))
+
+    save("professional")
+    ui.click("普通模式")
+    ui.control("清凉静音", "Button", prefix=True)
+    ui.click("刷新")
+    ui.control("清凉静音", "Button", prefix=True, timeout=30)
+    save("normal")
+    ui.click("专业模式")
+    ui.control("高级设置", "Button")
+    ui.record["workspace_images"] = ["professional.png", "normal.png"]
+
+
+def observe(archive, expected, output, draft_close, capture_home=False):
     report = {"diagnostic_only": True, "acceptance_pass": False, "status": "BLOCKED",
               "draft_close": draft_close}
     run = Path(tempfile.mkdtemp(prefix="tray-probe-", dir=output))
@@ -42,6 +67,8 @@ def observe(archive, expected, output, draft_close):
         report["instance"] = child.record
         ui = desktop.DesktopUI(win, child, exe, TITLE, report, run)
         ui.ready()
+        if capture_home:
+            capture_workspaces(ui, run)
         ui.notification_area_diagnostic("before_lookup")
         menu = ui.open_tray_menu()
         report["tray_icon_observed"] = True
@@ -111,9 +138,12 @@ if __name__ == "__main__":
     parser.add_argument("--expected-sha256", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--draft-close", choices=("exit", "tray"))
+    parser.add_argument("--capture-home", action="store_true",
+                        help="Save both app views locally. Images can contain local plan names.")
     args = parser.parse_args()
     output = args.output_dir.resolve()
     if output.is_relative_to(desktop.ROOT) or desktop.ROOT.is_relative_to(output):
         parser.error("Use a separate evidence directory outside the repository.")
     output.mkdir(parents=True, exist_ok=True)
-    sys.exit(observe(args.zip.resolve(strict=True), args.expected_sha256, output, args.draft_close))
+    sys.exit(observe(args.zip.resolve(strict=True), args.expected_sha256, output, args.draft_close,
+                     args.capture_home))

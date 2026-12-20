@@ -4,6 +4,32 @@
 
 PR #2 已阶段性合并，合并本身没有关闭任何实机验收项。后续候选分别留存证据。脚本不会合并分支、创建标签或发布 Release，也不会把尚未执行的用例记为通过。
 
+### 双模式界面的开发回归
+
+以下命令适用于普通权限的交互式 Windows 桌面。先按 [README](../README.md) 准备 `$python`、Chrome 和 Playwright 的 `NODE_PATH`。在仓库外新建证据目录。只读检查期间请关闭其他本应用实例，保持屏幕、供电、计划和负载稳定。
+
+```powershell
+$ui = Join-Path $env:LOCALAPPDATA ('PowerPlanManager-dev/ui-' + [guid]::NewGuid().ToString('N'))
+$env:PPM_BROWSER_OUTPUT = Join-Path $ui 'browser'
+node tests/web/workspace-flow.cjs
+& $python -X utf8 tests/web/native_scenario.py --output-dir "$ui/scenario"
+& $python -X utf8 tests/windows/ui_workspace.py --output-dir "$ui/placement"
+```
+
+- **交互与排版**　`workspace.json` 和截图来自 Chrome 测试接口。检查按下后移出取消、连续预览、键盘返回、减少动效、高对比度、跨模式草稿和分批保存。布局记录区分支持与拒绝的尺寸。相同尺寸的分区在浏览器中共测一次。浏览器像素密度和 WebView2 页面缩放都不能替代 Windows 显示缩放实测。
+- **联调**　`native-scenario.json` 来自隐藏的 WebView2、桌面桥接和业务代码。Windows 电源操作、硬件、进程列表和时钟使用测试替身。核对取消零写入、创建与复用、只改接电一侧、提前恢复、冷却重入、手动接管和暂停。
+- **真实窗口**　`placement-*/first.json` 和 `restart.json` 记录实际工作区、DPI、窗口边框、可见按钮和重启记忆。两种模式测试三档尺寸和 11 个内置分区。因可用区域过小而拒绝的分区单列。此脚本仅预览本机方案，不会确认应用。物理拔屏、异 DPI 跨屏、系统原生贴靠需另测。Windows 11 还应按 [微软窗口指南](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/ui/apply-snap-layout-menu) 分别记录最大化按钮和 Win + Z 的表现。
+
+对比资源时将 `$baseline` 指向可信的旧版源码根目录。下列测量各自启动独立的进程树，逐条执行并核对退出码。请勿与其他桌面验收并行。
+
+```powershell
+& $python -X utf8 tests/windows/ui_resources.py --source $baseline --output-dir "$ui/before"
+& $python -X utf8 tests/windows/ui_resources.py --output-dir "$ui/after"
+& $python -X utf8 tests/windows/ui_resources.py --rule off --modes cycles --output-dir "$ui/cycles"
+```
+
+默认在关闭、开启自动切换两种条件下分别预热 60 秒、记录 300 秒，输出 `ui-resources.json`。旧版若没有普通首页，只记录原有监控页、最小化和托盘。新版本另测普通首页。启用时使用不会命中的测试进程名，真实枚举进程并阻止计划写入。核对 `stable`、硬件采样次数、进程扫描次数、CPU、GPU、私有字节、句柄和线程。剔除电源状态变化的时段。额外的 `cycles` 用于观察反复切换后的增长趋势。以上结果仅覆盖对应源码，便携包、长稳、真实授权与用户试用需单独留证。
+
 ### 普通桌面的只读托盘对照
 
 若控制器不能导出计划备份或托管桌面找不到图标，可先在普通交互桌面对照同一便携包。使用已安装 pywinauto 和 Pillow 的 Python 3.11，关闭其他本应用实例，设置 `$zip`、可信的 `$expectedSha256` 和仓库外的 `$evidence`。运行期间不要操作鼠标键盘。
@@ -13,6 +39,8 @@ python -X utf8 tests/windows/packaged_tray_probe.py --zip $zip --expected-sha256
 ```
 
 将 `tray` 改为 `exit` 可检查关闭即退出。省略 `--draft-close` 只检查图标、菜单和正常关闭。脚本在隔离配置中操作，保持自动切换关闭，不保存电源参数。每次生成独立的 `tray-probe-*/packaged-tray.json`。OBSERVED 仅表示观测到所选行为，不计入 P0-04 的 20 轮。报告含本机诊断信息，分享前脱敏。
+
+需要核对双模式首页时，可在支持按窗口截图的 Pillow 环境中加 `--capture-home`。脚本只截取本次启动的应用窗口，保存 `normal.png`、`professional.png`。截图可能包含计划名和设备信息，请仅在本地核对。另用 `tests/windows/package_check.py` 运行此包的只读启动测试。该测试在首次加载和刷新后，将前端呈现的名称、GUID、活动标记与 Windows 重新枚举的结果逐项核对，并记录列表摘要。在同一设备记录 `powercfg /list` 和 `powercfg /getactivescheme`，将 ZIP 散列、截图和命令结果一并留存。
 
 ## 1. 本机自动部分：一次启动
 

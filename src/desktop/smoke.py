@@ -1,12 +1,22 @@
 """Opt-in read-only native startup check for the packaged executable."""
+import hashlib
+import json
 import os
 from pathlib import Path
 import threading
 import time
 from desktop.startup import diagnose, save_report
 
+
+def _identity(rows):
+    """Compare rendered names and IDs without exporting a user's plan list."""
+    data = json.dumps(sorted(rows), ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(data.encode("ascii")).hexdigest()
+
+
 def run(output):
     import webview
+    from core import power_plans
     from desktop.window import create_main_window
     from core.version import TITLE
     result=diagnose()
@@ -20,26 +30,39 @@ def run(output):
     def wait_for_plans():
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
-            count = window.evaluate_js("""
-                document.querySelector('#plans').dataset.status === 'ready' &&
-                document.querySelector('#source').textContent === '本机' &&
-                document.querySelector('#plans').children.length
+            view = window.evaluate_js("""
+                (() => {
+                    const list = document.querySelector('#plans');
+                    if (list?.dataset.status !== 'ready' || document.querySelector('#source').textContent !== '本机'
+                            || busy || !list.children.length) return null;
+                    return {
+                        active: document.querySelector('#active-plan').textContent,
+                        rows: Array.from(list.children, (button, i) =>
+                            [plans[i].id, button.firstChild.textContent, !!button.querySelector('small')])
+                    };
+                })()
             """)
-            if count:
-                return count
+            if view:
+                expected = power_plans.list_plans()
+                rows = [[p["id"], p["name"], p["active"]] for p in expected]
+                if (_identity(view["rows"]) != _identity(rows)
+                        or view["active"] != next(p["name"] for p in expected if p["active"])):
+                    raise RuntimeError("The rendered list or active plan differs from Windows.")
+                return len(rows), _identity(rows)
             time.sleep(.1)
         message = window.evaluate_js("document.querySelector('#message').textContent")
         raise RuntimeError(message or "Python bridge did not return a verified plan list")
 
     def verify():
         try:
-            count = wait_for_plans()
+            count, first = wait_for_plans()
             window.evaluate_js("document.querySelector('#refresh').click()")
-            refreshed_count = wait_for_plans()
+            refreshed_count, refreshed = wait_for_plans()
             result['native']={'renderer':webview.guilib.renderer,'dpi':int(window.native.DeviceDpi),
                               'title':window.evaluate_js("document.querySelector('#name').textContent"),
                               'window_title':str(window.native.Text),
-                              'plan_count':count,'refreshed_plan_count':refreshed_count}
+                              'plan_count':count,'refreshed_plan_count':refreshed_count,
+                              'verified_plan_list_sha256':first,'refreshed_plan_list_sha256':refreshed}
             if result['native']['window_title'] != TITLE:
                 raise RuntimeError('Native window title/version mismatch')
         except Exception as error: result.update(passed=False,error=str(error))

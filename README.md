@@ -2,12 +2,16 @@
 
 面向 Windows 的中文桌面电源计划管理工具，支持直观管理电源方案、编辑接通电源 / 使用电池（AC/DC）高级参数，以及安全备份与恢复配置。
 
+本分支包含尚在验证的双模式界面。首次启动进入普通模式，点击场景只会打开预览。需要修改具体参数时，在顶部切换到专业模式。两个模式共用本机计划、同一条自动切换规则和本次运行中的草稿。已发布版本的界面可能不同。
+
 ## 主要功能
 
+- **普通模式**可预览清凉静音、满血高性能、夜间挂机和离电长续航。确认时核对本机支持情况和已有副本，应用后可恢复上一个计划。
+- **专业模式**区分当前启用和正在查看的计划，支持调整参数、监控、计划管理和恢复。窗口有三档固定尺寸和按屏幕工作区排列的 11 种内置分区。
 - **从预设创建**：选择四种场景之一，在创建独立副本前调整 AC/DC 参数，可选择是否立即启用。
 - **计划对比与待机体检**：比较两份计划，筛选差异和单侧设置，查看睡眠状态、上次唤醒和阻止睡眠的活动。
 - **硬件状态**：在前台查看当前设备可提供的 CPU、GPU、供电和电池数据。
-- **自动切换与托盘**：从通知区切换计划，按应用进程启用目标计划，并在全部退出后延迟回切。自动切换默认关闭。
+- **自动切换与托盘**支持仅检查匹配、按进程名切换、全部退出后冷却恢复、手动接管和跳过本轮。默认关闭，开启后可在两种模式或托盘暂停。
 - **电源计划管理**：查看并切换启用计划，支持复制、重命名、删除，以及 `.pow` 文件导出、导入与从备份恢复为新计划。
 - **高级参数编辑**：按分类与关键字搜索电源设置，独立保留 AC/DC 多项修改草稿；保存前预览变更、自动备份并读回核对。
 - **隐藏项与按需提权**：支持查看、解除与恢复 Windows 隐藏电源设置属性；主程序以普通权限运行，仅在实际写入需要授权时按需请求同账户 Windows UAC。
@@ -49,7 +53,7 @@ if ($LASTEXITCODE -ne 0) { throw '环境预检未通过' }
 & $python src/main.py
 ```
 
-若仅需预览前端界面交互，也可直接在浏览器打开 `src/web/index.html` 查看模拟数据页面。
+直接用浏览器打开 `src/web/index.html` 不能读取 Windows 计划。查看模拟场景和截图可运行下方 Chrome 回归。模拟接口只由测试注入。
 
 ### 测试与打包
 
@@ -64,6 +68,11 @@ node tests/web/monitor-lifecycle.test.mjs
 npm install --prefix "$devRoot/layout" --no-save --ignore-scripts playwright@1.66.0
 $env:NODE_PATH = Join-Path $devRoot 'layout/node_modules'
 node tests/web/browser-layout.cjs
+$env:PPM_BROWSER_OUTPUT = Join-Path $devRoot 'evidence/workspace'
+node tests/web/workspace-flow.cjs
+
+# WebView2 与真实业务逻辑联调，Windows 电源与进程操作使用内存模拟
+& $python -X utf8 tests/web/native_scenario.py --output-dir "$devRoot/evidence/scenario"
 
 # 构建便携包（自动执行测试门禁，产物默认输出至 $devRoot/build/dist/）
 & $python -m pip install -r requirements-build.txt

@@ -196,7 +196,7 @@ def exercise(report, stack):
                 window.destroy()
 
     try:
-        webview.start(run, gui="edgechromium")
+        webview.start(run, gui="edgechromium", storage_path=os.environ["WEBVIEW2_USER_DATA_FOLDER"])
     finally:
         api._shutdown()
 
