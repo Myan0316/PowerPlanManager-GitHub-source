@@ -13,19 +13,67 @@ import desktop_acceptance as desktop
 import native_ci as native
 
 
+def render_window(hwnd):
+    """Ask the target HWND to render its contents, including WebView2."""
+    import ctypes
+    from ctypes import wintypes
+    import struct
+    import win32gui
+    from PIL import Image
+
+    render = ctypes.WinDLL("user32").PrintWindow
+    render.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+    render.restype = wintypes.BOOL
+    read = ctypes.WinDLL("gdi32").GetDIBits
+    read.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
+                     ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
+    read.restype = ctypes.c_int
+    x, y, right, bottom = win32gui.GetWindowRect(hwnd)
+    width, height = right - x, bottom - y
+    if width <= 0 or height <= 0 or width * height > 32_000_000:
+        raise native.Blocked("Unexpected window size.")
+    handle = win32gui.GetWindowDC(hwnd)
+    surface = bitmap = None
+    try:
+        surface = win32gui.CreateCompatibleDC(handle)
+        bitmap = win32gui.CreateCompatibleBitmap(handle, width, height)
+        previous = win32gui.SelectObject(surface, bitmap)
+        try:
+            if not render(int(hwnd), int(surface), 2):  # PW_RENDERFULLCONTENT
+                raise native.Blocked("Windows could not render the test window.")
+        finally:
+            win32gui.SelectObject(surface, previous)
+        data = ctypes.create_string_buffer(width * height * 4)
+        info = ctypes.create_string_buffer(struct.pack(
+            "<IiiHHIIiiII", 40, width, -height, 1, 32, 0, len(data), 0, 0, 0, 0))
+        if read(int(surface), int(bitmap), 0, height, data, info, 0) != height:
+            raise native.Blocked("Could not read the rendered test window.")
+        return Image.frombytes("RGB", (width, height), data.raw, "raw", "BGRX")
+    finally:
+        if bitmap is not None:
+            win32gui.DeleteObject(bitmap)
+        if surface is not None:
+            win32gui.DeleteDC(surface)
+        win32gui.ReleaseDC(hwnd, handle)
+
+
 def capture_workspaces(ui, run):
     """Optional evidence. Capture this process' own window only, never the desktop."""
-    from PIL import ImageGrab
 
     def save(name):
         ui.control("刷新", "Button", timeout=30)
-        if not ui.hwnd or ui.hwnd not in {
-                hwnd for hwnd, _ in ui.win.windows(ui.child.sample(), ui.title)}:
-            raise native.Blocked("The expected application window is unavailable.")
-        image = ImageGrab.grab(window=ui.hwnd)
-        if max(high - low for low, high in image.getextrema()) < 8:
-            raise native.Blocked("The application window image is blank.")
-        image.save(run / (name + ".png"))
+        for _ in range(3):
+            time.sleep(.35)
+            if not ui.hwnd or ui.hwnd not in {
+                    hwnd for hwnd, _ in ui.win.windows(ui.child.sample(), ui.title)}:
+                raise native.Blocked("The expected application window is unavailable.")
+            image = render_window(ui.hwnd)
+            # A nonblank title bar alone does not establish a rendered page.
+            page = image.crop((15, 55, image.width - 15, image.height - 15))
+            if max(high - low for low, high in page.getextrema()) >= 32:
+                image.save(run / (name + ".png"))
+                return
+        raise native.Blocked("The application window image is blank.")
 
     save("professional")
     ui.click("普通模式")
@@ -157,6 +205,15 @@ def observe(archive, expected, output, draft_close, capture_home=False, check_sn
     except Exception as error:
         report.update(status="BLOCKED" if isinstance(error, native.Blocked) else "FAILED",
                       error_type=type(error).__name__, error=str(error))
+        if ui and child and not child.exited() and ui.window is not None:
+            try:
+                report["visible_markers"] = [label for label in (
+                    "已有操作正在进行", "正在处理", "创建独立计划", "请先完成当前操作",
+                    "无法确认", "请刷新", "手动填写", "未保存的设置", "使用精确秒数")
+                    if ui.text_present(label)]
+                report["controls"] = ui.diagnostic_tree()
+            except Exception as diagnostic:
+                report["diagnostic_error_type"] = type(diagnostic).__name__
     finally:
         try:
             if child:

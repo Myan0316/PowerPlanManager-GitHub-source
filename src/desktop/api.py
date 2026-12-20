@@ -336,9 +336,13 @@ class PlanApi:
             return {"status": "ready", "plans": plans, "message": ""}
 
     def active_plan(self):
-        """One read on returning from another app. Never clear a write guard."""
-        with self._exclusive():
-            return power_plans.get_active_plan_id()
+        """Best-effort focus hint, never a write precondition or reconciliation."""
+        # Focusing WebView2 often immediately precedes a tray command or click.
+        # This read does not change shared state. Do not let it seize the
+        # foreground lock and reject the user's subsequent command.
+        if self._closing or self._unknown_state or self._lock.locked():
+            return None
+        return power_plans.get_active_plan_id()
 
     def mark_draft(self, pending):
         webview.windows[0].confirm_close = bool(pending)

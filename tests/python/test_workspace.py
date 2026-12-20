@@ -102,6 +102,22 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn("private", str(state))
         self.assertEqual(app_settings.defaults(), state["settings"])
 
+    def test_focus_probe_does_not_block_refresh_or_a_tray_panel(self):
+        def read():
+            self.assertEqual("ready", self.api.plan_overview()["status"])
+            with patch("desktop.api.execute", return_value={"value": []}):
+                self.assertEqual([], self.api.operation("presets", {})["value"])
+            return A
+
+        with patch.object(power_plans, "get_active_plan_id", side_effect=read) as probe:
+            self.assertEqual(A, self.api.active_plan())
+            with self.api._exclusive():
+                self.assertIsNone(self.api.active_plan())
+            self.api._mark_unknown({"kind": "active"})
+            self.assertIsNone(self.api.active_plan())
+            self.assertTrue(self.api.home_status()["unknown"])
+            probe.assert_called_once()
+
     def test_failed_scan_is_not_an_exit_or_a_success(self):
         self.begin()
         self.running.clear()

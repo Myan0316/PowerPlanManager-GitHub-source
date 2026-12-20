@@ -18,6 +18,7 @@ window.workspace = (() => {
   let monitorPane = false;
   let visibleRefresh = false;
   let pendingTool;
+  let checkingFocus = false;
 
   function mode(value, persist = true) {
     if (working || (persist && busy)) return;
@@ -402,14 +403,17 @@ window.workspace = (() => {
   }
 
   async function checkOnReturn() {
-    if (!api?.active_plan || busy || working || !active() || home.unknown ||
+    if (!api?.active_plan || checkingFocus || busy || working || !active() || home.unknown ||
         el("panel").open || document.hidden || window.desktopVisible === false) return;
+    checkingFocus = true;
     const previous = active().id;
     try {
       const now = await api.active_plan();
-      if (now !== previous && previous === active()?.id) needRefresh();
+      if (now && now !== previous && previous === active()?.id) needRefresh();
     } catch {
       if (!working && !busy && !scenario) needRefresh();
+    } finally {
+      checkingFocus = false;
     }
   }
 

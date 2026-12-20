@@ -63,6 +63,7 @@ def run_window(args):
         Processes=["ppm-ui-benchmark-absent.exe"])
     window = create_main_window(api=api)
     results = []
+    transitions = []
 
     def observe():
         try:
@@ -73,23 +74,53 @@ def run_window(args):
                 if time.monotonic() >= deadline:
                     raise RuntimeError("Failed to read the verified plan list")
                 time.sleep(.2)
+            from System import Action
+            from System.Windows.Forms import FormWindowState
+
+            def record_visibility(*_):
+                form = window.native
+                state = ("tray" if not form.Visible else "minimized"
+                         if form.WindowState == FormWindowState.Minimized else "visible")
+                if not transitions or transitions[-1][1] != state:
+                    transitions.append((time.monotonic(), state))
+
+            def track():
+                form = window.native
+                form.VisibleChanged += record_visibility
+                form.Resize += record_visibility
+                record_visibility()
+
+            window.native.Invoke(Action(track))
             dual = window.evaluate_js("!!document.querySelector('#mode-pro')")
             modes = ["normal", "monitor"] if dual else ["monitor"]
             if dual and args.modes and "cycles" in args.modes:
                 modes.append("cycles")
+            hidden = False
             for mode in modes + ["minimized", "tray"]:
                 if args.modes and mode not in args.modes:
                     continue
-                if mode == "monitor" and dual:
-                    window.evaluate_js("document.querySelector('#mode-pro').click()")
-                elif mode == "minimized":
+                # An isolated minimize/tray retest must start with the monitor
+                # running. Hiding an already idle normal view proves nothing.
+                if mode in ("monitor", "minimized", "tray") and not hidden:
+                    if dual:
+                        window.evaluate_js("document.querySelector('#mode-pro').click()")
+                    deadline = time.monotonic() + 20
+                    initial_samples = counts["samples"]
+                    while counts["samples"] == initial_samples:
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("The professional monitor was not sampling before " + mode)
+                        time.sleep(.1)
+                if mode == "minimized":
                     window.minimize()
+                    hidden = True
                 elif mode == "tray":
                     window.hide()
+                    hidden = True
                 time.sleep(args.warmup)
                 before = native.power_state()
                 start = time.monotonic()
                 initial = counts.copy()
+                initial_transition = len(transitions) - 1
                 (directory / (mode + ".start")).touch()
                 cycles = 0
                 if mode == "cycles":
@@ -100,7 +131,12 @@ def run_window(args):
                         cycles += 1
                 time.sleep(max(0, args.duration - (time.monotonic() - start)))
                 changes = {key: counts[key] - initial[key] for key in counts}
-                result = dict(mode=mode, auto=args.auto, seconds=time.monotonic() - start, **changes)
+                states = [{"seconds": round(max(0, timestamp - start), 3), "state": state}
+                          for timestamp, state in transitions[initial_transition:]]
+                expected = mode if mode in ("minimized", "tray") else "visible"
+                result = dict(mode=mode, auto=args.auto, seconds=time.monotonic() - start,
+                              visibility=states, visibility_stable=all(s["state"] == expected for s in states),
+                              **changes)
                 if cycles:
                     result["cycles"] = cycles
                 result["before"] = before
@@ -152,7 +188,7 @@ def measure(args, auto):
     try:
         counters = Counters()
         sampler = ResourceSampler(ResourceAPI(), child, journal)
-        deadline = time.monotonic() + 4 * (args.warmup + args.duration) + 120
+        deadline = time.monotonic() + 5 * (args.warmup + args.duration) + 120
         readings = {}
         interval = min(10, args.duration / 5)
         while not child.exited():
@@ -170,7 +206,8 @@ def measure(args, auto):
                 if not record["complete"]:
                     raise RuntimeError("Incomplete process counters. See measurements.jsonl")
                 pids = {item["pid"] for item in record["processes"]}
-                rows.append(dict(record["job"], time=now, gpu=gpu_peak(counters, pids)))
+                webviews = sum(item["image"].lower() == "msedgewebview2.exe" for item in record["processes"])
+                rows.append(dict(record["job"], time=now, gpu=gpu_peak(counters, pids), webviews=webviews))
             time.sleep(.25)
         if child.wait(2) or not child.clean_naturally():
             raise RuntimeError("The application did not exit cleanly.")
@@ -187,6 +224,7 @@ def measure(args, auto):
                 result[key] = ({"mean": statistics.mean(values), "min": min(values), "max": max(values),
                                 "first": values[0], "last": values[-1]} if values else None)
             result["observations"] = len(rows)
+            result["minimum_webview_processes"] = min(row["webviews"] for row in rows)
             print(result["mode"], "auto", auto, "stable", result["stable"],
                   "samples", result["samples"], "scans", result["scans"], flush=True)
         return results
@@ -226,6 +264,8 @@ def main():
     for result in results:
         if not result["stable"] or result["before"] != results[0]["before"]:
             raise RuntimeError("Power state changed. Remeasure affected modes; do not compare unlike states.")
+        if not result["visibility_stable"] or not result["minimum_webview_processes"]:
+            raise RuntimeError("Window visibility or WebView2 changed. Remeasure the affected state.")
         if bool(result["samples"]) != (result["mode"] in ("monitor", "cycles")):
             raise RuntimeError("Unexpected hardware sampling state.")
         if bool(result["scans"]) != result["auto"]:

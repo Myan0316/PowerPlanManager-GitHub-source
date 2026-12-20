@@ -123,6 +123,18 @@ def launch(directory, second):
             else:
                 frame = verify("first", "Standard")
                 assert frame["view"]["mode"] == "normal"
+                # The native focus hint must not consume the operation lock
+                # needed by the refresh button or a menu command on return.
+                for action in ("el('refresh').click()", "desktopEvent({type:'open',tool:'preset'})"):
+                    js("window.dispatchEvent(new Event('focus')); " + action + "; void 0")
+                    wait("!working && !busy")
+                    assert js("planStatus==='ready' && !el('verify').getClientRects().length")
+                assert js("""Array.from(el('panel-body').querySelectorAll('button')).some(
+                    b=>b.textContent==='创建独立计划' && !b.disabled && b.getClientRects().length)"""), js(
+                        "el('panel-message').textContent")
+                js("el('close-panel').click()")
+                wait("!el('panel').open")
+                report["focusRefreshAndPreset"] = True
                 for key in ("quiet", "performance", "overnight", "battery"):
                     js(f"document.querySelector('[data-preset={key}]').click()")
                     wait("!el('preview-impact').textContent.includes('正在核对')")
