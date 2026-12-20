@@ -112,9 +112,10 @@ class Tray:
         self._add("显示主窗口", self._show)
         self.menu.Items.Add(ToolStripSeparator())
         try:
+            self.api._require_known_state()
             available = power_plans.list_plans()
         except Exception:
-            self._add("无法读取计划，请打开主窗口刷新")
+            self._add("计划状态未确认，请打开主窗口刷新")
         else:
             for plan in available:
                 def activate(identifier=plan["id"]):

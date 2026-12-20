@@ -18,9 +18,14 @@ from desktop.tray import Tray
 
 A, B = support.PLAN_A, support.PLAN_B
 C = "33333333-3333-4333-8333-333333333333"
+VERIFIED_PLANS = [{"id": A, "active": True}, {"id": B, "active": False}]
 
 
 class UnprivilegedResultTests(unittest.TestCase):
+    def setUp(self):
+        self.inventory = self.enterContext(
+            patch.object(power_plans, "list_plans", return_value=VERIFIED_PLANS))
+
     def test_success_reads_back_without_elevation(self):
         with patch.object(system, "powercfg") as command, \
                 patch.object(power_plans, "get_active_plan_id", return_value=B), \
@@ -58,6 +63,18 @@ class UnprivilegedResultTests(unittest.TestCase):
                     activate_unprivileged(B)
                 self.assertFalse(caught.exception.unconfirmed)
                 elevate.assert_not_called()
+
+    def test_incomplete_or_stale_preflight_blocks_setactive(self):
+        with patch.object(system, "powercfg") as command:
+            with self.assertRaisesRegex(AutoSwitchDenied, "当前启用的计划已改变"):
+                activate_unprivileged(B, expected_active=C)
+            with self.assertRaisesRegex(AutoSwitchDenied, "目标计划已不存在"):
+                activate_unprivileged(C, expected_active=A)
+            self.inventory.side_effect = power_plans.PlanListError([B + "：名称无效"],
+                                                                  VERIFIED_PLANS[:1])
+            with self.assertRaisesRegex(power_plans.PlanListError, B):
+                activate_unprivileged(B, expected_active=A)
+            command.assert_not_called()
 
 
 class DesktopLifecycleTests(unittest.TestCase):
@@ -133,7 +150,8 @@ class DesktopLifecycleTests(unittest.TestCase):
 
     def test_unknown_background_result_blocks_frontend_until_reconciled(self):
         self.switch._get_active = lambda: power_plans.get_active_plan_id()
-        with patch.object(system, "powercfg"), patch.object(
+        with patch.object(power_plans, "list_plans", return_value=VERIFIED_PLANS), \
+                patch.object(system, "powercfg"), patch.object(
                 power_plans, "get_active_plan_id", side_effect=[A, ValueError("unreadable")]):
             self.switch.tick()
         self.assertTrue(self.switch.status()["paused"])
@@ -145,8 +163,9 @@ class DesktopLifecycleTests(unittest.TestCase):
 
     def test_explicit_background_denial_does_not_freeze_frontend(self):
         self.switch._get_active = lambda: A
-        with patch.object(system, "powercfg", side_effect=system.PowerCfgError(
-                "denied", access_denied=True)):
+        with patch.object(power_plans, "list_plans", return_value=VERIFIED_PLANS), \
+                patch.object(system, "powercfg", side_effect=system.PowerCfgError(
+                    "denied", access_denied=True)):
             self.switch.tick()
         self.assertTrue(self.switch.status()["paused"])
         self.assertFalse(self.api._unknown_state)

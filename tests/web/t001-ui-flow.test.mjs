@@ -40,6 +40,7 @@ function buildFixture(document) {
     make(document, "nav", {id: "plans", attrs: {"aria-label": "电源计划"}}),
     make(document, "div", {className: "tools"}, [tool("files", "备份与恢复"), tool("appearance", "外观")])
   ]);
+  section.append(make(document, "p", {id: "auto-message", attrs: {role: "status"}}));
   const article = make(document, "article", {}, [
     make(document, "p", {className: "eyebrow", text: "正在查看"}),
     make(document, "h1", {id: "name", text: "正在读取…"}),
@@ -103,7 +104,15 @@ function buildFixture(document) {
       make(document, "label", {className: "check"}, [
         make(document, "input", {id: "hidden-settings", type: "checkbox"}), text("包含系统隐藏项")
       ]),
-      make(document, "p", {id: "draft-status", text: "无待保存修改"})
+      make(document, "p", {id: "draft-status", text: "无待保存修改"}),
+      make(document, "button", {id: "save-all", disabled: true})
+    ]),
+    make(document, "dialog", {id: "draft-review"}, [
+      make(document, "h2", {id: "draft-title"}),
+      make(document, "ol", {id: "draft-changes"}),
+      make(document, "button", {id: "discard-drafts"}),
+      make(document, "button", {id: "cancel-drafts"}),
+      make(document, "button", {id: "confirm-drafts"})
     ]),
     make(document, "div", {className: "editor-grid"}, [
       make(document, "nav", {id: "category-nav"}),
@@ -266,7 +275,7 @@ const api = {
           state.saveDeferred = null;
           return deferred.promise;
         }
-        if (state.failSave) throw new Error("模拟后端拒绝写入");
+        if (state.failSave || state.failAt === state.saveCalls.length) throw new Error("模拟后端拒绝写入");
         const target = allSettings.find(item =>
           item.GroupId === values.setting.GroupId && item.SettingId === values.setting.SettingId);
         if (target) {
@@ -428,6 +437,50 @@ await test("AC01 主页区分当前启用与正在查看，保留全部入口", 
   assert.match(document.getElementById("plans").children[1].textContent, /当前启用/);
 });
 
+await test("P0-05 部分可读与全量失败均可刷新恢复，期间禁止切换", async () => {
+  const get = id => document.getElementById(id);
+  const activate = api.activate;
+  const id = state.plans[1].id;
+  let resolveOverview;
+  let activations = 0;
+  api.activate = (...args) => { activations++; return activate(...args); };
+  api.plan_overview = () => new Promise(resolve => { resolveOverview = resolve; });
+  try {
+    const pending = context.update();
+    assert.match(get("message").textContent, /正在读取/);
+    assert.equal(get("active-plan").textContent, "无法确认");
+    resolveOverview({status: "partial", plans: [clone(state.plans[0])], message: id + "：名称无效"});
+    await pending;
+    assert.equal(get("plans").children.length, 1);
+    assert.equal(get("name").textContent, "平衡");
+    assert.equal(get("activate").disabled, true);
+    assert.equal(document.querySelector('[data-tool="files"]').disabled, true);
+    assert.equal(get("refresh").disabled, false);
+    get("plans").firstChild.click();
+    assert.match(get("message").textContent, /部分可读.*刷新/s);
+    assert.ok(get("message").textContent.includes(id));
+    assert.doesNotMatch(get("plans").firstChild.textContent, /当前启用/);
+    await context.desktopEvent({type: "activate", plan: id});
+    assert.equal(activations, 0);
+
+    api.plan_overview = () => ({status: "failed", plans: [], message: "系统读取失败"});
+    await context.update();
+    assert.equal(get("plans").children.length, 0);
+    assert.equal(get("name").textContent, "无法读取计划列表");
+    assert.match(get("message").textContent, /刷新.*系统读取失败/s);
+    api.plan_overview = () => ({status: "ready", plans: clone(state.plans), message: ""});
+    get("refresh").click();
+    await settle();
+    assert.equal(get("plans").children.length, 2);
+    assert.equal(get("active-plan").textContent, "高性能");
+    assert.equal(get("message").textContent, "");
+  } finally {
+    delete api.plan_overview;
+    api.activate = activate;
+    await context.update();
+  }
+});
+
 await test("PARITY 常用项缺失时隐藏，单侧可读和从不仍保留", async () => {
   const plan = state.plans.find(p => p.id === context.__t.selected);
   const original = clone(plan.timeouts);
@@ -582,8 +635,11 @@ await test("AC05/AC06 草稿跨分类、搜索、隐藏项保留；只清除已�
   assert.equal(submit.defaultPrevented, true, "取消关闭应阻止关闭");
   assert.equal(document.getElementById("panel").open, true);
   assert.equal(context.__t.draftCount, 2);
-  assert.match(state.confirmMessages.at(-1), /2 项待保存修改/);
-  assert.match(state.confirmMessages.at(-1), /取消/);
+  assert.equal(document.getElementById("draft-review").open, true);
+  assert.match(document.getElementById("draft-title").textContent, /2 项待保存修改/);
+  assert.equal(document.getElementById("discard-drafts").hidden, false);
+  document.getElementById("cancel-drafts").click();
+  assert.equal(state.saveCalls.length, 0);
 
   buttonByKey(document.getElementById("setting-list"), maxKey).click();
   state.confirmAnswer = true;
@@ -735,6 +791,87 @@ await test("BUG-026 显示、恢复后返回编辑刷新可见项和分类计数
     assert.equal(fieldInput("ac-field").value, "85");
     assert.equal(context.__t.draftCount, 1);
   }
+});
+
+await test("保存全部覆盖筛选外的草稿，预览可取消，非法值阻止整批写入", async () => {
+  await context.__t.openEditor(state.plans[0], "advanced");
+  const get = id => document.getElementById(id);
+  const before = state.saveCalls.length;
+  assert.equal(get("save-all").disabled, true);
+  buttonByKey(get("setting-list"), maxKey).click();
+  setValue(fieldInput("ac-field"), "85");
+  buttonByKey(get("setting-list"), sleepKey).click();
+  setValue(fieldInput("dc-field"), "600", "change");
+  buttonByKey(get("setting-list"), maxKey).click();
+  setValue(fieldInput("ac-field"), "101");
+  get("save-all").click();
+  assert.equal(get("confirm-drafts").disabled, true);
+  assert.match(get("draft-changes").textContent, /值无效/);
+  get("cancel-drafts").click();
+  setValue(fieldInput("ac-field"), "85");
+  setValue(get("search"), "no-such-setting");
+  assert.equal(get("save-setting").disabled, true);
+  assert.equal(get("save-all").disabled, false);
+  get("save-all").click();
+  assert.equal(get("discard-drafts").hidden, true);
+  assert.match(get("draft-changes").textContent, /最大处理器状态/);
+  assert.match(get("draft-changes").textContent, /睡眠后/);
+  get("cancel-drafts").click();
+  assert.equal(state.saveCalls.length, before);
+  assert.equal(context.__t.draftCount, 2);
+  get("save-all").click();
+  get("confirm-drafts").click();
+  await waitFor(() => !context.__t.working, "保存全部");
+  assert.equal(state.saveCalls.length, before + 2);
+  assert.equal(context.__t.draftCount, 0);
+  assert.equal(get("save-all").disabled, true);
+  assert.equal(get("panel").open, true);
+  setValue(get("search"), "");
+  buttonByKey(get("setting-list"), maxKey).click();
+  assert.equal(fieldInput("ac-field").value, "85");
+  buttonByKey(get("setting-list"), sleepKey).click();
+  assert.equal(fieldInput("dc-field").value, "600");
+});
+
+await test("关闭时保存，中途失败停在编辑器，重试仅保存剩余草稿", async () => {
+  const get = id => document.getElementById(id);
+  const before = state.saveCalls.length;
+  buttonByKey(get("setting-list"), maxKey).click();
+  setValue(fieldInput("ac-field"), "75");
+  buttonByKey(get("setting-list"), sleepKey).click();
+  setValue(fieldInput("dc-field"), "300", "change");
+  buttonByKey(get("setting-list"), settings.display.GroupId + "/" + settings.display.SettingId).click();
+  setValue(fieldInput("dc-field"), "120", "change");
+  state.failAt = before + 2;
+  get("panel").querySelector("form").dispatchEvent({type: "submit"});
+  assert.equal(get("confirm-drafts").textContent, "保存全部并关闭");
+  get("confirm-drafts").click();
+  await waitFor(() => !context.__t.working, "中途失败");
+  assert.equal(state.saveCalls.length, before + 2);
+  assert.equal(get("panel").open, true);
+  assert.equal(context.__t.draftCount, 2);
+  assert.match(get("panel-message").textContent, /睡眠后.*模拟后端拒绝写入/);
+  state.failAt = null;
+  get("panel").dispatchEvent({type: "cancel"});
+  assert.doesNotMatch(get("draft-changes").textContent, /最大处理器状态/);
+  get("confirm-drafts").click();
+  await waitFor(() => !context.__t.working, "保存并关闭");
+  assert.equal(state.saveCalls.length, before + 4);
+  assert.equal(context.__t.draftCount, 0);
+  assert.equal(get("panel").open, false);
+});
+
+await test("明确放弃修改并关闭不执行写入", async () => {
+  await context.__t.openEditor(state.plans[0], "advanced");
+  const get = id => document.getElementById(id);
+  const before = state.saveCalls.length;
+  buttonByKey(get("setting-list"), maxKey).click();
+  setValue(fieldInput("ac-field"), "65");
+  get("panel").querySelector("form").dispatchEvent({type: "submit"});
+  get("discard-drafts").click();
+  assert.equal(state.saveCalls.length, before);
+  assert.equal(context.__t.draftCount, 0);
+  assert.equal(get("panel").open, false);
 });
 
 await test("计划对比按分类和设置联合匹配，识别单侧和 AC/DC 差异", () => {

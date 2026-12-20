@@ -44,6 +44,7 @@ function buildFixture(document) {
     make(document, "input", {id: "search", type: "search"}),
     make(document, "input", {id: "hidden-settings", type: "checkbox"}),
     make(document, "p", {id: "draft-status", text: "无待保存修改"}),
+    make(document, "button", {id: "save-all", disabled: true}),
     make(document, "nav", {id: "category-nav"}),
     make(document, "p", {id: "setting-count"}),
     make(document, "div", {id: "setting-list"}),

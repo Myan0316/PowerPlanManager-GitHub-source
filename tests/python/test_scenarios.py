@@ -138,7 +138,9 @@ class SwitchTests(unittest.TestCase):
 
     def test_denial_pauses_once_without_uac(self):
         denial = system.PowerCfgError("拒绝访问", access_denied=True)
-        with patch("core.privileged.open_session") as session, patch.object(
+        verified = power_plans.list_plans()
+        with patch.object(power_plans, "list_plans", return_value=verified), \
+                patch("core.privileged.open_session") as session, patch.object(
                 power_plans, "get_active_plan_id", return_value=support.PLAN_A), patch.object(
                 system, "powercfg", side_effect=denial) as command:
             self.tick(0)

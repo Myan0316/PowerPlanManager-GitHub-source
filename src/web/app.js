@@ -3,6 +3,7 @@ let plans = [];
 let selected;
 let busy = false;
 let api;
+let planStatus = "loading";
 
 const standardPlans = {
   "381b4222-f694-41f0-9685-ff5bb260df2e": {name: "平衡", art: "balanced"},
@@ -117,61 +118,84 @@ function duration(seconds) {
 
 function render() {
   const plan = plans.find(item => item.id === selected);
-  const active = plans.find(item => item.active);
+  const active = planStatus === "ready" ? plans.find(item => item.active) : undefined;
+  const isActive = !!plan && plan.id === active?.id;
   renderArtwork(plan);
   el("active-plan").textContent = active?.name ?? "无法确认";
-  el("plans").replaceChildren(...plans.map(item => {
+  const list = el("plans");
+  list.dataset.status = planStatus;
+  list.replaceChildren(...plans.map(item => {
     const button = document.createElement("button");
     button.textContent = item.name;
     button.dataset.art = standardPlans[item.id]?.art ?? "custom";
     button.disabled = busy;
     button.setAttribute("aria-pressed", String(item.id === selected));
-    button.setAttribute("aria-label", item.name + (item.active ? "，当前启用" : "") +
+    button.setAttribute("aria-label", item.name + (item.id === active?.id ? "，当前启用" : "") +
       (item.id === selected ? "，正在查看" : ""));
-    if (item.active) {
+    if (item.id === active?.id) {
       const badge = document.createElement("small");
       badge.textContent = "当前启用";
       button.append(badge);
     }
     button.onclick = () => {
       selected = item.id;
-      el("message").textContent = "";
+      if (planStatus === "ready") el("message").textContent = "";
       render();
       el("plans").querySelector('[aria-pressed=true]').focus();
     };
     return button;
   }));
-  el("name").textContent = plan?.name ?? "等待计划列表";
+  el("name").textContent = plan?.name ?? (planStatus === "loading" ? "正在读取计划…" : "无法读取计划列表");
   el("name").dataset.long = String((plan?.name.length ?? 0) > 7);
-  el("state").dataset.active = String(!!plan?.active);
+  el("state").dataset.active = String(isActive);
   el("guid").textContent = plan?.id ?? "—";
   for (const setting of ["display", "sleep"]) {
     const values = plan?.timeouts[setting];
     el(setting + "-row").hidden = !values || (values.ac == null && values.dc == null);
     for (const source of ["ac", "dc"]) {
-      el(setting + "-" + source).textContent = plan ? duration(plan.timeouts[setting][source]) : "—";
+      el(setting + "-" + source).textContent = values ? duration(values[source]) : "—";
     }
   }
   el("state").textContent = plan
-    ? (plan.active ? "当前启用 · 正在查看" : "未启用 · 正在查看")
+    ? (isActive ? "当前启用 · 正在查看" :
+      planStatus === "ready" ? "未启用 · 正在查看" : "当前启用状态未确认 · 正在查看")
     : "—";
-  el("activate").textContent = plan?.active ? "当前已启用" : "启用此计划";
-  el("activate").disabled = busy || !plan || plan.active;
+  el("activate").textContent = isActive ? "当前已启用" : "启用此计划";
+  el("activate").disabled = busy || planStatus !== "ready" || !plan || isActive;
   el("refresh").disabled = busy || !api;
   updateTools(plan);
 }
 
 async function update(activate = false) {
-  if (busy || !api) return;
+  if (busy || !api || (activate && planStatus !== "ready")) return;
   busy = true;
+  if (!activate) planStatus = "loading";
   render();
-  el("message").textContent = activate ? "正在切换…" : "正在读取…";
+  const message = el("message");
+  message.textContent = activate ? "正在切换…" : "正在读取…";
   try {
-    plans = activate ? await api.activate(selected) : await api.list_plans();
-    if (!plans.some(p => p.id === selected)) selected = plans.find(p => p.active)?.id;
-    el("message").textContent = activate ? "已启用所选计划。" : "";
+    if (!activate && api.plan_overview) {
+      const overview = await api.plan_overview();
+      plans = overview.plans;
+      planStatus = overview.status;
+      if (planStatus === "ready") message.textContent = "";
+      else {
+        const summary = planStatus === "partial" ? "计划列表部分可读。" : "读取计划列表失败。";
+        message.textContent = summary + " 电源写入已暂停，请点击“刷新”重试。\n" + overview.message;
+      }
+    } else {
+      plans = await (activate ? api.activate(selected) : api.list_plans());
+      planStatus = "ready";
+      message.textContent = activate ? "已启用所选计划。" : "";
+    }
+    if (!plans.some(p => p.id === selected)) {
+      selected = (plans.find(p => planStatus === "ready" && p.active) ?? plans[0])?.id;
+    }
   } catch (error) {
-    el("message").textContent = (error.message || String(error)) + " 请刷新核对后重试。";
+    planStatus = activate && plans.length ? "partial" : "failed";
+    if (!activate) plans = [];
+    message.textContent = (activate ? "无法确认切换结果。" : "读取计划列表失败。") +
+      " 请点击“刷新”核对。\n" + (error.message || String(error));
   } finally {
     busy = false;
     render();

@@ -17,6 +17,15 @@ class AppearanceTests(unittest.TestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
 
+    def test_window_size_survives_theme_changes(self):
+        for size in appearance.WINDOW_SIZES:
+            appearance.save_appearance("Light", "Rose", size=size)
+            appearance.save_appearance("Dark", "Ocean")
+            self.assertEqual(appearance.read_appearance()["WindowSize"], size)
+        with self.assertRaises(ValueError):
+            appearance.save_appearance("Dark", "Ocean", size="unknown")
+        self.assertEqual(appearance.read_appearance()["WindowSize"], size)
+
     def test_default_round_trip_and_damaged_fallback(self):
         self.assertEqual(appearance.DEFAULT, appearance.read_appearance())
         appearance.save_appearance("Dark", "Ocean")

@@ -60,6 +60,19 @@ class NativePlanNameTests(unittest.TestCase):
         self.assertEqual("更长的名称", self.read_with(read))
         self.assertEqual(3, count)
 
+    def test_trailing_null_padding_preserves_spaces_and_unicode(self):
+        for expected, padding in (("  中文 🔋  ", 1), ("  中文 🔋  ", 4), ("高性能", 126)):
+            with self.subTest(padding=padding):
+                raw = (expected + "\0" * padding).encode("utf-16-le")
+
+                def read(root, scheme, subgroup, setting, buffer, size):
+                    if buffer is not None:
+                        ctypes.memmove(buffer, raw, len(raw))
+                    self.size(size).value = len(raw)
+                    return 0
+
+                self.assertEqual(expected, self.read_with(read))
+
     def test_failed_or_malformed_native_result_is_rejected(self):
         def denied(*arguments):
             return 5
@@ -75,7 +88,8 @@ class NativePlanNameTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.read_with(oversized)
 
-        for raw in ("no terminator".encode("utf-16-le"), b"\x00\xd8\x00\x00"):
+        for raw in ("no terminator".encode("utf-16-le"), b"\x00\xd8\x00\x00",
+                    "前\0后\0\0".encode("utf-16-le")):
             with self.subTest(raw=raw):
                 def malformed(root, scheme, subgroup, setting, buffer, size):
                     if buffer is not None:

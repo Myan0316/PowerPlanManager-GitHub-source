@@ -12,6 +12,7 @@
 <main>
   <aside>
     <div class="section"><h2>电源计划</h2><button id="refresh">刷新</button></div>
+    <p role="status" id="message"></p>
     <nav aria-label="电源计划" id="plans"></nav>
     <div class="tools">
       <button data-tool="preset">从预设创建</button><button data-tool="compare">计划对比</button>
@@ -39,7 +40,6 @@
       <div class="actions"><button data-tool="copy">复制为新计划</button><button data-tool="rename">重命名</button>
       <button data-tool="delete">删除计划</button><button data-tool="technical">技术详情</button></div>
     </details>
-    <p role="status" id="message"></p>
   </article>
 </main>
 <dialog id="panel"><form method="dialog" class="section"><h2 id="panel-title"></h2><button id="close-panel" value="close">关闭</button></form>
@@ -50,8 +50,19 @@
     <label class="search-field">搜索<input id="search" type="search" placeholder="名称、分类或 GUID"></label>
     <label class="check"><input id="hidden-settings" type="checkbox"> 包含系统隐藏项</label>
     <p id="draft-status" class="draft-status" role="status" aria-live="polite">无待保存修改</p>
+    <button type="button" id="save-all" class="primary" disabled>保存全部</button>
   </div>
-  <p class="muted">先选分类，再选设置；右侧只编辑当前项。切换分类、搜索或隐藏项不会丢弃草稿。</p>
+  <p class="muted">右侧可单独保存当前项。“保存全部”会列出所有分类的修改，包括筛选后看不到的项目。</p>
+  <dialog id="draft-review" aria-labelledby="draft-title">
+    <h2 id="draft-title"></h2>
+    <ol id="draft-changes" tabindex="0" aria-label="修改明细"></ol>
+    <p class="muted">逐项备份、写入并核对，可能需要分别授权。遇到错误会停止，已保存的项目仍然生效。</p>
+    <div class="actions">
+      <button type="button" id="discard-drafts">放弃修改并关闭</button>
+      <button type="button" id="cancel-drafts" autofocus>继续编辑</button>
+      <button type="button" id="confirm-drafts" class="primary">确认保存</button>
+    </div>
+  </dialog>
   <div class="editor-grid">
     <nav id="category-nav" class="category-nav" aria-label="设置分类"></nav>
     <div class="setting-pane">

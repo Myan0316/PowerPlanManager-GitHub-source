@@ -3,7 +3,9 @@ let working = false;
 let dirty = false;
 let draftCount = 0;
 let returnToEditor;
-function setDirty(value, count = value ? 1 : 0) {
+let reviewBeforeClose;
+function setDirty(value, count = value ? 1 : 0, review = null) {
+  reviewBeforeClose = value ? review : null;
   draftCount = value ? Math.max(Number(count) || 0, 1) : 0;
   if (dirty === value) return;
   dirty = value;
@@ -90,6 +92,9 @@ function installCloseHandlers() {
     if (returnToEditor) {
       e.preventDefault();
       if (!working) { returnToEditor(); returnToEditor = null; }
+    } else if (!working && reviewBeforeClose) {
+      e.preventDefault();
+      reviewBeforeClose(true);
     } else if (!allowClose()) e.preventDefault();
   }
   panel.addEventListener("cancel", close);
@@ -106,6 +111,27 @@ installCloseHandlers();
 
 function appearancePanel() {
   const body = openPanel("外观");
+  if (api.set_window_size) {
+    const field = document.createElement("div");
+    field.textContent = "窗口尺寸（下次启动沿用）";
+    const sizes = document.createElement("div");
+    sizes.className = "actions window-sizes";
+    sizes.setAttribute("role", "group");
+    sizes.setAttribute("aria-label", "窗口尺寸");
+    for (const [id, text] of [["Compact", "紧凑 800 × 560"], ["Standard", "标准 940 × 620"],
+      ["Large", "宽敞 1200 × 800"]]) {
+      const button = actionButton(text, async () => {
+        await api.set_window_size(id);
+        appearance.WindowSize = id;
+        for (const item of sizes.children) item.setAttribute("aria-pressed", String(item === button));
+        return "已保存窗口尺寸，实际大小受屏幕可用区域限制。";
+      });
+      button.setAttribute("aria-pressed", String((appearance.WindowSize || "Standard") === id));
+      sizes.append(button);
+    }
+    field.append(sizes);
+    body.append(field);
+  }
   for (const [key, label, choices] of [
     ["Mode", "明暗模式", [["System","跟随系统"],["Light","浅色"],["Dark","深色"]]],
     ["Accent", "颜色组合", Object.entries(accents).map(([id, value]) => [id, value[0]])]
@@ -187,6 +213,7 @@ function updateTools(plan) {
     const missingCommon = ["display", "sleep"].includes(action) &&
       (plan?.timeouts[action]?.ac == null && plan?.timeouts[action]?.dc == null);
     button.disabled = missingCommon || !api?.operation || busy ||
+      (planStatus !== "ready" && !["appearance", "diagnostics", "behavior"].includes(action)) ||
       (!plan && !["files","appearance","diagnostics","behavior"].includes(action))
       || (action === "compare" && plans.length < 2)
       || (action === "delete" && (plan?.active || plans.length <= 1));

@@ -384,6 +384,7 @@ window.desktopEvent = async event => {
   }
   if (event.type === "open") {
     if (working || busy) return;
+    if (event.tool === "preset" && planStatus !== "ready") return;
     if (el("panel").open) {
       if (!allowClose()) return;
       returnToEditor = null;
@@ -393,8 +394,10 @@ window.desktopEvent = async event => {
     return tool(event.tool);
   }
   if (event.type === "activate") {
-    if (working || busy) {
-      el("auto-message").textContent = "正在操作，请稍后从托盘重试。";
+    if (working || busy || planStatus !== "ready") {
+      el("auto-message").textContent = working || busy
+        ? "正在操作，请稍后从托盘重试。"
+        : "计划状态未确认，请在主窗口刷新后重试。";
       return;
     }
     selected = event.plan;
@@ -402,7 +405,11 @@ window.desktopEvent = async event => {
     return;
   }
   el("auto-message").textContent = event.message;
-  if (event.plan && !busy) {
+  if (event.unconfirmed) {
+    planStatus = "partial";
+    el("message").textContent = "自动切换结果未确认，电源写入已暂停。请点击“刷新”核对。";
+    render();
+  } else if (event.plan && !busy && planStatus === "ready") {
     if (!plans.some(plan => plan.id === event.plan)) return update();
     for (const plan of plans) plan.active = plan.id === event.plan;
     render();

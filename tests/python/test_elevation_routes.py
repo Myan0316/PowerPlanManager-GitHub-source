@@ -123,6 +123,38 @@ class PlanApiTests(unittest.TestCase):
                 self.api.plan_file("import", es.PLAN_A)
             execute.assert_not_called()
 
+    def test_only_complete_overview_can_reconcile_an_unconfirmed_write(self):
+        plan_a = {"id": es.PLAN_A, "name": "平衡", "active": True}
+        plan_b = {"id": es.PLAN_B, "name": "高性能", "active": False}
+        malformed = api_module.power_plans.PlanListError(
+            [es.PLAN_B + "：名称无效"], [plan_a])
+        self.api._mark_unknown({"kind": "active"})
+        with patch.object(api_module.power_plans, "list_plans", side_effect=malformed), \
+                patch.object(api_module.recovery, "verify") as verify:
+            overview = self.api.plan_overview()
+            self.assertEqual("partial", overview["status"])
+            self.assertEqual([dict(plan_a, active=False)], overview["plans"])
+            self.assertIn(es.PLAN_B, overview["message"])
+            self.assertIn("结果仍未确认", overview["message"])
+            verify.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "结果未确认"):
+                self.api.activate(es.PLAN_A)
+            with self.api._background_guard() as allowed:
+                self.assertFalse(allowed)
+        with patch.object(api_module.power_plans, "list_plans", return_value=[plan_a, plan_b]), \
+                patch.object(api_module.recovery, "verify", side_effect=ValueError("读回不完整")) as verify:
+            self.assertEqual("partial", self.api.plan_overview()["status"])
+            self.assertTrue(self.api._unknown_state)
+            verify.side_effect = None
+            self.assertEqual({"status": "ready", "plans": [plan_a, plan_b], "message": ""},
+                             self.api.plan_overview())
+            self.assertFalse(self.api._unknown_state)
+
+    def test_overview_reports_read_failure_without_cached_plans(self):
+        with patch.object(api_module.power_plans, "list_plans", side_effect=OSError("读取超时")):
+            self.assertEqual({"status": "failed", "plans": [], "message": "读取超时"},
+                             self.api.plan_overview())
+
 
 class EntryPointTests(unittest.TestCase):
     def test_helper_import_does_not_load_gui(self):

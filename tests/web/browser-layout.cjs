@@ -5,7 +5,7 @@ const path=require('node:path');
 const {pathToFileURL}=require('node:url');
 const assert=require('node:assert/strict');
 const root=path.resolve(__dirname,'../..');
-const out=path.join(root,'tasks/T001-ui-flow/evidence/browser-final');
+const out=process.env.PPM_BROWSER_OUTPUT || path.join(root,'tasks/T001-ui-flow/evidence/browser-final');
 fs.mkdirSync(out,{recursive:true});
 (async()=>{
   const browser=await chromium.launch({channel:'chrome',headless:true});
@@ -124,6 +124,27 @@ fs.mkdirSync(out,{recursive:true});
     assert.equal(selectedBorder,'2px');
     await page.screenshot({path:path.join(out,'forced-colors.png')});
     report.checks.push('forced colors selection remains outlined');
+    await page.emulateMedia({forcedColors:'none'});
+    await page.locator('#dc-field input').fill('23');
+    await page.locator('#search').fill('no-such-setting');
+    await page.locator('#save-all').click();
+    assert.equal(await page.locator('#draft-changes li').count(),2);
+    assert.equal(await page.locator('#discard-drafts').isVisible(),false);
+    await page.keyboard.press('Escape');
+    await page.locator('#draft-review').waitFor({state:'hidden'});
+    assert.equal(await page.evaluate(()=>draftCount),2);
+    await page.keyboard.press('Escape');
+    await page.locator('#draft-review').waitFor({state:'visible'});
+    assert.equal(await page.locator('#discard-drafts').isVisible(),true);
+    for(const [width,height] of [[1000,700],[420,460]]){
+      await page.setViewportSize({width,height});
+      assert.equal(await page.locator('#draft-review').evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+      await page.screenshot({path:path.join(out,'drafts-'+width+'.png')});
+    }
+    await page.locator('#confirm-drafts').click();
+    await page.waitForFunction(()=>!working && !draftCount && !document.querySelector('#panel').open);
+    assert.deepEqual(await page.evaluate(()=>window.testState.saves.slice(-2).map(v=>[v.ac,v.dc])),[['11','20'],['10','23']]);
+    report.checks.push('review filtered drafts, Escape, and save all on close');
     assert.deepEqual(report.errors,[]);report.passed=true;
   } catch(e){report.passed=false;report.failure=e.stack;process.exitCode=1;}
   finally{fs.writeFileSync(path.join(out,'results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));await browser.close();}

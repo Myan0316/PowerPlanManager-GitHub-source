@@ -143,6 +143,7 @@ function openEditor(plan, target) {
     const count = changedDrafts(drafts);
     const readOnly = !current || !!current.ReadOnlyReason;
     el("save-setting").disabled = readOnly || !changed;
+    el("save-all").disabled = !count;
     el("draft-status").textContent = count ? count + " 项待保存" : "无待保存修改";
     el("draft-status").dataset.count = String(count);
     const others = Math.max(0, count - (changed ? 1 : 0));
@@ -150,7 +151,7 @@ function openEditor(plan, target) {
       ? (changed ? "仅保存当前项" : "当前项没有待保存的数值修改") +
         (others ? "；其他 " + others + " 项草稿会保留。" : "；不会保存其他草稿。")
       : "请选择一个设置；已有草稿会保留。";
-    setDirty(count > 0, count);
+    setDirty(count > 0, count, reviewDrafts);
   }
 
   function updateDraftMarkers() {
@@ -296,19 +297,87 @@ function openEditor(plan, target) {
       "备份成功后保存这一项？"
     ].join("\n");
     if (!confirm(preview)) return;
-    const result = await api.operation("save", {id: plan.id, setting: draft.baseline, ac, dc});
-    current.AcValue = Number(ac);
-    current.DcValue = Number(dc);
-    draft.baseline.AcValue = Number(ac);
-    draft.baseline.DcValue = Number(dc);
-    drafts.delete(key);
-    drawInputs();
-    updateDraftMarkers();
+    const result = await writeDraft(draft);
     await update();
     return "已保存当前项并读回核对。" +
       (result?.value?.BackupPath ? "备份：" + result.value.BackupPath : "");
   }
 
+  async function writeDraft({baseline, ac, dc}) {
+    const result = await api.operation("save", {id: plan.id, setting: baseline, ac, dc});
+    const key = settingKey(baseline);
+    // A refresh can replace the visible row or hide it entirely.
+    const row = settings.find(s => settingKey(s) === key);
+    if (row) {
+      row.AcValue = Number(ac);
+      row.DcValue = Number(dc);
+    }
+    drafts.delete(key);
+    updateDraftTag(settingButtons, key, drafts);
+    if (key === currentKey) drawInputs();
+    else updateSaveState();
+    return result;
+  }
+
+  async function saveAll(pending, closeAfter) {
+    let saved = 0;
+    for (const draft of pending) {
+      const name = settingName(draft.baseline);
+      el("panel-message").textContent = "正在保存 " + (saved + 1) + "/" + pending.length + " · " + name;
+      try {
+        await writeDraft(draft);
+        saved++;
+      } catch (error) {
+        throw Error("已保存并核对 " + saved + " 项，剩余 " + (pending.length - saved) +
+          " 项草稿已保留。停止于“" + name + "”：" + (error.message || error));
+      }
+    }
+    await update();
+    if (closeAfter) el("panel").close();
+    return "已保存全部 " + saved + " 项修改并读回核对。";
+  }
+
+  function reviewDrafts(closeAfter) {
+    const pending = [...drafts.values()].filter(draftChanged);
+    const dialog = el("draft-review");
+    if (working || !pending.length || dialog.open) return;
+    el("draft-title").textContent = plan.name + " · " + pending.length + " 项待保存修改";
+    let invalid = false;
+    el("draft-changes").replaceChildren(...pending.map(({baseline: s, ac, dc}) => {
+      const item = document.createElement("li");
+      const lines = [categoryName(s) + " / " + settingName(s)];
+      for (const [label, old, value] of [["接通电源", s.AcValue, ac], ["使用电池", s.DcValue, dc]]) {
+        if (sameValue(old, value)) continue;
+        const n = Number(value);
+        const valid = /^\d+$/.test(value) && n <= 4294967295 && (s.Choices?.length
+          ? s.Choices.some(choice => Number(choice.Value) === n)
+          : n >= s.Min && n <= s.Max && (n - s.Min) % s.Increment === 0);
+        if (!valid) invalid = true;
+        lines.push(label + "：" + valueText(s, old) + " → " +
+          (valid ? valueText(s, value) : "值无效，请返回修改"));
+      }
+      item.textContent = lines.join("\n");
+      return item;
+    }));
+    const discard = el("discard-drafts");
+    discard.hidden = !closeAfter;
+    discard.onclick = () => {
+      dialog.close();
+      el("panel").close();
+    };
+    el("cancel-drafts").onclick = () => dialog.close();
+    const save = el("confirm-drafts");
+    save.textContent = closeAfter ? "保存全部并关闭" : "确认保存全部";
+    save.disabled = invalid;
+    save.onclick = () => {
+      dialog.close();
+      return runAction(() => saveAll(pending, closeAfter));
+    };
+    dialog.showModal();
+    el("draft-changes").scrollTop = 0;
+  }
+
+  el("save-all").onclick = () => reviewDrafts(false);
   el("search").oninput = () => filter();
   el("raw").onchange = () => { remember(); drawInputs(); };
   el("hidden-settings").onchange = () => {

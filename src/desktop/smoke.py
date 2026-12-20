@@ -17,17 +17,29 @@ def run(output):
         result.update(passed=False,error='native startup timed out')
         save_report(output,result); os._exit(124)
     watchdog=threading.Timer(45,expired);watchdog.daemon=True;watchdog.start()
+    def wait_for_plans():
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            count = window.evaluate_js("""
+                document.querySelector('#plans').dataset.status === 'ready' &&
+                document.querySelector('#source').textContent === '本机' &&
+                document.querySelector('#plans').children.length
+            """)
+            if count:
+                return count
+            time.sleep(.1)
+        message = window.evaluate_js("document.querySelector('#message').textContent")
+        raise RuntimeError(message or "Python bridge did not return a verified plan list")
+
     def verify():
         try:
-            deadline=time.monotonic()+20
-            while time.monotonic()<deadline:
-                if window.evaluate_js("document.querySelector('#plans').children.length > 0 && document.querySelector('#source').textContent === '本机'"):
-                    break
-                time.sleep(.1)
-            else: raise RuntimeError('Python bridge did not return plans')
+            count = wait_for_plans()
+            window.evaluate_js("document.querySelector('#refresh').click()")
+            refreshed_count = wait_for_plans()
             result['native']={'renderer':webview.guilib.renderer,'dpi':int(window.native.DeviceDpi),
                               'title':window.evaluate_js("document.querySelector('#name').textContent"),
-                              'window_title':str(window.native.Text)}
+                              'window_title':str(window.native.Text),
+                              'plan_count':count,'refreshed_plan_count':refreshed_count}
             if result['native']['window_title'] != TITLE:
                 raise RuntimeError('Native window title/version mismatch')
         except Exception as error: result.update(passed=False,error=str(error))

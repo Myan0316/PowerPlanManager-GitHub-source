@@ -8,8 +8,17 @@ from core import elevation, privileged, system
 from core.timeouts import read_timeouts
 from core.validation import GUID_TEXT, resolve_guid
 
-PLAN = re.compile(rf"({GUID_TEXT})\s*\((.*)\)\s*(\*)?\s*$", re.I)
+PLAN_ID = re.compile(rf"^\s*[^:\r\n]+:\s*({GUID_TEXT})", re.I)
+PLAN = re.compile(r"^\s*\(.*\)\s*(\*)?\s*$")
 ACTIVE = re.compile(rf"(?im)^\s*[^:\r\n]+:\s*({GUID_TEXT})\s*\(.*\)\s*$", re.I)
+
+
+class PlanListError(ValueError):
+    """An incomplete plan inventory can only be used for display."""
+
+    def __init__(self, problems, plans):
+        super().__init__("\n".join(problems))
+        self.plans = [dict(plan, active=False) for plan in plans]
 
 
 class _Guid(ctypes.Structure):
@@ -37,8 +46,7 @@ def _read_plan_name(plan_id):
 
     PowerReadFriendlyName returns a UTF-16 string and a size in bytes. Bound
     allocations and retries if a concurrent rename grows the required buffer.
-    A failed native read must fail the list, not fall back to a lossy CLI name
-    used later by the rename/delete concurrency checks.
+    Names used by rename/delete concurrency checks must come from this read.
     """
     identifier = _Guid.from_buffer_copy(uuid.UUID(resolve_guid(plan_id)).bytes_le)
     read = _friendly_name_reader()
@@ -59,9 +67,10 @@ def _read_plan_name(plan_id):
         if size.value < 2 or size.value > capacity or size.value % 2:
             raise ValueError("系统返回的电源计划名称长度无效。")
         text = bytes(buffer[:size.value]).decode("utf-16-le")
-        if not text.endswith("\0") or "\0" in text[:-1]:
+        name = text.rstrip("\0")
+        if name == text or "\0" in name:
             raise ValueError("系统返回的电源计划名称格式无效。")
-        return text[:-1]
+        return name
     raise RuntimeError("读取期间电源计划名称持续变化，请刷新后重试。")
 
 
@@ -71,26 +80,51 @@ def powercfg(*arguments, **options):
 
 
 def list_plans():
-    plans = []
+    """Read a complete, validated list or raise with any safe display rows."""
+    rows = {}
     seen = set()
+    problems = []
     for line in powercfg("/list").splitlines():
-        match = PLAN.search(line)
-        if not match:
-            if re.search(GUID_TEXT, line, re.I):
-                raise ValueError("无法识别系统返回的计划，请刷新。")
+        identifier = PLAN_ID.match(line)
+        if not identifier:
+            if match := re.search(GUID_TEXT, line, re.I):
+                problems.append(f"{match[0]}：无法识别计划条目。")
             continue
-        guid, _display_name, active = match.groups()
-        guid = resolve_guid(guid)
+        guid = identifier[1].lower()
         if guid in seen:
-            raise ValueError("计划列表有重复项，请刷新。")
+            rows.pop(guid, None)
+            problems.append(f"{guid}：计划列表有重复项。")
+            continue
         seen.add(guid)
-        name = _read_plan_name(guid)
-        plans.append({"id": guid, "name": name, "active": bool(active),
+        match = PLAN.fullmatch(line[identifier.end():])
+        if not match:
+            problems.append(f"{guid}：无法识别计划条目。")
+            continue
+        rows[guid] = bool(match[1])
+
+    plans = []
+    for guid, active in rows.items():
+        try:
+            name = _read_plan_name(guid)
+        except (OSError, ValueError, RuntimeError) as error:
+            problems.append(f"{guid}：{error}")
+            continue
+        plans.append({"id": guid, "name": name, "active": active,
                       "timeouts": read_timeouts(guid)})
-    if not plans:
-        raise ValueError("系统没有返回可识别的电源计划。")
-    if sum(plan["active"] for plan in plans) != 1:
-        raise ValueError("无法确认当前启用的计划，请刷新。")
+
+    active_ids = [plan["id"] for plan in plans if plan["active"]]
+    if not seen and not problems:
+        problems.append("系统没有返回可识别的电源计划。")
+    elif len(active_ids) != 1:
+        problems.append("无法唯一确认当前启用的计划。")
+    elif not problems:
+        try:
+            if get_active_plan_id() != active_ids[0]:
+                problems.append("计划列表与系统返回的当前启用计划不一致。")
+        except (OSError, ValueError, RuntimeError) as error:
+            problems.append(f"无法核对当前启用的计划：{error}")
+    if problems:
+        raise PlanListError(problems, plans)
     return plans
 
 

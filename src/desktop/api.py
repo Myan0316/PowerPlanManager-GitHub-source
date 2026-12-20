@@ -20,6 +20,7 @@ MUTATING_ACTIONS = {
 class PlanApi:
     def __init__(self):
         self._lock = threading.Lock()
+        self._appearance_lock = threading.Lock()
         self._unknown_state = False
         self._pending_recovery = None
         self._monitor = hardware.Monitor()
@@ -173,19 +174,40 @@ class PlanApi:
         self._unknown_state = False
         self._pending_recovery = None
 
+    def _verify_pending_write(self, plans):
+        if self._unknown_state:
+            try:
+                recovery.verify(self._pending_recovery, plans)
+            except Exception as error:
+                raise RuntimeError(
+                    "上次写操作的结果仍未确认，新的写入和自动切换继续暂停。"
+                    "请在目标计划或隐藏项中核对实际状态后再次刷新。\n" + str(error)
+                ) from error
+            self._clear_unknown()
+
     def list_plans(self):
         with self._exclusive():
             plans = power_plans.list_plans()
-            if self._unknown_state:
-                try:
-                    recovery.verify(self._pending_recovery, plans)
-                except Exception as error:
-                    raise RuntimeError(
-                        "上次写操作的结果仍未确认，新的写入和自动切换继续暂停。"
-                        "请在目标计划或隐藏项中核对实际状态后再次刷新。\n" + str(error)
-                    ) from error
-                self._clear_unknown()
+            self._verify_pending_write(plans)
             return plans
+
+    def plan_overview(self):
+        with self._exclusive():
+            try:
+                plans = power_plans.list_plans()
+            except power_plans.PlanListError as error:
+                message = str(error)
+                if self._unknown_state:
+                    message += "\n上次写操作的结果仍未确认，新的写入和自动切换继续暂停。"
+                return {"status": "partial" if error.plans else "failed",
+                        "plans": error.plans, "message": message}
+            except (OSError, ValueError, RuntimeError) as error:
+                return {"status": "failed", "plans": [], "message": str(error)}
+            try:
+                self._verify_pending_write(plans)
+            except RuntimeError as error:
+                return {"status": "partial", "plans": plans, "message": str(error)}
+            return {"status": "ready", "plans": plans, "message": ""}
 
     def mark_draft(self, pending):
         webview.windows[0].confirm_close = bool(pending)
@@ -209,6 +231,17 @@ class PlanApi:
                 self._note_error(error, {"kind": "active"})
                 raise
 
+    def set_window_size(self, size):
+        from core import appearance
+        from desktop.window import apply_window_size
+
+        if not isinstance(size, str) or size not in appearance.WINDOW_SIZES:
+            raise ValueError("窗口尺寸无效。")
+        with self._appearance_lock:
+            prefs = appearance.read_appearance()
+            apply_window_size(webview.windows[0], size)
+            appearance.save_appearance(prefs["Mode"], prefs["Accent"], size=size)
+
     def operation(self, action, values):
         allowed = {
             "copy", "rename", "delete", "snapshot", "save", "visibility",
@@ -217,9 +250,15 @@ class PlanApi:
         }
         if action not in allowed:
             raise ValueError("未知操作")
+        if action in ("appearance", "setAppearance"):
+            with self._appearance_lock:
+                return execute(action, **values)
         with self._exclusive():
             if action in MUTATING_ACTIONS:
                 self._require_known_state()
+            if action in ("reveal", "restoreVisibility"):
+                # These global writes do not resolve a plan in their own route.
+                power_plans.list_plans()
             target = None
             try:
                 if action in MUTATING_ACTIONS:

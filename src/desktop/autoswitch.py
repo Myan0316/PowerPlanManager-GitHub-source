@@ -45,7 +45,7 @@ class AutoSwitchUnconfirmed(AutoSwitchDenied):
     unconfirmed = True
 
 
-def activate_unprivileged(plan_id):
+def activate_unprivileged(plan_id, expected_active=None):
     """Set the active plan with plain user rights and confirm by read-back.
 
     Never elevates.  Raises :class:`AutoSwitchDenied` when Windows refuses
@@ -53,6 +53,12 @@ def activate_unprivileged(plan_id):
     failures propagate unchanged.
     """
     guid = resolve_guid(plan_id)
+    plans = power_plans.list_plans()
+    if not any(plan["id"] == guid for plan in plans):
+        raise AutoSwitchDenied("目标计划已不存在，自动切换已暂停。请刷新后重新选择。")
+    if expected_active is not None and not any(
+            plan["active"] and plan["id"] == expected_active for plan in plans):
+        raise AutoSwitchDenied("当前启用的计划已改变，自动切换已暂停。请刷新核对。")
     try:
         system.powercfg("/setactive", guid)
     except system.PowerCfgError as error:
@@ -91,7 +97,7 @@ class AutoSwitcher:
             list_processes = processes.process_names
         self._list_processes = list_processes
         self._get_active = get_active or power_plans.get_active_plan_id
-        self._set_active = set_active or activate_unprivileged
+        self._set_active = set_active
         self._notify = notify
         self._clock = clock or time.monotonic
         self._guard = guard or _always_free
@@ -139,7 +145,7 @@ class AutoSwitcher:
                 event["recovery"] = {"kind": "active"}
             self._emit(event)
 
-    def _write_active(self, plan_id):
+    def _write_active(self, plan_id, expected_active):
         """Do not issue a pending switch after stop has been accepted.
 
         The desktop operation guard serialises this with foreground writes
@@ -149,7 +155,10 @@ class AutoSwitcher:
         with self._write_lock:
             if self._stop.is_set():
                 return False
-            self._set_active(plan_id)
+            if self._set_active is None:
+                activate_unprivileged(plan_id, expected_active)
+            else:
+                self._set_active(plan_id)
             return True
 
     # -------------------------------------------------------------- public API
@@ -187,7 +196,7 @@ class AutoSwitcher:
                 try:
                     current = self._get_active()
                     if current == set_plan and restore_plan != current:
-                        switched = self._write_active(restore_plan)
+                        switched = self._write_active(restore_plan, current)
                 except Exception as error:
                     self._pause(error)
                     return
@@ -322,7 +331,7 @@ class AutoSwitcher:
         switched = False
         if previous != target:
             try:
-                if not self._write_active(target):
+                if not self._write_active(target, previous):
                     return
             except Exception as error:
                 self._pause(error)
@@ -367,7 +376,7 @@ class AutoSwitcher:
                 return
             if restore_plan != current:
                 try:
-                    if not self._write_active(restore_plan):
+                    if not self._write_active(restore_plan, current):
                         return
                 except Exception as error:
                     self._pause(error)

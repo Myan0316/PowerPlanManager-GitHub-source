@@ -75,9 +75,45 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(1, self.fake.verbs().count("/changename"))
 
     def test_native_name_read_failure_does_not_fall_back_to_cli(self):
-        with patch.object(power_plans, "_read_plan_name", side_effect=OSError("native name unavailable")):
-            with self.assertRaisesRegex(OSError, "native name unavailable"):
-                power_plans.list_plans()
+        for failed_id in (support.PLAN_A, support.PLAN_B):
+            with self.subTest(failed_id=failed_id):
+                def read_name(plan_id):
+                    if plan_id == failed_id:
+                        raise OSError("native name unavailable")
+                    return self.fake.native_plan_name(plan_id)
+
+                with patch.object(power_plans, "_read_plan_name", side_effect=read_name):
+                    with self.assertRaisesRegex(power_plans.PlanListError,
+                                                failed_id + ".*native name unavailable") as caught:
+                        power_plans.list_plans()
+                    surviving, = caught.exception.plans
+                    self.assertNotEqual(failed_id, surviving["id"])
+                    self.assertEqual(self.fake.native_plan_name(surviving["id"]), surviving["name"])
+                    self.assertFalse(surviving["active"])
+        self.assertEqual([], self.fake.writes())
+
+    def test_duplicate_guids_and_unverified_active_plan_block_cached_target(self):
+        original = self.fake("/list").splitlines()
+        normal = "\r\n".join(original)
+        variants = (
+            (normal + "\r\n" + original[0], support.PLAN_B, "重复项"),
+            (normal.replace(" *", ""), support.PLAN_B, "无法唯一确认"),
+            (normal + " *", support.PLAN_B, "无法唯一确认"),
+            (normal.replace(" *", "") + " *", support.PLAN_B, "不一致"),
+            (original[1] + " *", support.PLAN_B, "不一致"),
+        )
+        cached_target = power_plans.list_plans()[1]["id"]
+        def command(*args, **kwargs):
+            return listing if args[0] == "/list" else self.fake(*args, **kwargs)
+
+        for listing, readable, message in variants:
+            with self.subTest(message=message, listing=listing), patch.object(system, "powercfg", command):
+                with self.assertRaisesRegex(power_plans.PlanListError, message) as caught:
+                    power_plans.activate(cached_target)
+                self.assertIn(readable, [plan["id"] for plan in caught.exception.plans])
+                self.assertFalse(any(plan["active"] for plan in caught.exception.plans))
+                if "重复" in message:
+                    self.assertNotIn(support.PLAN_A, [plan["id"] for plan in caught.exception.plans])
         self.assertEqual([], self.fake.writes())
 
     def test_copy_failure_reports_generated_guid_and_keeps_state(self):
