@@ -1,4 +1,4 @@
-"""Read-only desktop acceptance of real plan previews and fixed window placement.
+"""Read-only desktop acceptance of real plan previews and native window resizing.
 
 Use the packaged app's build environment. The two launches share a disposable
 LOCALAPPDATA. All plan writes, file dialogs and automatic switching are blocked.
@@ -28,7 +28,6 @@ def launch(directory, second):
     import webview
     from core import appearance
     from desktop.api import PlanApi
-    from desktop.placement import bounds, ZONES
     from desktop.window import create_main_window
 
     def reject(*args, **kwargs):
@@ -75,7 +74,7 @@ def launch(directory, second):
         window.native.Invoke(Action(collect))
         return result
 
-    def verify(name, size, zone="none"):
+    def verify(name):
         time.sleep(.2)
         frame = inspect()
         frame["name"] = name
@@ -97,31 +96,21 @@ def launch(directory, second):
         })()""")
         report["windows"].append(frame)
         assert frame["view"]["fits"] and not frame["view"]["errors"], frame
-        assert frame["style"] == "FixedSingle" and not frame["maximize"] and frame["minimize"], frame
-        assert frame["outer"] == list(bounds(frame["area"], frame["dpi"], size, frame["outer"][:2], zone)), frame
+        assert frame["style"] == "Sizable" and frame["maximize"] and frame["minimize"], frame
         return frame
-
-    def choose(selector, value):
-        js(f"""(() => {{
-          const input=document.querySelector({json.dumps(selector)});
-          input.value={json.dumps(value)};
-          input.dispatchEvent(new Event('change', {{bubbles:true}}));
-        }})()""")
-        wait("!working && !busy")
 
     def run():
         try:
             wait("document.querySelector('#plans').dataset.status === 'ready' && !working && !busy")
             report["renderer"] = webview.guilib.renderer
             if second:
-                frame = verify("relaunch", "Compact")
+                frame = verify("relaunch")
                 assert frame["view"]["mode"] == "pro"
                 saved = appearance.read_appearance()
-                assert saved["Workspace"] == "pro" and saved["WindowSize"] == "Compact"
-                assert frame["outer"][:2] == saved["Position"]
+                assert saved["Workspace"] == "pro"
                 report["remembered"] = True
             else:
-                frame = verify("first", "Standard")
+                frame = verify("first")
                 assert frame["view"]["mode"] == "normal"
                 # The native focus hint must not consume the operation lock
                 # needed by the refresh button or a menu command on return.
@@ -148,45 +137,15 @@ def launch(directory, second):
                     assert js("document.activeElement.dataset.preset") == key
                 for mode in ("normal", "pro"):
                     js(f"document.querySelector('#mode-{mode}').click()")
-                    for size in ("Large", "Standard", "Compact"):
-                        js("document.querySelector('[data-tool=appearance]').click()")
-                        wait("el('window-zone') && !el('window-zone').disabled")
-                        index = ["Compact", "Standard", "Large"].index(size)
-                        js(f"document.querySelectorAll('.window-sizes button')[{index}].click()")
-                        wait("!working")
-                        js("el('close-panel').click()")
-                        frame = verify(size, size)
+                    for width, height in ((800, 560), (940, 620)):
+                        window.resize(width, height)
+                        frame = verify(f"{mode}-{width}")
                         assert frame["view"]["mode"] == mode
-                    for zone in ZONES:
-                        js("document.querySelector('[data-tool=appearance]').click()")
-                        wait("el('window-zone') && !el('window-zone').disabled")
-                        choose("#window-zone", zone)
-                        js("el('close-panel').click()")
-                        try:
-                            bounds(frame["area"], frame["dpi"], "Compact", zone=zone)
-                        except ValueError:
-                            assert api.window_zone() != zone
-                            report.setdefault("too_small", []).append([mode, zone])
-                            continue
-                        assert api.window_zone() == zone
-                        verify(zone, "Compact", zone)
-                    js("document.querySelector('[data-tool=appearance]').click()")
-                    wait("el('window-zone') && !el('window-zone').disabled")
-                    choose("#window-zone", "none")
-                    js("el('close-panel').click()")
-                    assert verify("restore", "Compact")["outer"] == frame["outer"]
-                # Exercise the move-complete handler and restart with saved coordinates.
-                from System import Action
-
-                def move():
-                    window.native.SetBounds(frame["area"][0] + 30, frame["area"][1] + 35,
-                                            frame["outer"][2], frame["outer"][3])
-                    api._placement._moved()
-
-                window.native.Invoke(Action(move))
-                moved = verify("moved", "Compact")
-                assert appearance.read_appearance()["Position"] == moved["outer"][:2]
-                report["placementInstalled"] = api._placement.installed
+                        assert abs(frame["outer"][2] * 96 / frame["dpi"] - width) <= 2, frame
+                    window.maximize()
+                    assert verify("maximize")["view"]["mode"] == mode
+                    window.restore()
+                    assert verify("restore")["outer"][2:] == frame["outer"][2:]
             report["ok"] = True
         except Exception:
             report["error"] = traceback.format_exc()

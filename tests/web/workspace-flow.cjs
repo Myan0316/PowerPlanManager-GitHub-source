@@ -19,7 +19,7 @@ function fixture() {
     settings: {CloseAction: "exit", AutoSwitch: {Enabled: false, Processes: [], TargetPlan: null,
       Restore: "previous", RestorePlan: null, CooldownSeconds: 8, IntervalSeconds: 4}},
     copies: {}, writes: [], scans: [], samples: 0, pauses: 0, controls: [], reads: [],
-    active: 1, zone: "none", overview: "ready", history: [], mark: false, previewDelay: 0,
+    active: 1, overview: "ready", history: [], mark: false, previewDelay: 0,
     rules: [], snapshots: Array.from({length: 26}, (_, i) => ({
       Name: ["关闭显示器时间", "睡眠时间", "最大处理器状态"][i] || "设置选项 " + (i + 1),
       GroupName: ["显示", "睡眠", "处理器"][i] || "其他设置", GroupId: key(15 + Math.min(i, 3)),
@@ -75,9 +75,6 @@ function fixture() {
     },
     system_accent: async () => "#2563eb",
     set_workspace: async value => { test.preferences.Workspace = value; },
-    set_window_size: async value => { test.preferences.WindowSize = value; test.zone = "none"; },
-    window_zone: async () => test.zone,
-    set_window_zone: async zone => test.zone = zone,
     plan_overview: async () => {
       test.unknown = false;
       return {plans: test.overview === "failed" ? [] : copy(test.plans), status:test.overview,
@@ -319,10 +316,7 @@ function geometry(scale) {
     await p.locator("#search").fill("睡眠");
     await p.locator("#dc-field input").focus();
     await click("#editor-appearance");
-    await click(".window-sizes button:first-child");
-    await idle();
-    await p.locator("#window-zone").selectOption("leftThird");
-    await idle();
+    assert.equal(await p.locator(".window-sizes, #window-zone").count(), 0);
     await p.setViewportSize({width:420,height:630});
     await click("#close-panel");
     assert.equal(await p.locator("#search").inputValue(),"睡眠");
@@ -579,7 +573,7 @@ function geometry(scale) {
     }
     assert.deepEqual(report.failures,[]);
     assert.deepEqual(report.errors,[]);
-    report.checks.push("three fixed sizes and eleven in-app zones at four scale factors; long names, warnings and edit steps");
+    report.checks.push("resizable window layouts at four scale factors; long names, warnings and edit steps");
     report.passed = true;
   } catch (error) { report.failure=error.stack; process.exitCode=1; }
   finally {

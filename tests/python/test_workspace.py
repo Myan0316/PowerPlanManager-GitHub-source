@@ -6,50 +6,12 @@ import unittest
 from unittest.mock import Mock, patch
 
 import support
-from core import app_settings, appearance, elevation, hardware, home_presets, power_plans, presets, processes, system
+from core import app_settings, elevation, hardware, home_presets, power_plans, presets, processes, system
 from desktop.api import PlanApi
 from desktop.autoswitch import AutoSwitchUnconfirmed
-from desktop.placement import bounds, ZONES
 
 A, B = support.PLAN_A, support.PLAN_B
 C = "33333333-3333-4333-8333-333333333333"
-
-
-class PlacementTests(unittest.TestCase):
-    def test_grid_negative_coordinates_and_odd_pixels(self):
-        area = (-2579, -90, 2561, 1441)
-        for dpi in (96, 120, 144, 192):
-            grid = {key: bounds(area, dpi, "Standard", zone=key) for key in ZONES}
-            for x, y, w, h in grid.values():
-                self.assertTrue(-2579 <= x < x + w <= -18)
-                self.assertTrue(-90 <= y < y + h <= 1351)
-            self.assertEqual(2561, grid["left"][2] + grid["right"][2])
-            self.assertEqual(grid["right"][0], grid["left"][0] + grid["left"][2])
-            self.assertEqual(2561, sum(grid[k + "Third"][2] for k in ("left", "middle", "right")))
-            self.assertEqual(grid["rightWide"][0], grid["middleThird"][0])
-            self.assertEqual(1441, grid["topRight"][3] + grid["bottomRight"][3])
-
-    def test_clamp_monitor_removal_and_small_zones(self):
-        self.assertEqual((0, 41, 1300, 680),
-                         bounds((0, 41, 1300, 680), 144, "Large", [-1500, -400]))
-        self.assertEqual((0, 41, 800, 560),
-                         bounds((0, 41, 1300, 680), 96, "Compact", [-1500, -400]))
-        for invalid in ("topLeft", "rightThird", "untrusted", []):
-            with self.assertRaises(ValueError):
-                bounds((0, 41, 1300, 680), 192, "Large", zone=invalid)
-
-    def test_preference_merge_and_validation(self):
-        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"LOCALAPPDATA": d}):
-            appearance.save_appearance("Light", "Ocean", size="Compact", position=[-200, 52])
-            appearance.save_appearance("Dark", "System", workspace="pro")
-            appearance.save_appearance("System", "Forest", size="Large")
-            saved = appearance.read_appearance()
-            self.assertEqual(saved, dict(Mode="System", Accent="Forest", Workspace="pro",
-                                        Position=[-200, 52], WindowSize="Large"))
-            for params in ({"position": [1, False]}, {"workspace": "root"}):
-                with self.assertRaises(ValueError):
-                    appearance.save_appearance("Dark", "System", **params)
-            self.assertEqual(appearance.read_appearance(), saved)
 
 
 class WorkspaceTests(unittest.TestCase):

@@ -419,25 +419,10 @@ class PlanApi:
                 self._note_error(error, {"kind": "plans" if choice == "new" else "active"})
                 raise
 
-    def set_window_size(self, size):
-        if not isinstance(size, str) or size not in appearance.WINDOW_SIZES:
-            raise ValueError("窗口尺寸无效。")
-        with self._appearance_lock:
-            prefs = appearance.read_appearance()
-            self._placement.change(size=size)
-            appearance.save_appearance(prefs["Mode"], prefs["Accent"], size=size)
-
     def set_workspace(self, workspace):
         with self._appearance_lock:
             prefs = appearance.read_appearance()
             appearance.save_appearance(prefs["Mode"], prefs["Accent"], workspace=workspace)
-
-    def set_window_zone(self, zone):
-        with self._appearance_lock:
-            return self._placement.change(zone=zone)
-
-    def window_zone(self):
-        return self._placement.zone
 
     def operation(self, action, values):
         allowed = {

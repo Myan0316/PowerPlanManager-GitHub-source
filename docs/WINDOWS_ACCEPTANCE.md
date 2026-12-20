@@ -16,9 +16,9 @@ node tests/web/workspace-flow.cjs
 & $python -X utf8 tests/windows/ui_workspace.py --output-dir "$ui/placement"
 ```
 
-- **交互与排版**　`workspace.json` 和截图来自 Chrome 测试接口。检查按下后移出取消、连续预览、键盘返回、减少动效、高对比度、跨模式草稿和分批保存。布局记录区分支持与拒绝的尺寸。相同尺寸的分区在浏览器中共测一次。浏览器像素密度和 WebView2 页面缩放都不能替代 Windows 显示缩放实测。
+- **交互与排版**　`workspace.json` 和截图来自 Chrome 测试接口。检查按下后移出取消、连续预览、键盘返回、减少动效、高对比度、跨模式草稿和分批保存。布局记录区分支持与拒绝的尺寸。浏览器像素密度和 WebView2 页面缩放都不能替代 Windows 显示缩放实测。
 - **联调**　`native-scenario.json` 来自隐藏的 WebView2、桌面桥接和业务代码。Windows 电源操作、硬件、进程列表和时钟使用测试替身。核对取消零写入、创建与复用、只改接电一侧、提前恢复、冷却重入、手动接管和暂停。
-- **真实窗口**　`placement-*/first.json` 和 `restart.json` 记录实际工作区、DPI、窗口边框、可见按钮和重启记忆。两种模式测试三档尺寸和 11 个内置分区。因可用区域过小而拒绝的分区单列。此脚本仅预览本机方案，不会确认应用。物理拔屏、异 DPI 跨屏、系统原生贴靠需另测。Windows 11 还应按 [微软窗口指南](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/ui/apply-snap-layout-menu) 分别记录最大化按钮和 Win + Z 的表现。
+- **真实窗口**　`placement-*/first.json` 和 `restart.json` 记录实际工作区、DPI、窗口边框、可见按钮和重启后的界面模式。两种模式均测试窗口缩放、最大化和还原。此脚本仅预览本机方案，不会确认应用。物理拔屏、异 DPI 跨屏、系统原生贴靠需另测。Windows 11 还应按 [微软窗口指南](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/ui/apply-snap-layout-menu) 分别记录最大化按钮和 Win + Z 的表现。
 
 对比资源时将 `$baseline` 指向可信的旧版源码根目录。下列测量各自启动独立的进程树，逐条执行并核对退出码。请勿与其他桌面验收并行。
 

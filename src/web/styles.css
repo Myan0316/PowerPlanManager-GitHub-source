@@ -243,8 +243,6 @@ tbody button::before, .actions button::before { margin-right: 8px; }
 [data-tool=sleep]::before { content: "\e823" / ""; }
 [data-tool=advanced]::before { content: "\e713" / ""; }
 .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 20px 0; }
-.actions.window-sizes { margin-top: 6px; }
-.window-sizes button[aria-pressed=true] { border-color: var(--accent); background: var(--tint); }
 #activate, #save-setting:enabled, .primary:enabled {
   background: var(--primary);
   color: white;

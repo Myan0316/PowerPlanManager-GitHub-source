@@ -150,50 +150,6 @@ installCloseHandlers();
 
 function appearancePanel() {
   const body = openPanel("外观");
-  let zone;
-  if (api.set_window_size) {
-    const field = document.createElement("div");
-    field.textContent = "窗口尺寸（下次启动沿用）";
-    const sizes = document.createElement("div");
-    sizes.className = "actions window-sizes";
-    sizes.setAttribute("role", "group");
-    sizes.setAttribute("aria-label", "窗口尺寸");
-    for (const [id, text] of [["Compact", "紧凑 800 × 560"], ["Standard", "标准 940 × 620"],
-      ["Large", "宽敞 1200 × 800"]]) {
-      const button = actionButton(text, async () => {
-        await api.set_window_size(id);
-        appearance.WindowSize = id;
-        if (zone) zone.value = "none";
-        for (const item of sizes.children) item.setAttribute("aria-pressed", String(item === button));
-        return "已保存窗口尺寸，实际大小受屏幕可用区域限制。";
-      });
-      button.setAttribute("aria-pressed", String((appearance.WindowSize || "Standard") === id));
-      sizes.append(button);
-    }
-    field.append(sizes);
-    body.append(field);
-  }
-  if (api.set_window_zone) {
-    zone = selector(body, "内置分区（按当前屏幕工作区排列）", [
-      ["none", "退出分区，恢复预设窗口"], ["left", "左半屏"], ["right", "右半屏"],
-      ["leftThird", "左侧三分之一"], ["middleThird", "中间三分之一"], ["rightThird", "右侧三分之一"],
-      ["leftWide", "左侧三分之二"], ["rightWide", "右侧三分之二"],
-      ["topLeft", "左上四分之一"], ["topRight", "右上四分之一"],
-      ["bottomLeft", "左下四分之一"], ["bottomRight", "右下四分之一"]
-    ]);
-    zone.id = "window-zone";
-    zone.disabled = true;
-    api.window_zone().then(value => { zone.value = value; }).finally(() => { zone.disabled = false; });
-    zone.onchange = () => runAction(async () => {
-      try {
-        const result = await api.set_window_zone(zone.value);
-        return result === "none" ? "已恢复预设窗口。" : "已应用内置分区。本次运行有效。";
-      } finally {
-        zone.value = await api.window_zone();
-      }
-    });
-    body.append(element("p", "内置分区仅调整本窗口。空间过小时请改用较大分区。", "muted"));
-  }
   for (const [key, label, choices] of [
     ["Mode", "明暗模式", [["System","跟随系统"],["Light","浅色"],["Dark","深色"]]],
     ["Accent", "颜色组合", Object.entries(accents).map(([id, value]) => [id, value[0]])]

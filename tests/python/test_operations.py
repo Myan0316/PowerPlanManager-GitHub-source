@@ -17,14 +17,16 @@ class AppearanceTests(unittest.TestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
 
-    def test_window_size_survives_theme_changes(self):
-        for size in appearance.WINDOW_SIZES:
-            appearance.save_appearance("Light", "Rose", size=size)
-            appearance.save_appearance("Dark", "Ocean")
-            self.assertEqual(appearance.read_appearance()["WindowSize"], size)
+    def test_legacy_window_options_do_not_override_workspace_or_theme(self):
+        path = appearance.appearance_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"Mode":"Light","Accent":"Rose","Workspace":"pro",'
+                        '"WindowSize":"Compact","Position":[-900,52]}', encoding="utf-8")
+        self.assertEqual(appearance.read_appearance(), dict(Mode="Light", Accent="Rose", Workspace="pro"))
+        appearance.save_appearance("Dark", "Ocean")
+        self.assertEqual(appearance.read_appearance(), dict(Mode="Dark", Accent="Ocean", Workspace="pro"))
         with self.assertRaises(ValueError):
-            appearance.save_appearance("Dark", "Ocean", size="unknown")
-        self.assertEqual(appearance.read_appearance()["WindowSize"], size)
+            appearance.save_appearance("Dark", "Ocean", workspace="root")
 
     def test_default_round_trip_and_damaged_fallback(self):
         self.assertEqual(appearance.DEFAULT, appearance.read_appearance())
