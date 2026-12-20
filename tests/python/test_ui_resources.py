@@ -81,5 +81,28 @@ class ResourcePreparationTests(unittest.TestCase):
         self.assertEqual(window.actions, ["restore", "monitor selected"])
 
 
+class ResourceSampleTests(unittest.TestCase):
+    @staticmethod
+    def row(webviews, cpu):
+        return dict(webviews=webviews, cpu_machine_percent=cpu, private_bytes=256,
+                    handle_count=5, thread_count=3, gpu=None)
+
+    def test_baseline_counts_for_webview_liveness_not_statistics(self):
+        rows = [self.row(0, 0), self.row(3, 8), self.row(2, 12)]
+        result = ui_resources.summarize_samples(rows)
+        self.assertEqual(result["minimum_webview_processes"], 0)
+        self.assertEqual(result["cpu_machine_percent"]["mean"], 10)
+        self.assertEqual(result["observations"], 2)
+
+    def test_drop_after_baseline_is_also_seen(self):
+        rows = [self.row(2, None), self.row(0, 4)]
+        self.assertEqual(ui_resources.summarize_samples(rows)["minimum_webview_processes"], 0)
+
+    def test_baseline_alone_cannot_pass(self):
+        for rows in ([], [self.row(2, None)]):
+            with self.subTest(rows=rows), self.assertRaisesRegex(RuntimeError, "Insufficient samples"):
+                ui_resources.summarize_samples(rows)
+
+
 if __name__ == "__main__":
     unittest.main()

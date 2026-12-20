@@ -185,6 +185,22 @@ def gpu_peak(counters, pids):
     return max(engines.values(), default=None)
 
 
+def summarize_samples(all_rows):
+    # The first observation primes CPU deltas, but its process list is still
+    # evidence. Dropping it from liveness can hide a missing WebView2 at start.
+    rows = all_rows[1:]
+    if not rows:
+        raise RuntimeError("Insufficient samples.")
+    summary = {}
+    for key in ("cpu_machine_percent", "private_bytes", "handle_count", "thread_count", "gpu"):
+        values = [row[key] for row in rows if row[key] is not None]
+        summary[key] = ({"mean": statistics.mean(values), "min": min(values), "max": max(values),
+                         "first": values[0], "last": values[-1]} if values else None)
+    summary["observations"] = len(rows)
+    summary["minimum_webview_processes"] = min(row["webviews"] for row in all_rows)
+    return summary
+
+
 def measure(args, auto):
     from core.hardware import Counters
 
@@ -236,15 +252,7 @@ def measure(args, auto):
             json.dumps({"before": before, "after": after}, indent=2), encoding="utf-8")
         results = json.loads((directory / "completed.json").read_text(encoding="utf-8"))
         for result in results:
-            rows = readings[result["mode"]][1:]
-            if not rows:
-                raise RuntimeError("Insufficient samples.")
-            for key in ("cpu_machine_percent", "private_bytes", "handle_count", "thread_count", "gpu"):
-                values = [row[key] for row in rows if row[key] is not None]
-                result[key] = ({"mean": statistics.mean(values), "min": min(values), "max": max(values),
-                                "first": values[0], "last": values[-1]} if values else None)
-            result["observations"] = len(rows)
-            result["minimum_webview_processes"] = min(row["webviews"] for row in rows)
+            result.update(summarize_samples(readings.get(result["mode"], [])))
             print(result["mode"], "auto", auto, "stable", result["stable"],
                   "samples", result["samples"], "scans", result["scans"], flush=True)
         return results
