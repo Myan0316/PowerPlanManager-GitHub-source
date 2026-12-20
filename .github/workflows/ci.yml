@@ -281,6 +281,8 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -334,6 +336,54 @@ jobs:
           if (-not (Test-Path -LiteralPath "$env:RUNNER_TEMP/ppm-tray-diagnostic/tray-diagnostic.json" -PathType Leaf)) { throw 'The read-only source tray diagnostic did not produce its public report.' }
           Write-Warning 'This read-only source diagnostic is not packaged GUI acceptance. The desktop acceptance failure remains unresolved.'
           exit $diagnosticExit
+      - name: Select independent UI-05 source measurement
+        if: ${{ !cancelled() }}
+        id: ui05_scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          $run = $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch'
+          if (-not $run -and $env:BASE_SHA -match '^[0-9a-f]{40}$' -and $env:BASE_SHA -notmatch '^0+$') {
+            $paths = @(
+              'tests/windows/ui_resources.py', 'tests/windows/native_ci.py',
+              'tests/windows/resource_soak.py', 'tests/windows/desktop_acceptance.py',
+              'tests/python/test_ui_resources.py', 'requirements.txt',
+              'src/core/hardware.py', 'src/core/processes.py',
+              'src/desktop/api.py', 'src/desktop/autoswitch.py', 'src/desktop/window.py',
+              'src/desktop/tray.py', 'src/web'
+            )
+            $changed = @(git diff "--name-only" $env:BASE_SHA HEAD -- @paths)
+            if ($LASTEXITCODE -ne 0) { throw 'Could not compare UI-05 input paths.' }
+            $run = $changed.Count -gt 0
+          }
+          "run=$($run.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      - name: Observe source hidden-window resources for UI-05
+        if: ${{ !cancelled() && steps.ui05_scope.outputs.run == 'true' }}
+        id: ui05_source
+        run: |
+          $private = Join-Path $env:RUNNER_TEMP 'ppm-ui05-private'
+          $public = Join-Path $env:RUNNER_TEMP 'ppm-ui05-public'
+          New-Item -ItemType Directory -Path $private,$public -ErrorAction Stop | Out-Null
+          $summary = Join-Path $public 'ui05-summary.json'
+          $PSNativeCommandUseErrorActionPreference = $false
+          python -X utf8 tests/windows/ui_resources.py --source . --output-dir $private --public-summary $summary --rule on --modes tray --warmup 60 --duration 300 *> (Join-Path $private 'console.txt')
+          $code = $LASTEXITCODE
+          if (-not (Test-Path -LiteralPath $summary -PathType Leaf)) { throw 'UI-05 did not produce its public summary.' }
+          $status = (Get-Content -LiteralPath $summary -Raw | ConvertFrom-Json).status
+          if ($code -eq 2 -and $status -eq 'BLOCKED') {
+            Write-Warning 'UI-05 source observation blocked by an environmental prerequisite. See its summary.'
+            exit 0
+          }
+          if ($code -ne 0 -or $status -ne 'OBSERVED') { throw 'UI-05 source observation failed. See its summary.' }
+          Write-Output 'UI-05 source observation completed. This is not packaged tray or soak acceptance.'
+      - name: Upload only the UI-05 public summary
+        if: ${{ !cancelled() && steps.ui05_source.outcome != 'skipped' && steps.ui05_scope.outputs.run == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: UI-05-source-summary
+          path: ${{ runner.temp }}/ppm-ui05-public/ui05-summary.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Upload native desktop evidence
         if: always()
         uses: actions/upload-artifact@v4

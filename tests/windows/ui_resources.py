@@ -16,6 +16,7 @@ import tempfile
 import time
 
 import native_ci as native
+from desktop_acceptance import prepare_token
 from resource_soak import Journal, ResourceAPI, ResourceSampler
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -105,7 +106,8 @@ def run_window(args):
     def observe():
         try:
             if not window.events.loaded.wait(30):
-                raise RuntimeError("WebView2 did not load")
+                (directory / "webview-unavailable").touch()
+                raise native.Blocked("WebView2 did not load")
             deadline = time.monotonic() + 20
             while not window.evaluate_js("document.querySelector('#plans').dataset.status === 'ready'"):
                 if time.monotonic() >= deadline:
@@ -201,12 +203,16 @@ def summarize_samples(all_rows):
     return summary
 
 
-def measure(args, auto):
+def measure(args, auto, proof):
     from core.hardware import Counters
 
     directory = Path(tempfile.mkdtemp(prefix="on-" if auto else "off-", dir=args.output_dir))
     win = native.Win32()
-    token = win.process_token()
+    desktop = win.desktop_state()
+    proof["interactive_desktop"] = (desktop["interactive_window_station"]
+                                    and desktop["desktop_name"].casefold() == "default")
+    if not proof["interactive_desktop"]:
+        raise native.Blocked("An existing ordinary interactive desktop is required.")
     command = [sys.executable, "-B", str(Path(__file__).resolve()), "--child",
                "--source", str(args.source), "--output-dir", str(directory),
                "--warmup", str(args.warmup), "--duration", str(args.duration)]
@@ -215,13 +221,14 @@ def measure(args, auto):
     if args.modes:
         command.extend(["--modes", *args.modes])
     before = native.power_state()
-    child = native.Child(win, None, token["_user_sid"], command,
-                         native.isolated_environment(directory / "profile"), directory,
-                         inherit_token=True)
-    journal = Journal(directory / "measurements.jsonl")
-    counters = None
-    sampler = None
+    token = child = counters = sampler = journal = None
     try:
+        token, user, _, inherit = prepare_token(win)
+        child = native.Child(win, token, user, command,
+                             native.isolated_environment(directory / "profile"), directory,
+                             inherit_token=inherit)
+        proof["medium_same_account"] = True  # Child verifies before resuming.
+        journal = Journal(directory / "measurements.jsonl")
         counters = Counters()
         sampler = ResourceSampler(ResourceAPI(), child, journal)
         deadline = time.monotonic() + 5 * (args.warmup + args.duration) + 120
@@ -245,11 +252,13 @@ def measure(args, auto):
                 webviews = sum(item["image"].lower() == "msedgewebview2.exe" for item in record["processes"])
                 rows.append(dict(record["job"], time=now, gpu=gpu_peak(counters, pids), webviews=webviews))
             time.sleep(.25)
-        if child.wait(2) or not child.clean_naturally():
+        code = child.wait(2)
+        if not child.clean_naturally():
             raise RuntimeError("The application did not exit cleanly.")
-        after = native.power_state()
-        (directory / "power-state.json").write_text(
-            json.dumps({"before": before, "after": after}, indent=2), encoding="utf-8")
+        if (directory / "webview-unavailable").exists():
+            raise native.Blocked("Required WebView2 did not load.")
+        if code != 0:
+            raise RuntimeError("The application returned an unsuccessful exit code.")
         results = json.loads((directory / "completed.json").read_text(encoding="utf-8"))
         for result in results:
             result.update(summarize_samples(readings.get(result["mode"], [])))
@@ -257,20 +266,91 @@ def measure(args, auto):
                   "samples", result["samples"], "scans", result["scans"], flush=True)
         return results
     finally:
-        if counters:
-            counters.close()
-        if sampler:
-            sampler.close()
-        journal.close()
-        child.close()
+        try:
+            try:
+                if counters:
+                    counters.close()
+                if sampler:
+                    sampler.close()
+                if journal:
+                    journal.close()
+            finally:
+                if child:
+                    child.close()
+        finally:
+            win.close(token)
+            after = native.power_state()
+            proof["startup_to_exit_power_unchanged"] = before == after
+            (directory / "power-state.json").write_text(
+                json.dumps({"before": before, "after": after}, indent=2), encoding="utf-8")
+            if not proof["startup_to_exit_power_unchanged"]:
+                raise RuntimeError("Power state changed across startup and exit.")
+
+
+
+METRICS = ("cpu_machine_percent", "private_bytes", "handle_count", "thread_count", "gpu")
+
+
+def public_projection(status, commit, rule, modes, warmup, duration, proof, results):
+    return {
+        "status": status, "commit": commit, "scope": "source_hidden_window_ui05_only",
+        "acceptance_pass": False, "rule": rule, "modes": modes,
+        "requested_warmup_seconds": warmup, "requested_duration_seconds": duration,
+        "runs": [{key: row[key] for key in ("auto", "medium_same_account",
+                  "interactive_desktop", "startup_to_exit_power_unchanged")} for row in proof],
+        "measurements": [{**{key: row[key] for key in (
+            "mode", "auto", "seconds", "stable", "visibility_stable",
+            "minimum_webview_processes", "samples", "scans", "observations")},
+            **{key: (None if row[key] is None else {stat: row[key][stat]
+               for stat in ("mean", "min", "max", "first", "last")}) for key in METRICS}}
+            for row in results],
+    }
+
+
+def controller(args):
+    results, proof = [], []
+    status = "FAILED"
+    commit = os.environ.get("GITHUB_SHA", "")
+    commit = commit if re.fullmatch(r"[0-9a-f]{40}", commit) else None
+    try:
+        for auto in {"both": (False, True), "on": (True,), "off": (False,)}[args.rule]:
+            run = {"auto": auto, "medium_same_account": False,
+                   "interactive_desktop": False, "startup_to_exit_power_unchanged": None}
+            proof.append(run)
+            measured = measure(args, auto, run)
+            results.extend(measured)
+            actual_modes = [result["mode"] for result in measured]
+            if not measured or (args.modes and sorted(actual_modes) != sorted(set(args.modes))):
+                raise native.Blocked("The requested window states were not all measured.")
+            (args.output_dir / "ui-resources.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
+        for result in results:
+            if not result["stable"] or result["before"] != results[0]["before"]:
+                raise RuntimeError("Power state changed. Remeasure affected modes; do not compare unlike states.")
+            if not result["visibility_stable"] or not result["minimum_webview_processes"]:
+                raise RuntimeError("Window visibility or WebView2 changed. Remeasure the affected state.")
+            if bool(result["samples"]) != (result["mode"] in ("monitor", "cycles")):
+                raise RuntimeError("Unexpected hardware sampling state.")
+            if bool(result["scans"]) != result["auto"]:
+                raise RuntimeError("Unexpected auto-switch scan state.")
+        status = "OBSERVED"
+    except native.Blocked:
+        status = "BLOCKED"
+        raise
+    finally:
+        if args.public_summary:
+            summary = public_projection(status, commit, args.rule, args.modes, args.warmup,
+                                        args.duration, proof, results)
+            args.public_summary.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 
 def main():
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=ROOT)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--warmup", type=int, default=60)
     parser.add_argument("--duration", type=int, default=300)
+    parser.add_argument("--public-summary", type=Path)
     parser.add_argument("--rule", choices=("both", "on", "off"), default="both")
     parser.add_argument("--modes", nargs="+", choices=("normal", "monitor", "minimized", "tray", "cycles"))
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
@@ -280,25 +360,23 @@ def main():
     args.output_dir = args.output_dir.resolve()
     if args.warmup < 2 or args.duration < 6 or args.output_dir.is_relative_to(ROOT):
         parser.error("Use an external directory, warmup >= 2 s and duration >= 6 s.")
+    if args.public_summary:
+        args.public_summary = args.public_summary.resolve()
+        if (args.child or args.public_summary.name != "ui05-summary.json" or
+                args.public_summary.exists() or args.public_summary.is_relative_to(ROOT)):
+            parser.error("Public summary requires one fresh external ui05-summary.json file.")
     if args.child:
         run_window(args)
-        return
+        return 0
     sys.path.insert(0, str(ROOT / "src"))
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    results = []
-    for auto in {"both": (False, True), "on": (True,), "off": (False,)}[args.rule]:
-        results.extend(measure(args, auto))
-        (args.output_dir / "ui-resources.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
-    for result in results:
-        if not result["stable"] or result["before"] != results[0]["before"]:
-            raise RuntimeError("Power state changed. Remeasure affected modes; do not compare unlike states.")
-        if not result["visibility_stable"] or not result["minimum_webview_processes"]:
-            raise RuntimeError("Window visibility or WebView2 changed. Remeasure the affected state.")
-        if bool(result["samples"]) != (result["mode"] in ("monitor", "cycles")):
-            raise RuntimeError("Unexpected hardware sampling state.")
-        if bool(result["scans"]) != result["auto"]:
-            raise RuntimeError("Unexpected auto-switch scan state.")
+    try:
+        controller(args)
+    except native.Blocked as error:
+        print(f"UI-05 blocked: {error}", file=sys.stderr)
+        return 2
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
