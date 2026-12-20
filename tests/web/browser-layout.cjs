@@ -35,6 +35,7 @@ fs.mkdirSync(out,{recursive:true});
     });
     await page.goto(pathToFileURL(path.join(root,'src/web/index.html')).href);
     await page.waitForFunction(()=>typeof showHardware==='function'&&!busy);
+    await page.locator('#mode-pro').click();
     await page.evaluate(()=>showHardware({cpu:0,mean:4.1,peak:5.2,base:3.9,power:'接通电源',gpu:[
       {name:'NVIDIA GeForce 测试显卡 '+ 'LongAdapterName'.repeat(8),usage:0,clock:2100,temperature:50,watts:100},
       {name:'NVIDIA GPU · NVIDIA 读数',temperature:45,note:'身份未关联，可能与 Windows 读数重复'},
@@ -47,6 +48,10 @@ fs.mkdirSync(out,{recursive:true});
       await page.evaluate(value=>document.documentElement.dataset.dark=String(value),dark);
       for(const [width,height] of [[1000,700],[667,467],[420,460]]){
         await page.setViewportSize({width,height});
+        if (await page.locator('#show-monitor').isVisible() &&
+          await page.locator('#show-monitor').getAttribute('aria-pressed') !== 'true') {
+          await page.locator('#show-monitor').click();
+        }
         const errors=await page.evaluate(()=>{
           const errors=[];
           for(const row of document.querySelectorAll('#monitor .hardware-gpu')){

@@ -1,28 +1,78 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-mode="normal">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>电源计划管理器</title>
 <link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="workspace.css">
 <header>
-  <strong>电源计划管理器</strong>
-  <p class="active-plan">当前启用：<b id="active-plan">—</b></p>
-  <span id="source"></span>
+  <strong>电源计划管理器<span id="source"></span></strong>
+  <div class="mode-switch" role="group" aria-label="工作模式">
+    <button id="mode-normal" aria-pressed="true">普通模式</button>
+    <button id="mode-pro" aria-pressed="false">专业模式</button>
+  </div>
+  <div class="utility"><button id="refresh">刷新</button><button data-tool="appearance">外观</button></div>
 </header>
 <main>
+  <section id="current" aria-label="当前状态">
+    <button id="live-plan" aria-label="查看当前计划和生效原因">
+      <span class="status-title">当前启用</span>
+      <b id="active-plan">正在核对…</b>
+      <span id="reason"></span>
+    </button>
+    <button id="restore-plan" hidden></button>
+    <button id="return-drafts" hidden></button>
+  </section>
+  <div class="feedback">
+    <p role="status" id="message" tabindex="0"></p>
+    <p role="status" id="auto-message" tabindex="0"></p>
+    <button id="verify" hidden>刷新并核对</button>
+  </div>
+  <section id="normal-view" aria-label="场景预设">
+    <div class="scenario-heading"><h2>选择使用场景</h2><span>先预览，确认后应用</span></div>
+    <div id="scenarios">
+      <button data-preset="quiet" aria-pressed="false">
+        <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M8 15h17a5 5 0 1 0-5-5M5 24h31a6 6 0 1 0-6-6M10 33h15a5 5 0 1 1-5 5"/></svg>
+        <span><strong>清凉静音</strong><span>适合浏览和办公，重负载时峰值性能可能受限。</span></span>
+        <small></small>
+      </button>
+      <button data-preset="performance" aria-pressed="false">
+        <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M28 5 10 27h12l-2 16 18-23H26z" fill="currentColor"/></svg>
+        <span><strong>满血高性能</strong><span>插电游戏或渲染，功耗和风扇噪声可能增加。</span></span>
+        <small></small>
+      </button>
+      <button data-preset="overnight" aria-pressed="false">
+        <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M39 30A17 17 0 0 1 18 8a17 17 0 1 0 21 22z"/><path d="m33 6 2 6 6 2-6 2-2 6-2-6-6-2 6-2z" fill="currentColor" stroke="none"/></svg>
+        <span><strong>夜间挂机</strong><span>插电下载或导出，保持唤醒会持续耗电。</span></span>
+        <small></small>
+      </button>
+      <button data-preset="battery" aria-pressed="false">
+        <svg viewBox="0 0 48 48" aria-hidden="true"><rect x="5" y="13" width="34" height="22" rx="5"/><path d="M44 21v6"/><rect x="10" y="18" width="19" height="12" rx="2" stroke="none" fill="currentColor"/></svg>
+        <span><strong>离电长续航</strong><span>适合移动办公，使用电池时更早熄屏和睡眠。</span></span>
+        <small></small>
+      </button>
+    </div>
+    <section id="scenario-preview" aria-labelledby="preview-title" hidden>
+      <div id="preview-copy" tabindex="0">
+        <h2 id="preview-title"></h2><p id="tradeoff"></p>
+        <div id="preview-impact" aria-live="polite"></div>
+      </div>
+      <div class="actions"><button id="cancel-preview">取消</button>
+        <button id="apply-preview" class="primary" disabled>确认应用</button></div>
+    </section>
+  </section>
+  <section id="pro-view" aria-label="计划和工具" data-pane="detail">
   <aside>
-    <div class="section"><h2>电源计划</h2><button id="refresh">刷新</button></div>
-    <p role="status" id="message"></p>
+    <div class="section"><h2>电源计划</h2><button id="back-to-plan">返回详情</button></div>
     <nav aria-label="电源计划" id="plans"></nav>
     <div class="tools">
       <button data-tool="preset">从预设创建</button><button data-tool="compare">计划对比</button>
       <button data-tool="diagnostics">待机体检</button><button data-tool="files">备份与恢复</button>
-      <button data-tool="appearance">外观</button><button data-tool="behavior">自动切换与托盘</button>
     </div>
-    <p role="status" id="auto-message"></p>
   </aside>
   <article>
     <div class="plan-heading">
+      <button id="browse-plans">计划与工具</button>
       <canvas id="wave" width="1000" height="300" aria-hidden="true"></canvas>
       <h1 id="name">正在读取…</h1>
       <p id="state">—</p>
@@ -34,25 +84,45 @@
         <tr id="sleep-row"><th scope="row"><button data-tool="sleep" title="调整进入睡眠时间">进入睡眠</button></th><td id="sleep-ac">—</td><td id="sleep-dc">—</td></tr>
       </tbody>
     </table>
-    <div class="actions"><button id="activate" disabled>启用此计划</button><button data-tool="advanced">高级设置</button></div>
+    <div class="actions plan-actions"><button id="activate" disabled>启用此计划</button><button data-tool="advanced">高级设置</button>
+      <button id="show-monitor">监控</button><button id="manage-plan" popovertarget="management">管理</button></div>
     <section id="monitor" aria-label="实时硬件状态" hidden></section>
-    <details><summary>计划管理与技术详情</summary><code id="guid">—</code>
+    <div id="management" popover="auto"><h2>计划管理与技术详情</h2><code id="guid">—</code>
       <div class="actions"><button data-tool="copy">复制为新计划</button><button data-tool="rename">重命名</button>
       <button data-tool="delete">删除计划</button><button data-tool="technical">技术详情</button></div>
-    </details>
+      <button popovertarget="management" popovertargetaction="hide">返回</button>
+    </div>
   </article>
+  </section>
+  <section id="automation" aria-label="自动切换">
+    <button id="rule-status"><b id="rule-summary">自动切换</b><span id="rule-target"></span></button>
+    <button id="control-rule" hidden>暂停</button>
+    <button id="configure-rule" data-tool="behavior" aria-label="自动切换与托盘">设置自动切换</button>
+  </section>
 </main>
-<dialog id="panel"><form method="dialog" class="section"><h2 id="panel-title"></h2><button id="close-panel" value="close">关闭</button></form>
+<dialog id="panel" aria-labelledby="panel-title"><form method="dialog" class="section"><h2 id="panel-title"></h2>
+  <button type="button" id="editor-normal" hidden>普通模式</button>
+  <button type="button" id="editor-appearance" hidden>外观</button>
+  <button id="close-panel" value="close">关闭</button></form>
   <section id="panel-body"></section><p id="panel-message" role="status"></p>
+</dialog>
+<dialog id="finish-rule" aria-labelledby="finish-title">
+  <h2 id="finish-title">本轮自动切换仍在生效</h2>
+  <p id="finish-description"></p>
+  <form method="dialog" class="actions">
+    <button value="cancel" autofocus>取消</button>
+    <button value="keep">保留当前计划并继续</button>
+    <button value="restore" class="primary">按规则恢复后继续</button>
+  </form>
 </dialog>
 <template id="editor-template">
   <div class="editor-toolbar">
-    <label class="search-field">搜索<input id="search" type="search" placeholder="名称、分类或 GUID"></label>
-    <label class="check"><input id="hidden-settings" type="checkbox"> 包含系统隐藏项</label>
+    <label class="search-field"><span>搜索</span><input id="search" type="search" aria-label="搜索设置" placeholder="名称、分类或 GUID"></label>
+    <label class="check"><input id="hidden-settings" type="checkbox"> 包含隐藏项</label>
     <p id="draft-status" class="draft-status" role="status" aria-live="polite">无待保存修改</p>
     <button type="button" id="save-all" class="primary" disabled>保存全部</button>
   </div>
-  <p class="muted">右侧可单独保存当前项。“保存全部”会列出所有分类的修改，包括筛选后看不到的项目。</p>
+  <p class="muted editor-help">“保存全部”会列出所有分类的修改，包括筛选后看不到的项目。</p>
   <dialog id="draft-review" aria-labelledby="draft-title">
     <h2 id="draft-title"></h2>
     <ol id="draft-changes" tabindex="0" aria-label="修改明细"></ol>
@@ -63,19 +133,22 @@
       <button type="button" id="confirm-drafts" class="primary">确认保存</button>
     </div>
   </dialog>
-  <div class="editor-grid">
+  <div class="step-nav"><button id="step-back">返回</button><b id="step-name"></b></div>
+  <div class="editor-grid" data-step="categories">
     <nav id="category-nav" class="category-nav" aria-label="设置分类"></nav>
     <div class="setting-pane">
       <p id="setting-count" class="muted"></p>
       <div id="setting-list" class="setting-list" role="group" aria-label="设置列表"></div>
     </div>
     <section id="setting-detail" class="setting-detail" aria-live="polite">
+      <div class="parameters" tabindex="0">
       <p id="setting-info">请选择一个设置。</p>
-      <p id="setting-guid" class="muted guid"></p>
       <label id="raw-label" hidden><input id="raw" type="checkbox"> 使用精确秒数</label>
       <div class="fields"><label>接通电源<span id="ac-field"></span></label><label>使用电池<span id="dc-field"></span></label></div>
-      <div class="actions"><button id="save-setting" disabled>保存当前项</button><button id="visibility">管理 Windows 隐藏项</button></div>
       <p id="save-scope" class="muted">仅保存当前设置，不会保存其他草稿。</p>
+      <details><summary>技术标识</summary><p id="setting-guid" class="muted guid"></p></details>
+      </div>
+      <div class="actions"><button id="save-setting" disabled>保存当前项</button><button id="visibility" aria-label="管理 Windows 隐藏项">管理隐藏项</button></div>
     </section>
   </div>
 </template>
@@ -103,5 +176,6 @@
 <script src="management.js"></script>
 <script src="editor.js"></script>
 <script src="features.js"></script>
+<script src="workspace.js"></script>
 <script src="app.js"></script>
 </html>

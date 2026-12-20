@@ -86,10 +86,15 @@ function recipeRow(parent, item) {
   };
 }
 
-function presetPanel() {
+function presetPanel(back = null) {
   const body = openPanel("从预设创建电源计划");
+  if (back) {
+    returnToEditor = back;
+    el("close-panel").textContent = "返回规则";
+  }
   return runAction(async () => {
     const presets = (await api.operation("presets", {})).value;
+    const scroll = element("div", "", "recipe-list");
     const fields = element("div", "", "fields");
     const mode = selector(fields, "场景", presets.map(p => [p.Id, p.Name]));
     const base = selector(fields, "基底计划", planOptions());
@@ -97,26 +102,38 @@ function presetPanel() {
     name.maxLength = 128;
     const summary = element("p");
     const list = element("div");
-    const actions = element("div", "", "actions");
-    const activate = checkbox(actions, "创建后立即启用");
+    const actions = element("div", "", "actions sticky-actions");
+    const activate = back ? null : checkbox(actions, "创建后立即启用");
+    if (back) actions.append(element("span", "只创建副本，不立即启用", "muted"));
     let readers;
     const create = actionButton("创建独立计划", async () => {
       const items = readers.map(read => read()).filter(Boolean);
       const result = (await api.operation("createPreset", {
-        id: base.value, name: name.value.trim(), items, activate: activate.checked
+        id: base.value, name: name.value.trim(), items, activate: !!activate?.checked, preset: mode.value
       })).value;
       create.disabled = true;
-      selected = result.PlanId;
+      if (!back) selected = result.PlanId;
       const report = [result.Complete ? (result.Activated ? "已创建并启用" : "已创建") : "创建未完整完成",
         "计划 GUID · " + result.PlanId, result.Error, ...result.Failed.map(f =>
           f.Name + " " + f.Side + " · " + f.Error)];
-      if (result.Unconfirmed) report.push("结果未确认，请关闭面板并刷新核对。");
-      else await update();
+      if (result.Notice) report.push(result.Notice);
+      if (result.Unconfirmed) {
+        report.push("结果未确认，请关闭面板并刷新核对。");
+        await window.workspace?.sync();
+      } else {
+        await update();
+        if (back && result.Complete && planStatus === "ready" && plans.some(p => p.id === result.PlanId)) {
+          back(result.PlanId);
+          return "已创建并选中“" + result.Name + "”。取消规则设置仍会保留副本。" + (result.Notice || "");
+        }
+        if (back) report.push("未自动选择新副本。请返回规则并核对现有计划。");
+      }
       return report.filter(Boolean).join("\n");
     });
     create.className = "primary";
     actions.append(create);
-    body.append(fields, summary, list, actions);
+    scroll.append(fields, summary, list);
+    body.append(scroll, actions);
     async function preview(reset) {
       create.disabled = true;
       list.replaceChildren();
@@ -236,15 +253,24 @@ function diagnosticsPanel() {
 }
 
 function behaviorPanel() {
-  const body = openPanel("自动切换与托盘");
+  const title = "自动切换与托盘";
+  const body = openPanel(title);
   return runAction(async () => {
-    const {settings, apps, status} = await api.behavior();
-    const auto = settings.AutoSwitch;
-    const close = selector(body, "点击主窗口关闭按钮时",
-      [["exit", "直接退出程序"], ["tray", "最小化到系统托盘"]], settings.CloseAction);
-    const enabled = checkbox(body, "启用进程自动切换", auto.Enabled);
-    const names = field(body, "触发进程名（用逗号分隔）", element("input"));
-    names.placeholder = "cs2.exe, Premiere.exe";
+    const {settings, apps} = await api.behavior();
+    let auto = settings.AutoSwitch;
+    const form = element("div", "", "rule-form");
+    const actions = element("div", "", "actions sticky-actions");
+    const section = name => {
+      const group = element("fieldset");
+      group.append(element("legend", name));
+      form.append(group);
+      return group;
+    };
+    const appSection = section("1　选择游戏或应用");
+    appSection.append(element("p", "同名进程均会匹配。请选择应用本体，常驻启动器会推迟恢复。", "muted"));
+    const names = field(appSection, "触发进程名（用逗号分隔）", element("input"));
+    names.id = "rule-names";
+    names.placeholder = "game.exe, Premiere.exe";
     names.value = auto.Processes.join(", ");
     const parse = () => new Set(names.value.split(/[,，]/).map(n => n.trim().toLowerCase()).filter(Boolean));
     const details = element("details");
@@ -252,48 +278,122 @@ function behaviorPanel() {
     const list = element("div", "", "app-list");
     const boxes = new Map();
     for (const app of apps) {
-      const box = checkbox(list, app.name + " · " + app.title, auto.Processes.includes(app.name));
-      boxes.set(app.name, box);
+      const key = app.name.toLowerCase();
+      if (boxes.has(key)) continue;
+      const box = checkbox(list, app.name + " · " + app.title, auto.Processes.includes(key));
+      boxes.set(key, box);
       box.onchange = () => {
         const items = parse();
-        if (box.checked) items.add(app.name);
-        else items.delete(app.name);
+        if (box.checked) items.add(key);
+        else items.delete(key);
         names.value = [...items].join(", ");
+        updateNames();
       };
     }
-    if (!apps.length) list.append(emptyState("未发现可添加的应用。"));
-    names.oninput = () => {
-      const items = parse();
-      for (const [name, box] of boxes) box.checked = items.has(name);
-    };
+    if (!apps.length) list.append(emptyState("未发现可添加的应用，请手填进程文件名。"));
     details.append(list);
-    body.append(details);
+    appSection.append(details);
+    const trial = element("p", "", "muted");
+    trial.setAttribute("role", "status");
+    const check = actionButton("仅检查匹配", async () => {
+      const found = await api.check_processes([...parse()]);
+      trial.textContent = found.length ? "当前命中 " + found.length + " 个名称 · " + found.join("、") :
+        "当前未命中。请打开应用并核对文件名和 .exe 后缀。";
+    });
+    check.id = "check-processes";
+    appSection.append(check, trial);
+
+    const planSection = section("2　选择计划和恢复方式");
     const grid = element("div", "", "fields");
-    const options = [["", "请选择计划"], ...planOptions()];
-    const target = selector(grid, "进程启动时启用", options, auto.TargetPlan);
+    const options = () => [["", "请选择计划"], ...planOptions()];
+    const target = selector(grid, "进程启动时启用", options(), auto.TargetPlan);
+    target.id = "rule-target-plan";
     const restore = selector(grid, "全部退出后", [["previous", "恢复触发前的计划"],
       ["plan", "切换至指定计划"]], auto.Restore);
-    const fallback = selector(grid, "指定恢复计划", options, auto.RestorePlan);
-    restore.onchange = () => { fallback.parentElement.hidden = restore.value !== "plan"; };
-    restore.onchange();
+    const fallback = selector(grid, "指定恢复计划", options(), auto.RestorePlan);
+    fallback.id = "rule-fallback";
     const cooldown = field(grid, "回切冷却时间（秒）", element("input"));
     Object.assign(cooldown, {type: "number", min: 3, max: 120, value: auto.CooldownSeconds});
-    body.append(grid);
-    const state = element("p", status.paused ? "自动切换已暂停，保存后可恢复。" :
-      (status.engaged ? "本轮触发进程 · " + status.process : ""), "muted");
+    const interval = selector(grid, "检查间隔（秒）", [3, 4, 5].map(n => [n, n]), auto.IntervalSeconds);
+    const close = selector(grid, "点击主窗口关闭按钮时",
+      [["exit", "直接退出程序"], ["tray", "最小化到系统托盘"]], settings.CloseAction);
+    const create = element("button", "从预设创建副本");
+    create.id = "rule-create";
+    create.onclick = () => {
+      const scrollTop = form.scrollTop;
+      presetPanel(id => {
+        returnToEditor = null;
+        body.replaceChildren(form, actions);
+        el("close-panel").textContent = "关闭";
+        el("panel-title").textContent = title;
+        el("panel-message").textContent = "";
+        for (const select of [target, fallback]) {
+          const chosen = select === target && id ? id : select.value;
+          select.replaceChildren(...options().map(([key, name]) => option(key, name)));
+          select.value = chosen;
+        }
+        describe();
+        form.scrollTop = scrollTop;
+        (id ? target : create).focus();
+      });
+    };
+    planSection.append(grid, create);
+    const confirmSection = section("3　确认执行条件");
+    const summary = element("p", "", "rule-summary");
+    summary.id = "rule-preview";
+    confirmSection.append(summary, element("p", "只改变活动电源计划。应用已运行时，保存并启用后可能在下一轮检查立即切换。", "muted"));
+    const enabled = checkbox(actions, "启用进程自动切换", auto.Enabled);
+    enabled.id = "rule-enabled";
     const save = actionButton("保存设置", async () => {
-      const saved = await api.save_behavior({CloseAction: close.value, AutoSwitch: {
-        Enabled: enabled.checked, TargetPlan: target.value, Processes: [...parse()],
-        Restore: restore.value, RestorePlan: fallback.value, CooldownSeconds: Number(cooldown.value),
-        IntervalSeconds: auto.IntervalSeconds
-      }});
-      names.value = saved.AutoSwitch.Processes.join(", ");
-      state.textContent = "";
-      el("auto-message").textContent = saved.AutoSwitch.Enabled ? "已启用进程自动切换" : "";
+      const config = {Enabled: enabled.checked, TargetPlan: target.value || null, Processes: [...parse()],
+        Restore: restore.value, RestorePlan: fallback.value || null, CooldownSeconds: Number(cooldown.value),
+        IntervalSeconds: Number(interval.value)};
+      const changed = Object.keys(config).some(key => JSON.stringify(config[key]) !== JSON.stringify(auto[key]));
+      const decision = changed ? await window.workspace.decision(enabled.checked ? "替换当前规则" : "关闭自动切换") : {};
+      if (decision.choice === "cancel") return "已取消。原规则仍然有效。";
+      const saved = await api.save_behavior({CloseAction: close.value, AutoSwitch: config}, decision.choice, decision.round);
+      auto = saved.AutoSwitch;
+      names.value = auto.Processes.join(", ");
+      el("auto-message").textContent = "";
+      if (decision.choice === "restore") await update();
+      else await window.workspace.sync();
+      updateNames();
       return "设置已保存。";
     });
     save.className = "primary";
-    body.append(state, save);
+    save.id = "rule-save";
+    actions.append(save);
+    body.append(form, actions);
+
+    function updateNames() {
+      const items = parse();
+      for (const [name, box] of boxes) box.checked = items.has(name);
+      trial.textContent = "";
+      describe();
+    }
+    function describe() {
+      const fixed = restore.value === "plan";
+      fallback.parentElement.hidden = !fixed;
+      const process = [...parse()].join("、");
+      const findName = select => plans.find(p => p.id === select.value)?.name;
+      const fallbackText = fixed ? "切换至“" + (findName(fallback) || "待选择") + "”" : "恢复本轮触发前的计划";
+      const missing = !findName(target) || (fixed && !findName(fallback));
+      const invalid = planStatus !== "ready" || missing || !process || !cooldown.value || !cooldown.checkValidity();
+      summary.textContent = "每 " + interval.value + " 秒检查一次，检测到 " + (process || "待选应用") +
+        " 时切换到“" + (findName(target) || "待选择") + "”。最后一个匹配进程退出后等待 " +
+        (cooldown.value || "待填写") + " 秒，在下一次检查时" + fallbackText + "。" +
+        (close.value === "tray" ? "关闭窗口后驻留托盘，继续监测。" : "关闭窗口将退出并结束监测。") +
+        (enabled.checked && invalid ? " 请核对进程名、计划和冷却时间（3 至 120 秒）。" : "");
+      save.disabled = enabled.checked && invalid;
+      create.disabled = planStatus !== "ready";
+      check.disabled = !process;
+      save.textContent = enabled.checked ? "保存并启用" : "保存设置";
+    }
+    names.oninput = updateNames;
+    form.addEventListener("input", describe);
+    form.addEventListener("change", describe);
+    enabled.onchange = describe;
+    describe();
   });
 }
 
@@ -331,7 +431,8 @@ let monitorGeneration = 0;
 let monitorRunning;
 let samplingGeneration;
 function monitorVisible() {
-  return window.desktopVisible !== false && !document.hidden && api?.hardware_status;
+  return window.desktopVisible !== false && !document.hidden && api?.hardware_status &&
+    (!window.workspace || window.workspace.monitorVisible());
 }
 
 async function sampleHardware(generation = monitorGeneration) {
@@ -380,15 +481,17 @@ window.desktopEvent = async event => {
   if (event.type === "visibility") {
     window.desktopVisible = event.visible;
     syncMonitor();
+    if (event.visible) window.workspace?.needRefresh();
     return;
   }
+  if (event.type === "restore-round") return window.workspace?.restoreRound(event.round);
   if (event.type === "open") {
     if (working || busy) return;
     if (event.tool === "preset" && planStatus !== "ready") return;
     if (el("panel").open) {
       if (!allowClose()) return;
       returnToEditor = null;
-      setDirty(false);
+      if (!window.workspace?.isParked()) setDirty(false);
       el("close-panel").textContent = "关闭";
     }
     return tool(event.tool);
@@ -402,6 +505,15 @@ window.desktopEvent = async event => {
     }
     selected = event.plan;
     await update(true);
+    return;
+  }
+  if (window.workspace && event.type !== "close-busy") {
+    if (event.unconfirmed) {
+      planStatus = "partial";
+      render();
+    }
+    if (event.plan && !event.unconfirmed) window.workspace.needRefresh();
+    else await window.workspace.sync();
     return;
   }
   el("auto-message").textContent = event.message;

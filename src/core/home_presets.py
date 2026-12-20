@@ -10,7 +10,7 @@ import json
 import os
 import uuid
 
-from core import paths, power_plans, presets, settings
+from core import hardware, paths, power_plans, presets, settings
 from core.validation import resolve_guid
 
 NAMES = {"quiet": "清凉静音", "performance": "满血高性能",
@@ -155,6 +155,8 @@ def preview(preset):
         "create": bool(targets and not reusable),
         "default": reusable[0]["id"] if len(reusable) == 1 else ("new" if not options and targets else ""),
     }
+    if preset == "battery" and hardware.battery_present() is False:
+        result.update(create=False, default="", options=[], unavailable="本机未检测到电池，离电参数无法生效。")
     # Includes current values and alignment metadata so a stale preview cannot
     # silently inherit a changed setting when the user confirms.
     result["token"] = _digest([result, original["Items"]])

@@ -4,6 +4,7 @@ let selected;
 let busy = false;
 let api;
 let planStatus = "loading";
+window.workspace?.init();
 
 const standardPlans = {
   "381b4222-f694-41f0-9685-ff5bb260df2e": {name: "平衡", art: "balanced"},
@@ -120,7 +121,7 @@ function render() {
   const plan = plans.find(item => item.id === selected);
   const active = planStatus === "ready" ? plans.find(item => item.active) : undefined;
   const isActive = !!plan && plan.id === active?.id;
-  renderArtwork(plan);
+  if (document.documentElement?.dataset?.mode !== "normal") renderArtwork(plan);
   el("active-plan").textContent = active?.name ?? "无法确认";
   const list = el("plans");
   list.dataset.status = planStatus;
@@ -142,6 +143,7 @@ function render() {
       if (planStatus === "ready") el("message").textContent = "";
       render();
       el("plans").querySelector('[aria-pressed=true]').focus();
+      window.workspace?.showDetail();
     };
     return button;
   }));
@@ -164,11 +166,13 @@ function render() {
   el("activate").disabled = busy || planStatus !== "ready" || !plan || isActive;
   el("refresh").disabled = busy || !api;
   updateTools(plan);
+  window.workspace?.renderStatus();
 }
 
 async function update(activate = false) {
   if (busy || !api || (activate && planStatus !== "ready")) return;
   busy = true;
+  const expected = plans.find(plan => plan.active)?.id;
   if (!activate) planStatus = "loading";
   render();
   const message = el("message");
@@ -184,7 +188,7 @@ async function update(activate = false) {
         message.textContent = summary + " 电源写入已暂停，请点击“刷新”重试。\n" + overview.message;
       }
     } else {
-      plans = await (activate ? api.activate(selected) : api.list_plans());
+      plans = await (activate ? api.activate(selected, expected) : api.list_plans());
       planStatus = "ready";
       message.textContent = activate ? "已启用所选计划。" : "";
     }
@@ -197,38 +201,29 @@ async function update(activate = false) {
     message.textContent = (activate ? "无法确认切换结果。" : "读取计划列表失败。") +
       " 请点击“刷新”核对。\n" + (error.message || String(error));
   } finally {
+    await window.workspace?.sync();
     busy = false;
     render();
+    window.workspace?.afterAction();
   }
 }
 
 el("refresh").onclick = () => update();
 el("activate").onclick = () => update(true);
 async function connect() {
+  if (api) return;
   api = window.pywebview.api;
   el("source").textContent = "本机";
   await loadTheme();
+  window.workspace?.mode(appearance.Workspace, false);
   await update();
   if (api.hardware_status) startMonitor();
 }
 window.addEventListener("pywebviewready", connect, {once: true});
-if (window.pywebview?.api) {
-  connect();
-} else if (location.protocol === "file:") {
-  const demo = Object.entries(standardPlans).map(([id, {name}], i) => ({
-    id, name, active: i === 0,
-    timeouts: {
-      display: {ac: [600, 1200, 300][i], dc: [300, 600, 120][i]},
-      sleep: {ac: [1800, 0, 900][i], dc: [900, 1800, 300][i]}
-    }
-  }));
-  api = {
-    list_plans: () => demo,
-    activate: id => demo.map(p => { p.active = p.id === id; return p; })
-  };
-  el("source").textContent = "模拟预览";
-  document.documentElement.dataset.dark = modeQuery.matches;
-  update();
-} else {
+if (window.pywebview?.api) connect();
+else {
   render();
+  if (location.protocol === "file:" && !window.chrome?.webview) {
+    el("message").textContent = "请启动桌面应用以读取 Windows 电源计划。";
+  }
 }

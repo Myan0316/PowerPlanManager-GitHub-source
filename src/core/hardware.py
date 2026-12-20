@@ -22,6 +22,14 @@ class PowerStatus(ct.Structure):
                 ("saver", ct.c_ubyte), ("seconds", UINT), ("full", UINT)]
 
 
+def battery_present():
+    """A single capability check during a battery preset preview, never a poll."""
+    status = PowerStatus()
+    if not ct.windll.kernel32.GetSystemPowerStatus(ref(status)) or status.flags == 255:
+        return None
+    return not bool(status.flags & 128)
+
+
 class Battery(ct.Structure):
     _fields_ = [("online", ct.c_byte), ("present", ct.c_byte), ("charging", ct.c_byte),
                 ("discharging", ct.c_byte), ("reserved", UINT), ("capacity", UINT),

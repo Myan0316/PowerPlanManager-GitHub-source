@@ -76,6 +76,8 @@ def run_window(args):
             dual = window.evaluate_js("!!document.querySelector('#mode-pro')")
             modes = ["normal", "monitor"] if dual else ["monitor"]
             for mode in modes + ["minimized", "tray"]:
+                if args.modes and mode not in args.modes:
+                    continue
                 if mode == "monitor" and dual:
                     window.evaluate_js("document.querySelector('#mode-pro').click()")
                 elif mode == "minimized":
@@ -83,12 +85,16 @@ def run_window(args):
                 elif mode == "tray":
                     window.hide()
                 time.sleep(args.warmup)
+                before = native.power_state()
                 start = time.monotonic()
                 initial = counts.copy()
                 (directory / (mode + ".start")).touch()
                 time.sleep(args.duration)
                 changes = {key: counts[key] - initial[key] for key in counts}
                 result = dict(mode=mode, auto=args.auto, seconds=time.monotonic() - start, **changes)
+                result["before"] = before
+                result["after"] = native.power_state()
+                result["stable"] = before == result["after"]
                 results.append(result)
                 (directory / (mode + ".end")).write_text(json.dumps(result), encoding="utf-8")
             (directory / "completed.json").write_text(json.dumps(results), encoding="utf-8")
@@ -123,6 +129,8 @@ def measure(args, auto):
                "--warmup", str(args.warmup), "--duration", str(args.duration)]
     if auto:
         command.append("--auto")
+    if args.modes:
+        command.extend(["--modes", *args.modes])
     before = native.power_state()
     child = native.Child(win, None, token["_user_sid"], command,
                          native.isolated_environment(directory / "profile"), directory,
@@ -155,8 +163,9 @@ def measure(args, auto):
             time.sleep(.25)
         if child.wait(2) or not child.clean_naturally():
             raise RuntimeError("The application did not exit cleanly.")
-        if native.power_state() != before:
-            raise RuntimeError("Power state changed during measurement.")
+        after = native.power_state()
+        (directory / "power-state.json").write_text(
+            json.dumps({"before": before, "after": after}, indent=2), encoding="utf-8")
         results = json.loads((directory / "completed.json").read_text(encoding="utf-8"))
         for result in results:
             rows = readings[result["mode"]][1:]
@@ -167,7 +176,8 @@ def measure(args, auto):
                 result[key] = ({"mean": statistics.mean(values), "min": min(values), "max": max(values),
                                 "first": values[0], "last": values[-1]} if values else None)
             result["observations"] = len(rows)
-            print(json.dumps(result), flush=True)
+            print(result["mode"], "auto", auto, "stable", result["stable"],
+                  "samples", result["samples"], "scans", result["scans"], flush=True)
         return results
     finally:
         if counters:
@@ -184,6 +194,8 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--warmup", type=int, default=60)
     parser.add_argument("--duration", type=int, default=300)
+    parser.add_argument("--rule", choices=("both", "on", "off"), default="both")
+    parser.add_argument("--modes", nargs="+", choices=("normal", "monitor", "minimized", "tray"))
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -197,10 +209,12 @@ def main():
     sys.path.insert(0, str(ROOT / "src"))
     args.output_dir.mkdir(parents=True, exist_ok=True)
     results = []
-    for auto in (False, True):
+    for auto in {"both": (False, True), "on": (True,), "off": (False,)}[args.rule]:
         results.extend(measure(args, auto))
         (args.output_dir / "ui-resources.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
     for result in results:
+        if not result["stable"] or result["before"] != results[0]["before"]:
+            raise RuntimeError("Power state changed. Remeasure affected modes; do not compare unlike states.")
         if bool(result["samples"]) != (result["mode"] == "monitor"):
             raise RuntimeError("Unexpected hardware sampling state.")
         if bool(result["scans"]) != result["auto"]:

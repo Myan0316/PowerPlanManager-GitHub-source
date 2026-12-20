@@ -32,11 +32,11 @@ async function loadTheme() {
       accents.System[1] = await api.system_accent();
       applyTheme();
     };
-    await refreshAccent();
-    setInterval(() => {
-      if (!document.hidden && window.desktopVisible !== false) refreshAccent().catch(() => {});
-    }, 3000);
     applyTheme();
+    if (api.system_accent) await refreshAccent();
+    window.addEventListener("focus", () => {
+      if (!document.hidden && window.desktopVisible !== false) refreshAccent().catch(() => {});
+    });
   } catch (error) { el("message").textContent = error.message; }
 }
 
@@ -55,20 +55,23 @@ async function runAction(action) {
   const body = el("panel-body");
   const main = document.querySelector("main");
   const status = dialog.open ? el("panel-message") : el("message");
-  status.textContent = "处理中…如出现 Windows 授权窗口，请确认后再继续。";
+  status.textContent = "正在处理，请稍候…";
+  window.workspace?.renderStatus();
   body.setAttribute("aria-busy", "true");
   body.inert = true;
   main.inert = true;
   try {
     const message = await action();
-    status.textContent = message || "";
+    if (dialog.open || planStatus === "ready" || message) status.textContent = message || "";
   } catch (error) {
     status.textContent = error.message || String(error);
+    await window.workspace?.sync();
   } finally {
     working = false;
     body.removeAttribute("aria-busy");
     body.inert = false;
     main.inert = false;
+    window.workspace?.afterAction();
   }
 }
 
@@ -77,13 +80,15 @@ function openPanel(title, template) {
   const body = el("panel-body");
   body.replaceChildren();
   if (template) body.append(el(template).content.cloneNode(true));
+  window.workspace?.editorTools(template === "editor-template");
   el("panel-message").textContent = "";
   if (!el("panel").open) el("panel").showModal();
+  if (window.workspace) syncMonitor();
   return body;
 }
 function allowClose() {
   if (working) return false;
-  if (!dirty) return true;
+  if (!dirty || window.workspace?.isParked()) return true;
   return confirm("还有 " + draftCount + " 项待保存修改，放弃这些草稿？\n选择“取消”可返回继续编辑。");
 }
 function installCloseHandlers() {
@@ -92,14 +97,17 @@ function installCloseHandlers() {
     if (returnToEditor) {
       e.preventDefault();
       if (!working) { returnToEditor(); returnToEditor = null; }
-    } else if (!working && reviewBeforeClose) {
+    } else if (!working && reviewBeforeClose && !window.workspace?.isParked()) {
       e.preventDefault();
       reviewBeforeClose(true);
     } else if (!allowClose()) e.preventDefault();
   }
   panel.addEventListener("cancel", close);
   panel.querySelector("form").onsubmit = close;
-  panel.addEventListener("close", () => { setDirty(false); });
+  panel.addEventListener("close", () => {
+    if (!panel.open && !window.workspace?.isParked()) setDirty(false);
+    if (window.workspace) syncMonitor();
+  });
   window.addEventListener("beforeunload", e => {
     if (dirty || working) {
       e.preventDefault();
@@ -111,6 +119,7 @@ installCloseHandlers();
 
 function appearancePanel() {
   const body = openPanel("外观");
+  let zone;
   if (api.set_window_size) {
     const field = document.createElement("div");
     field.textContent = "窗口尺寸（下次启动沿用）";
@@ -123,6 +132,7 @@ function appearancePanel() {
       const button = actionButton(text, async () => {
         await api.set_window_size(id);
         appearance.WindowSize = id;
+        if (zone) zone.value = "none";
         for (const item of sizes.children) item.setAttribute("aria-pressed", String(item === button));
         return "已保存窗口尺寸，实际大小受屏幕可用区域限制。";
       });
@@ -131,6 +141,27 @@ function appearancePanel() {
     }
     field.append(sizes);
     body.append(field);
+  }
+  if (api.set_window_zone) {
+    zone = selector(body, "内置分区（按当前屏幕工作区排列）", [
+      ["none", "退出分区，恢复预设窗口"], ["left", "左半屏"], ["right", "右半屏"],
+      ["leftThird", "左侧三分之一"], ["middleThird", "中间三分之一"], ["rightThird", "右侧三分之一"],
+      ["leftWide", "左侧三分之二"], ["rightWide", "右侧三分之二"],
+      ["topLeft", "左上四分之一"], ["topRight", "右上四分之一"],
+      ["bottomLeft", "左下四分之一"], ["bottomRight", "右下四分之一"]
+    ]);
+    zone.id = "window-zone";
+    zone.disabled = true;
+    api.window_zone().then(value => { zone.value = value; }).finally(() => { zone.disabled = false; });
+    zone.onchange = () => runAction(async () => {
+      try {
+        const result = await api.set_window_zone(zone.value);
+        return result === "none" ? "已恢复预设窗口。" : "已应用内置分区。本次运行有效。";
+      } finally {
+        zone.value = await api.window_zone();
+      }
+    });
+    body.append(element("p", "内置分区仅调整本窗口。空间过小时请改用较大分区。", "muted"));
   }
   for (const [key, label, choices] of [
     ["Mode", "明暗模式", [["System","跟随系统"],["Light","浅色"],["Dark","深色"]]],
@@ -162,6 +193,8 @@ async function planFile(action) {
 }
 
 async function tool(action) {
+  if (working || busy) return;
+  el("management")?.hidePopover?.();
   const plan = plans.find(p => p.id === selected);
   if (action === "appearance") return appearancePanel();
   if (action === "preset") return presetPanel();

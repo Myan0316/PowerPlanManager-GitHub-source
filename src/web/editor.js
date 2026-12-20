@@ -135,6 +135,25 @@ function openEditor(plan, target) {
   let categoryButtons = new Map();
   let settingButtons = new Map();
   let matchCount = 0;
+  const stepBack = el("step-back");
+  const steps = stepBack && matchMedia("(max-width: 760px), (max-height: 505px)");
+  const grid = stepBack && el("panel-body").querySelector(".editor-grid");
+  let step = "categories";
+  function showStep(next, focus = true) {
+    if (!grid) return;
+    step = next;
+    grid.dataset.step = step;
+    stepBack.hidden = next === "categories";
+    stepBack.textContent = next === "settings" ? "返回分类" : "返回设置";
+    el("step-name").textContent = {categories: "1　选择分类", settings: "2　选择设置", detail: "3　调整参数"}[step];
+    if (!focus || !steps.matches) return;
+    const button = next === "categories" ? categoryButtons.get(categoryId) :
+      next === "settings" ? settingButtons.get(currentKey) || settingButtons.values().next().value :
+        el("ac-field").firstChild;
+    if (button && !button.disabled) button.focus();
+    else (stepBack.hidden ? el("search") : stepBack).focus();
+  }
+  if (stepBack) stepBack.onclick = () => showStep(step === "detail" ? "settings" : "categories");
 
   function updateSaveState() {
     const key = current && settingKey(current);
@@ -234,6 +253,7 @@ function openEditor(plan, target) {
     currentKey = key;
     updateSettingSelection(settingButtons, currentKey);
     drawInputs();
+    showStep("detail");
     if (focus) settingButtons.get(key)?.focus();
   }
 
@@ -268,11 +288,12 @@ function openEditor(plan, target) {
     settings = snapshot.Settings || [];
     if (categoryId && !settings.some(setting => setting.GroupId === categoryId)) categoryId = "";
     categoryButtons = drawCategoryNav(el("category-nav"), categoryGroups(settings), categoryId,
-      id => { categoryId = id; filter(); }, settings.length);
+      id => { categoryId = id; filter(); showStep("settings"); }, settings.length);
     const previous = currentKey && settings.find(setting => settingKey(setting) === currentKey);
     current = previous;
     currentKey = previous ? settingKey(previous) : undefined;
     filter({initial});
+    if (initial) showStep(preferred && current || !steps?.matches ? "detail" : "categories", false);
     preferred = null;
     updateDraftMarkers();
     return snapshot.SettingsError || "";
@@ -297,10 +318,19 @@ function openEditor(plan, target) {
       "备份成功后保存这一项？"
     ].join("\n");
     if (!confirm(preview)) return;
+    el("panel-message").textContent = "正在保存并核对 · " + settingName(current);
     const result = await writeDraft(draft);
     await update();
-    return "已保存当前项并读回核对。" +
-      (result?.value?.BackupPath ? "备份：" + result.value.BackupPath : "");
+    return "已保存当前项并读回核对。" + (result?.value?.Notice || "") +
+      (result?.value?.BackupPath ? "备份：" + result.value.BackupPath : "") + inactiveNotice();
+  }
+
+  function inactiveNotice() {
+    if (!stepBack || planStatus !== "ready" || !plans.some(p => p.id === plan.id && !p.active)) return "";
+    const activate = el("activate-edited");
+    activate.hidden = false;
+    activate.disabled = false;
+    return " 当前编辑的计划尚未启用，可单独选择“启用此计划”。";
   }
 
   async function writeDraft({baseline, ac, dc}) {
@@ -321,11 +351,15 @@ function openEditor(plan, target) {
 
   async function saveAll(pending, closeAfter) {
     let saved = 0;
+    let backup = "";
+    let warning = "";
     for (const draft of pending) {
       const name = settingName(draft.baseline);
-      el("panel-message").textContent = "正在保存 " + (saved + 1) + "/" + pending.length + " · " + name;
+      el("panel-message").textContent = "正在保存并核对 " + (saved + 1) + "/" + pending.length + " · " + name;
       try {
-        await writeDraft(draft);
+        const result = await writeDraft(draft);
+        backup ||= result?.value?.BackupPath;
+        warning ||= result?.value?.Notice;
         saved++;
       } catch (error) {
         throw Error("已保存并核对 " + saved + " 项，剩余 " + (pending.length - saved) +
@@ -333,8 +367,13 @@ function openEditor(plan, target) {
       }
     }
     await update();
-    if (closeAfter) el("panel").close();
-    return "已保存全部 " + saved + " 项修改并读回核对。";
+    const message = "已保存全部 " + saved + " 项修改并读回核对。" + warning +
+      (backup ? " 首次备份：" + backup : "") + inactiveNotice();
+    if (closeAfter) {
+      el("panel").close();
+      if (stepBack) el("message").textContent = message;
+    }
+    return message;
   }
 
   function reviewDrafts(closeAfter) {
@@ -378,7 +417,7 @@ function openEditor(plan, target) {
   }
 
   el("save-all").onclick = () => reviewDrafts(false);
-  el("search").oninput = () => filter();
+  el("search").oninput = () => { filter(); showStep("settings", false); };
   el("raw").onchange = () => { remember(); drawInputs(); };
   el("hidden-settings").onchange = () => {
     const wanted = el("hidden-settings").checked;
@@ -395,12 +434,32 @@ function openEditor(plan, target) {
   const refresh = actionButton("刷新并核对（保留草稿）", async () => {
     // Only list_plans reconciles an unknown write. Keep the editor open and
     // preserve each draft's original baseline for the next expected-value check.
-    await api.list_plans();
+    const verified = await api.list_plans();
+    if (stepBack) {
+      plans = verified;
+      planStatus = "ready";
+      el("message").textContent = "";
+      await window.workspace.sync();
+      render();
+    }
     const notice = await load(false);
     return notice || "已刷新并核对实际状态，未保存的草稿已保留。";
   });
   refresh.id = "refresh-settings";
   el("save-setting").parentNode.append(refresh);
+  if (stepBack) {
+    refresh.replaceChildren("刷新并核对", element("span", "（保留草稿）"));
+    refresh.setAttribute("aria-label", "刷新并核对（保留草稿）");
+    const activate = actionButton("启用此计划", async () => {
+      selected = plan.id;
+      await update(true);
+      activate.hidden = plans.some(p => p.id === plan.id && p.active) && planStatus === "ready";
+      return el("message").textContent;
+    });
+    activate.id = "activate-edited";
+    activate.hidden = true;
+    refresh.after(activate);
+  }
   el("visibility").onclick = () => {
     const body = el("panel-body");
     const contents = document.createDocumentFragment();
@@ -412,6 +471,7 @@ function openEditor(plan, target) {
       el("panel-title").textContent = title;
       el("panel-message").textContent = message;
       el("close-panel").textContent = "关闭";
+      window.workspace?.editorTools(true);
       el("visibility").focus();
       // BUG-026: visibility changes alter which settings /query returns, so
       // re-read the snapshot on return. Drafts live in this closure and the

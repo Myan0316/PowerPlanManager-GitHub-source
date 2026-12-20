@@ -36,6 +36,7 @@ OVERFLOW_CLASSES = {"NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIs
 TRAY_CLASSES = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd"} | OVERFLOW_CLASSES
 OVERFLOW_LABELS = {"Show hidden icons", "Show Hidden Icons", "显示隐藏的图标", "Hidden icon menu"}
 SAFE_CONTROL_NAMES = {
+    "普通模式", "专业模式", "保存并启用",
     "高级设置", "自动切换与托盘", "点击主窗口关闭按钮时", "直接退出程序",
     "最小化到系统托盘", "启用进程自动切换", "触发进程名（用逗号分隔）",
     "进程启动时启用", "全部退出后", "指定恢复计划", "回切冷却时间（秒）",
@@ -216,6 +217,11 @@ class DesktopUI:
         self.hwnd, _ = wait_for(find, "this instance's main window", 45, self.child)
         self.window = self.desktop.window(handle=self.hwnd).wrapper_object()
         self.window.set_focus()
+        wait_for(lambda: self.matches("专业模式", "Button") or self.matches("高级设置", "Button"),
+                 "workspace or legacy plan view", 30, self.child)
+        if self.matches("专业模式", "Button"):
+            self.click("专业模式")
+            self.record["professional_workspace"] = True
         self.control("高级设置", "Button", timeout=30)
         self.record["real_webview_controls_found"] = True
         return self.window
@@ -426,7 +432,7 @@ class DesktopUI:
         self.checkbox("启用进程自动切换", mode["auto"])
         self.set_text("触发进程名（用逗号分隔）", "ppm_absent_" + plans.suffix + ".exe")
         self.select("进程启动时启用", plans.copies[1]["name"])
-        self.click("保存设置")
+        self.click("保存并启用" if mode["auto"] and self.record.get("professional_workspace") else "保存设置")
         wait_for(lambda: self.text_present("设置已保存。"), "saved preferences", child=self.child)
         path = Path(environment["LOCALAPPDATA"]) / "PowerPlanManager" / "settings.json"
         saved = json.loads(path.read_text(encoding="utf-8"))
