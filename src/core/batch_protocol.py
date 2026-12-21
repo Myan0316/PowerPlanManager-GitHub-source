@@ -74,6 +74,12 @@ def ordered_steps(request):
                    if s in item["target"] and item["target"][s] != item["expected"][s]), key=rank)
 
 
+def session_budget(request):
+    # Reserve preparation and final checks plus time for each write and a
+    # possible undo. This is an admission budget, never a TTL extension.
+    return 25 + 2 * len(ordered_steps(request))
+
+
 def read_index(plan, group=None):
     data = None
     if group:
@@ -268,9 +274,16 @@ class BoundCommands:
             if self.binding or request["requestId"] in self.used:
                 _deny("授权批次重复或上次操作仍在进行。")
             initial = manifest(request, payload["offset"], payload["active"])
-            if (self.used or request["id"] != self.session.plan_id
-                    or digest(initial) != self.session.batch_digest):
+            if self.session.operation == "professional":
+                if not elevation.ENTRY_AUTHORIZATION_AVAILABLE or initial["offset"] != 0:
+                    _deny("不允许复用该授权。")
+                if self.expires - time.time() < session_budget(request):
+                    _deny("剩余授权时间不足，请先重新授权。")
+            elif (self.session.operation != "saveBatch" or self.used
+                  or request["id"] != self.session.plan_id
+                  or digest(initial) != self.session.batch_digest):
                 _deny("授权清单与本批次不一致。")
+            self.exported = False
             self.used.add(request["requestId"])
             self.binding = Binding(request, initial["offset"], initial["active"], read_index(request["id"]))
             self.binding.observe_active()
@@ -281,7 +294,8 @@ class BoundCommands:
             _fields(payload, ("requestId", "number"))
             return self.binding.step(payload["number"], undo=command == "undoStep")
         _fields(payload, ("requestId",))
-        if command == "backupBatch" and not self.exported and self.binding.next == 0:
+        if (command == "backupBatch" and self.session.operation == "saveBatch"
+                and not self.exported and self.binding.next == 0):
             from core.backup_export import export_data
             self.exported = True
             return export_data(self.binding.plan)

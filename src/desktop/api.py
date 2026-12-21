@@ -12,6 +12,7 @@ import webview
 
 from core import (app_list, app_settings, appearance, batch_protocol, elevation, hardware, home_presets,
                   power_plans, processes, presets)
+from desktop.authorization import ParameterGrant
 from desktop.autoswitch import AutoSwitcher
 from desktop.operations import SYSTEM32, execute
 from desktop import login, recovery
@@ -54,6 +55,7 @@ class PlanApi:
             self._settings = app_settings.defaults()
             self._config_issue = str(error)
         self._workspace = "normal"
+        self._grant = None
         self._switcher = AutoSwitcher(guard=self._background_guard, notify=self._notify)
         self._switcher.configure(self._settings["AutoSwitch"])
         self._tray = None
@@ -103,6 +105,7 @@ class PlanApi:
         with self._lock:
             self._closing = True
         self._switcher.stop()
+        self._end_grant()
         with self._monitor_lock:
             self._monitor_paused = True
             self._close_monitor()
@@ -115,6 +118,8 @@ class PlanApi:
     def _display_changed(self, visible):
         self._desktop_visible = visible
         if not visible:
+            if self._grant:
+                self._grant.revoke()
             # Reject requests issued before the native hide even if the JS
             # visibility event cannot be delivered until after the next show.
             self._monitor_min_session = self._monitor_issued_session + 1
@@ -151,7 +156,10 @@ class PlanApi:
     def save_preference(self, field, value):
         with self._exclusive():
             self._ensure_config()
-            if field not in ("StartInTray", "CloseAction"):
+            if field == "ProAuthorization":
+                if value != "onSave" and not self._entry_supported():
+                    raise ValueError("当前版本仅支持保存时按需授权。")
+            elif field not in ("StartInTray", "CloseAction"):
                 raise ValueError("未知的常规设置。")
             if field == "StartInTray" and value and login.status()["state"] != "on":
                 raise ValueError("请先核对并开启 Windows 登录启动。")
@@ -159,6 +167,8 @@ class PlanApi:
                 if not self._tray or not self._tray.available:
                     raise ValueError("托盘不可用，窗口将保持可见。")
             self._settings = app_settings.save_settings({**self._settings, field: value})
+            if field == "ProAuthorization":
+                self._end_grant()
             return self._settings
 
     def application_file(self, action, names):
@@ -377,6 +387,8 @@ class PlanApi:
     def _mark_unknown(self, target):
         self._pending_recovery = target
         self._unknown_state = True
+        if self._grant:
+            self._grant.revoke()
         status = self._switcher.status()
         if status["enabled"] and not status["paused"]:
             self._switcher.pause("电源操作结果未确认，请刷新核对后再继续监测。")
@@ -543,11 +555,54 @@ class PlanApi:
                 self._note_error(error, {"kind": "plans" if choice == "new" else "active"})
                 raise
 
+    def _entry_supported(self):
+        return bool(elevation.ENTRY_AUTHORIZATION_AVAILABLE and self._tray
+                    and self._tray.events and not elevation.is_process_elevated())
+
+    def authorization_status(self):
+        available = self._entry_supported()
+        grant = self._grant
+        return {"available": available,
+                "policy": self._settings["ProAuthorization"] if available else "onSave",
+                "expires": grant.expires if grant and grant.active else None,
+                "elevated": elevation.is_process_elevated()}
+
+    def _end_grant(self):
+        grant, self._grant = self._grant, None
+        if grant is not None:
+            grant.close()
+
+    def end_authorization(self):
+        with self._exclusive():
+            self._end_grant()
+            return self.authorization_status()
+
+    def authorize_parameters(self):
+        # This endpoint is only called by an explicit confirmation click.
+        with self._exclusive():
+            self._require_known_state()
+            if (not self._entry_supported() or self._settings["ProAuthorization"] != "onEntry"
+                    or self._workspace != "pro" or not self._ready or not self._desktop_visible):
+                raise ValueError("当前无法申请专业模式授权，仍可浏览和编辑草稿。")
+            self._end_grant()
+            self._grant = ParameterGrant()
+            try:
+                if not self._desktop_visible:
+                    raise ValueError("窗口已隐藏，请重新确认。")
+                self._grant.start()
+            except Exception:
+                self._end_grant()
+                raise
+            return self.authorization_status()
+
     def set_workspace(self, workspace):
-        with self._appearance_lock:
+        with self._exclusive(), self._appearance_lock:
             prefs = appearance.read_appearance()
             appearance.save_appearance(prefs["Mode"], prefs["Accent"], workspace=workspace)
             self._workspace = workspace
+            if workspace != "pro":
+                self._end_grant()
+            return self.authorization_status()
 
     def _custom_copy(self, identifier):
         if identifier in self._copies:
@@ -569,10 +624,24 @@ class PlanApi:
             return deepcopy(reply)
         self._require_known_state()
         target = recovery.operation_target("saveBatch", request)
+        authorization = None
+        if (self._entry_supported() and self._settings["ProAuthorization"] == "onEntry"
+                and batch_protocol.ordered_steps(request)):
+            try:
+                if not self._grant or self._workspace != "pro" or not self._desktop_visible:
+                    raise ValueError("尚未授权，请确认后选择授权并保存。")
+                self._grant.require_budget(request)
+                authorization = self._grant
+            except ValueError as error:
+                reply = {"backup": None, "value": {"requestId": identifier, "planId": request["id"],
+                         "status": "rejected", "items": [], "notice": str(error),
+                         "activeRefresh": "notNeeded", "backupPath": None}}
+                self._batches[identifier] = (signature, deepcopy(reply))
+                return reply
         self._switcher.invalidate_scan()
         notify = self._tray.post if self._tray else None
         try:
-            reply = execute("saveBatch", _notify=notify, **request)
+            reply = execute("saveBatch", _notify=notify, _authorization=authorization, **request)
             result = reply["value"]
             if result["status"] == "unknown":
                 self._mark_unknown(target)

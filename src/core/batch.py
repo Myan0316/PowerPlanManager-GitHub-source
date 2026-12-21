@@ -93,6 +93,8 @@ class BatchRun:
     def _backup_denied(self, plan):
         if self.plan != plan:
             raise ValueError("备份目标不匹配。")
+        if self.authorization is not None:
+            raise ValueError("普通权限无法备份。请结束连续授权并改用保存时按需授权。")
         if not self.bound:
             self._authorize()
         return self._command("backupBatch")

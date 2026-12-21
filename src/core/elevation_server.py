@@ -852,7 +852,7 @@ def _serve_channel(config: HelperConfig, channel, executor: Callable) -> int:
     state = {"last_seq": 0, "used": set()}
     # Batch commands are stateful. Only this authenticated connection owns
     # their manifest, next step and undo history. No generic primitive access.
-    if config.session.operation == "saveBatch":
+    if config.session.operation in ("saveBatch", "professional"):
         from core.batch_protocol import BoundCommands
         executor = BoundCommands(config.session, config.expires).execute
     while time.time() <= config.expires:

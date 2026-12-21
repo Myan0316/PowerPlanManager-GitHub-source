@@ -36,6 +36,9 @@ PROTOCOL_VERSION = 1
 MAX_MESSAGE = 64 * 1024
 MAX_RESULT_MESSAGE = 1024
 SESSION_TTL_SECONDS = 300
+# Release gate. A preference, CLI argument or JS request cannot opt the
+# helper into cross-batch reuse before its independent review is complete.
+ENTRY_AUTHORIZATION_AVAILABLE = False
 CONNECT_TIMEOUT_SECONDS = 25
 REQUEST_TIMEOUT_SECONDS = 60
 STAGING_ID = r"^[0-9a-f]{32}$"
@@ -100,6 +103,8 @@ REQUIRED_FIELDS = {
     # Read-only wake timers and sleep requests.
     "diagnostics": set(),
 }
+if ENTRY_AUTHORIZATION_AVAILABLE:
+    REQUIRED_FIELDS["professional"] = set()
 ALLOWED_OPERATIONS = frozenset(REQUIRED_FIELDS)
 
 
