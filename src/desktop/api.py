@@ -12,6 +12,7 @@ import webview
 
 from core import (app_list, app_settings, appearance, batch_protocol, elevation, hardware, home_presets,
                   power_plans, processes, presets)
+from core.version import VERSION
 from desktop.authorization import ParameterGrant
 from desktop.autoswitch import AutoSwitcher
 from desktop.operations import SYSTEM32, execute
@@ -133,7 +134,7 @@ class PlanApi:
                 threading.Thread(target=pause, name="PauseMonitor", daemon=True).start()
 
     def preferences(self):
-        return {"settings": self._settings, "issue": self._config_issue,
+        return {"settings": self._settings, "version": VERSION, "issue": self._config_issue,
                 "login": login.status(), "tray": bool(self._tray and self._tray.available)}
 
     def _ensure_config(self):
@@ -696,6 +697,10 @@ class PlanApi:
                 return {"backup": None, "value": {"requestId": request["requestId"],
                         "planId": request["id"], "status": "busy", "items": [],
                         "notice": str(error), "backupPath": None, "activeRefresh": "notNeeded"}}
+        if action == "snapshot":
+            # Read-only presentation request. A stale result is discarded by
+            # the renderer and never participates in write validation.
+            return execute(action, **values)
         if action in ("appearance", "setAppearance"):
             with self._appearance_lock:
                 result = execute(action, **values)

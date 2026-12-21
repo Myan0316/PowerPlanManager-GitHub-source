@@ -4,6 +4,7 @@ let selected;
 let busy = false;
 let api;
 let planStatus = "loading";
+let reconciling = false;
 window.workspace?.init();
 
 const standardPlans = {
@@ -125,17 +126,25 @@ function render() {
   el("active-plan").textContent = active?.name ?? "无法确认";
   const list = el("plans");
   list.dataset.status = planStatus;
+  const previousScroll = list.scrollTop;
   list.replaceChildren(...plans.map(item => {
     const button = document.createElement("button");
     button.textContent = item.name;
     button.dataset.art = standardPlans[item.id]?.art ?? "custom";
+    button.dataset.id = item.id;
+    button.title = item.name;
+    const twins = plans.filter(p => p.name === item.name);
+    if (twins.length > 1) button.append(element("span", "同名 " + (twins.indexOf(item) + 1), "twin"));
+    button.append(element("span", "", "plan-drafts"));
     button.disabled = busy;
     button.setAttribute("aria-pressed", String(item.id === selected));
-    button.setAttribute("aria-label", item.name + (item.id === active?.id ? "，当前启用" : "") +
+    button.setAttribute("aria-label", item.name + (twins.length > 1 ? "，同名 " + (twins.indexOf(item) + 1) : "") +
+      (parameters.count(item.id) ? "，有 " + parameters.count(item.id) + " 项修改" : "") +
+      (item.id === active?.id ? "，当前启用" : "") +
       (item.id === selected ? "，正在查看" : ""));
     if (item.id === active?.id) {
       const badge = document.createElement("small");
-      badge.textContent = "当前启用";
+      badge.textContent = "✓ 已启用";
       button.append(badge);
     }
     button.onclick = () => {
@@ -147,6 +156,9 @@ function render() {
     };
     return button;
   }));
+  filterPlans();
+  list.scrollTop = previousScroll;
+  el("name").title = plan?.name || "";
   el("name").textContent = plan?.name ?? (planStatus === "loading" ? "正在读取计划…" : "无法读取计划列表");
   el("name").dataset.long = String((plan?.name.length ?? 0) > 7);
   el("state").dataset.active = String(isActive);
@@ -170,17 +182,58 @@ function render() {
     }
   }
   el("state").textContent = plan
-    ? (isActive ? "当前启用 · 正在查看" :
+    ? (isActive ? "✓ 已启用" :
       planStatus === "ready" ? "未启用 · 正在查看" : "当前启用状态未确认 · 正在查看")
     : "—";
-  el("activate").textContent = isActive ? "当前已启用" : "启用此计划";
+  el("activate").hidden = isActive;
+  el("activate").textContent = "启用此计划";
   el("activate").disabled = busy || planStatus !== "ready" || !plan || isActive;
   el("refresh").disabled = busy || !api;
   updateTools(plan);
   window.workspace?.renderStatus();
 }
 
-async function update(activate = false, reconcile = true, menuActive) {
+function filterPlans() {
+  const term = el("filter-plans").value.trim().toLowerCase();
+  const list = el("plans");
+  let count = 0;
+  for (const button of list.querySelectorAll("button")) {
+    button.hidden = !button.title.toLowerCase().includes(term) && !button.dataset.id.includes(term);
+    if (!button.hidden) count++;
+  }
+  list.dataset.empty = String(!count && !!term);
+}
+
+async function refreshPlans() {
+  if (busy || working || !api || reconciling) return;
+  reconciling = true;
+  try {
+    await reconcilePlans();
+  } finally {
+    reconciling = false;
+  }
+}
+
+async function reconcilePlans() {
+  window.workspace?.cancelPreview(false);
+  parameters.invalidate();
+  const pending = parameters.pending();
+  if (pending) {
+    try { await api.report_lost_batch(pending.request); }
+    catch {
+      el("message").textContent = "无法与桌面端核对上次写入，请稍后刷新。";
+      return;
+    }
+  }
+  await update();
+  if (pending && !parameters.pending()) {
+    const count = pending.page.drafts.size;
+    el("message").textContent = pending.page.deleted ? "原计划已删除。请复制草稿另存或放弃。" :
+      "已核对系统现值。" + (count ? "还有 " + count + " 项草稿需要处理。" : "提交的值已在系统中读回。");
+  }
+}
+
+async function update(activate = false, reconcile = true, menuActive, target = selected) {
   if (busy || !api || (activate && planStatus !== "ready")) return;
   busy = true;
   const expected = menuActive ?? plans.find(plan => plan.active)?.id;
@@ -193,14 +246,16 @@ async function update(activate = false, reconcile = true, menuActive) {
       const overview = await api.plan_overview(reconcile);
       plans = overview.plans;
       planStatus = overview.status;
-      if (planStatus === "ready") message.textContent = "";
+      parameters.overview(overview);
+      if (planStatus === "ready") message.textContent = overview.reconciled?.notice || "";
       else {
         const summary = planStatus === "partial" ? "计划列表部分可读。" : "读取计划列表失败。";
         message.textContent = summary + " 电源写入已暂停，请点击“刷新”重试。\n" + overview.message;
       }
     } else {
-      plans = await (activate ? api.activate(selected, expected) : api.list_plans());
+      plans = await (activate ? api.activate(target, expected) : api.list_plans());
       planStatus = "ready";
+      parameters.overview({plans, status: "ready"});
       message.textContent = activate ? "已启用所选计划。" : "";
     }
     if (!plans.some(p => p.id === selected)) {
@@ -215,23 +270,39 @@ async function update(activate = false, reconcile = true, menuActive) {
     await window.workspace?.sync();
     busy = false;
     render();
+    await parameterEditor.refresh();
     window.workspace?.afterAction();
   }
 }
 
-el("refresh").onclick = () => update();
+el("filter-plans").oninput = filterPlans;
+el("refresh").onclick = refreshPlans;
+el("name").tabIndex = 0;
+el("name").onclick = () => {
+  if (planStatus !== "ready" || working || busy) return;
+  const body = openPanel("所选计划");
+  body.append(element("p", el("name").textContent), element("code", selected));
+};
+el("name").onkeydown = e => {
+  if (e.key === "Enter" || e.key === " ") { e.preventDefault(); el("name").click(); }
+};
 el("activate").onclick = () => update(true);
 async function connect() {
   if (api) return;
   api = window.pywebview.api;
   el("source").textContent = "本机";
   window.performance?.mark?.("bridge-ready");
-  await loadTheme();
-  window.performance?.mark?.("theme-ready");
-  window.workspace?.mode(appearance.Workspace, false);
-  await update();
-  window.performance?.mark?.(planStatus === "ready" ? "plans-ready" : "plans-failed");
-  if (api.hardware_status) startMonitor();
+  const theme = loadTheme().then(() => {
+    window.performance?.mark?.("theme-ready");
+    return window.workspace?.mode(appearance.Workspace, false);
+  });
+  const overview = update().then(() => {
+    window.performance?.mark?.(planStatus === "ready" ? "plans-ready" : "plans-failed");
+  });
+  await Promise.all([theme, overview]);
+  requestAnimationFrame(() => {
+    if (planStatus === "ready") window.performance?.mark?.("workspace-ready");
+  });
 }
 window.addEventListener("pywebviewready", connect, {once: true});
 if (window.pywebview?.api) connect();

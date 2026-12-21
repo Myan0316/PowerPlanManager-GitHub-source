@@ -1,0 +1,499 @@
+// One settings dialog, with one independent draft for the running rule.
+const preferences = (() => {
+  const titles = {general: "常规", appearance: "外观", rules: "自动切换",
+    permission: "权限", monitor: "监控", about: "关于"};
+  const narrow = matchMedia("(max-width: 619px)");
+  const body = () => el("preferences");
+  const dialog = () => el("settings");
+  const actions = () => el("settings-actions");
+  let tab, data, running = false, dirty = false, trigger;
+
+  function note(text = "") {
+    el("settings-note").textContent = text;
+  }
+
+  function button(label, click, cls = "") {
+    const b = element("button", label, cls);
+    b.type = "button";
+    b.onclick = click;
+    return b;
+  }
+
+  function mark(changed) {
+    if (dirty === changed) return;
+    dirty = changed;
+    parameters.setRuleDirty(changed);
+  }
+
+  async function work(action) {
+    if (running) return;
+    running = true;
+    dialog().setAttribute("aria-busy", "true");
+    el("settings-close").disabled = true;
+    el("settings-back").disabled = true;
+    for (const node of [body(), actions(), el("settings-nav")]) node.inert = true;
+    note("正在处理…");
+    const focus = document.activeElement;
+    try {
+      const result = await action();
+      note(result || "");
+    } catch (error) {
+      note(error.message || String(error));
+      await window.workspace.sync();
+    } finally {
+      dialog().removeAttribute("aria-busy");
+      for (const node of [body(), actions(), el("settings-nav")]) node.inert = false;
+      el("settings-close").disabled = el("settings-back").disabled = false;
+      running = false;
+      if (dialog().open && focus?.isConnected && focus.getClientRects().length && !focus.disabled) {
+        focus.focus({preventScroll: true});
+      }
+      window.workspace.afterAction();
+    }
+  }
+
+  function mayLeave() {
+    if (running || pendingAppearance || working) return false;
+    if (dirty && !confirm("自动切换规则尚未保存，放弃这次修改？")) return false;
+    mark(false);
+    return true;
+  }
+
+  function close() {
+    if (!mayLeave()) return;
+    dialog().close();
+    body().replaceChildren();
+    actions().replaceChildren();
+    tab = "";
+    if (trigger?.isConnected && trigger.getClientRects().length) trigger.focus({preventScroll: true});
+    syncMonitor();
+  }
+
+  function row(label, control, hint = "") {
+    const group = element("div", "", "preference");
+    const title = element("strong", label);
+    control.setAttribute("aria-label", label);
+    group.append(title, control);
+    if (hint) group.append(element("p", hint, "preference-note"));
+    body().append(group);
+    return group;
+  }
+
+  function toggle(checked) {
+    const input = element("input", "", "toggle");
+    input.type = "checkbox";
+    input.setAttribute("role", "switch");
+    input.checked = checked;
+    return input;
+  }
+
+  function select(entries, chosen) {
+    const input = element("select", "", "short-value");
+    input.append(...entries.map(([key, label]) => option(key, label)));
+    input.value = chosen;
+    return input;
+  }
+
+  function saveField(input, field, after) {
+    input.onchange = () => work(async () => {
+      const prop = input.type === "checkbox" ? "checked" : "value";
+      try {
+        data.settings = await api.save_preference(field, input[prop]);
+        await after?.();
+        await window.workspace.sync();
+        return "已保存。";
+      } finally {
+        input[prop] = data.settings[field];
+      }
+    });
+  }
+
+  function general() {
+    const {settings, login, tray, issue} = data;
+    if (issue) {
+      body().append(element("p", issue, "notice"), button("备份原文件并重置", () => {
+        if (!confirm("备份后重置常规设置、权限偏好和自动切换规则？外观和电源计划将保留。")) return;
+        work(async () => {
+          data = await api.reset_preferences();
+          el("auto-message").textContent = "";
+          body().replaceChildren();
+          general();
+          return "已重置，原文件保存在 settings.json.bak。";
+        });
+      }));
+    }
+    const registered = login.state === "on";
+    const moved = login.state === "moved";
+    const startup = toggle(registered || moved);
+    startup.disabled = !!issue || !["on", "off", "moved"].includes(login.state);
+    const status = row("Windows 登录时启动", startup, login.message);
+    function change(action) {
+      work(async () => {
+        try {
+          await api.change_login(action, login.token);
+          return action === "disable" ? "已移除本程序的登录启动项。" : "已核对 Windows 登录启动项。";
+        } finally {
+          startup.checked = registered || moved;
+          data = await api.preferences();
+          body().replaceChildren();
+          general();
+        }
+      });
+    }
+    startup.onchange = () => change(startup.checked ? "enable" : "disable");
+    if (moved) {
+      const repair = button("修复路径", () => {
+        if (confirm("更新登录启动路径？\n\n原路径　" + login.oldPath + "\n新路径　" + login.newPath)) change("repair");
+      });
+      repair.disabled = !!issue;
+      status.append(repair);
+    }
+    const hide = toggle(settings.StartInTray);
+    hide.disabled = !!issue || !registered || !tray;
+    row("登录后收入托盘", hide, "仅登录启动时生效。手动打开会显示已有窗口。");
+    saveField(hide, "StartInTray");
+    const close = select([["exit", "退出程序"], ["tray", "收入托盘"]], settings.CloseAction);
+    close.disabled = !!issue;
+    close.options[1].disabled = !tray;
+    row("关闭窗口时", close, tray ? "收入托盘后，已开启的自动切换会继续运行。" : "托盘不可用，窗口将保持可见。");
+    saveField(close, "CloseAction");
+  }
+
+  async function permission() {
+    const grant = await api.authorization_status();
+    parameterEditor.showGrant(grant);
+    body().replaceChildren();
+    const current = grant.expires ? "参数写入已授权，" + new Date(grant.expires * 1000).toLocaleTimeString() + " 到期" :
+      grant.elevated ? "主程序已是管理员进程" : "普通权限 · 参数写入尚未授权";
+    body().append(element("p", current));
+    if (grant.expires) body().append(button("结束授权", () => work(async () => {
+      await api.end_authorization();
+      await permission();
+      return "已结束授权，未提交的草稿已保留。";
+    })));
+    if (grant.available) {
+      const policy = select([["onSave", "保存时按需申请"], ["onEntry", "主动进入专业模式时"]], grant.policy);
+      row("申请参数写入权限", policy, "连续授权最长 5 分钟，回到普通模式、隐藏窗口或锁屏后立即结束。");
+      saveField(policy, "ProAuthorization", permission);
+    } else body().append(element("h4", "保存时按需申请"));
+    body().append(element("p", "浏览和编辑无需授权。确认保存后，Windows 可能请求一次授权。本批只处理一个计划。"),
+      element("p", "便携版不支持以管理员权限自动启动。后台规则不会借用参数写入授权。", "muted"));
+  }
+
+  function monitorInfo() {
+    body().append(element("h4", "前台按需采样"),
+      element("p", "在专业模式打开“硬件监控”后约每 2 秒更新一次。离开页面、最小化、锁屏或收入托盘时停止。"),
+      element("p", "可读取 Windows 提供的供电、电池、CPU、GPU 和热区数据。部分显卡读数取决于本机驱动和访问权限。"),
+      element("p", "本版不安装监控驱动，不在后台记录历史。应用自动切换使用独立的进程检查。", "muted"));
+  }
+
+  function about() {
+    body().append(element("h4", "电源计划管理器 v" + data.version),
+      element("p", "PowerPlanManager · Windows x64 便携版"),
+      element("p", "程序数据位于 %LOCALAPPDATA%\\PowerPlanManager。备份与恢复位于专业模式的工具菜单中。"),
+      element("p", "参数草稿只保存在本次运行中。导出应用名单只包含进程名。"),
+      button("打开备份目录", () => work(async () => { await api.open_backups(); })),
+      element("p", "使用与分发条款见随附的 LICENSE.txt。第三方许可见随附的 licenses 目录。", "muted"));
+  }
+
+  function navigate(next, force = false) {
+    if (!force && (tab === next || !mayLeave())) return;
+    tab = next;
+    dialog().dataset.detail = String(!!tab);
+    el("settings-title").textContent = narrow.matches && tab ? titles[tab] : "设置";
+    for (const b of el("settings-nav").children) b.setAttribute("aria-pressed", String(b.dataset.tab === next));
+    note();
+    body().replaceChildren();
+    body().scrollTop = 0;
+    actions().replaceChildren();
+    el("preference-title").textContent = titles[tab] || "";
+    if (!tab) return;
+    if (tab === "general") general();
+    if (tab === "appearance") appearancePanel(body());
+    if (tab === "permission") work(permission);
+    if (tab === "rules") rules();
+    if (tab === "monitor") monitorInfo();
+    if (tab === "about") about();
+    if (narrow.matches) el("settings-back").focus();
+  }
+
+  async function open(initial) {
+    if (!api || working || dialog().open) return;
+    trigger = document.activeElement;
+    parameterEditor.remember();
+    dialog().showModal();
+    syncMonitor();
+    const requested = initial || (narrow.matches ? "" : "general");
+    data = null;
+    await work(async () => { data = await api.preferences(); });
+    if (data && dialog().open) navigate(requested, true);
+  }
+
+  function back() {
+    const current = tab;
+    navigate("");
+    if (!tab) el("settings-nav").querySelector('[data-tab="' + current + '"]')?.focus();
+  }
+
+  function init() {
+    for (const [id, label] of Object.entries(titles)) {
+      const b = button(label, () => { if (data) navigate(id); });
+      b.dataset.tab = id;
+      el("settings-nav").append(b);
+    }
+    el("settings-close").onclick = close;
+    el("settings-back").onclick = back;
+    dialog().oncancel = e => {
+      e.preventDefault();
+      if (narrow.matches && tab) back();
+      else close();
+    };
+    narrow.addEventListener("change", () => {
+      if (!dialog().open || !data) return;
+      if (!tab && !narrow.matches) navigate("general", true);
+      el("settings-title").textContent = narrow.matches && tab ? titles[tab] : "设置";
+    });
+  }
+
+  function rules() {
+    let original = data.settings.AutoSwitch;
+    let names = [...original.Processes];
+    let selectedNames = new Set();
+    const root = element("div", "", "rule-form");
+    const enabled = toggle(original.Enabled);
+    enabled.id = "rule-enabled";
+    row("启用自动切换", enabled);
+    const runtime = element("p", window.workspace.ruleState().summary || "规则未运行", "muted");
+    runtime.id = "rule-runtime";
+    root.append(runtime, element("p", "按进程名匹配，同名程序也会触发。请核对主程序和启动器的区别。", "muted"));
+    const toolbar = element("div", "", "actions app-actions");
+    const menu = element("div", "", "app-menu");
+    menu.hidden = true;
+    const slot = element("div", "", "app-source");
+    const list = element("div", "", "app-list");
+    const pager = element("nav", "", "pager");
+    pager.setAttribute("aria-label", "应用名单分页");
+    const trial = element("p", "", "muted");
+    trial.setAttribute("role", "status");
+    const add = button("添加应用", () => {
+      menu.hidden = !menu.hidden;
+      add.setAttribute("aria-expanded", String(!menu.hidden));
+    });
+    add.setAttribute("aria-expanded", "false");
+    const importList = button("导入", () => browse("import"));
+    const exportList = button("导出", () => {
+      clearSource();
+      const chosen = selectedNames.size ? names.filter(n => selectedNames.has(n)) : names;
+      slot.append(element("p", "仅包含应用名称，不包含路径、计划或授权信息。"));
+      const save = items => work(async () => {
+        const count = await api.application_file("export", items);
+        if (count) clearSource();
+        return count ? "已导出 " + count + " 个应用名称。" : "已取消导出。";
+      });
+      if (selectedNames.size) slot.append(button("导出已选 " + chosen.length + " 项", () => save(chosen)));
+      slot.append(button("导出全部 " + names.length + " 项", () => save(names)), button("取消", clearSource));
+    });
+    const trialButton = button("试匹配", () => work(async () => {
+      const matches = await api.check_processes(names);
+      trial.textContent = matches.length ? "命中 " + matches.length + " 个应用 · " + matches.join("、") :
+        "尚未发现匹配的进程，请核对游戏或应用的主程序名称。";
+    }));
+    trialButton.id = "check-processes";
+    toolbar.append(add, importList, exportList, trialButton);
+    menu.append(button("浏览 EXE 文件", () => browse("select")),
+      button("从运行中选择", runningApps), button("输入进程名", manual));
+    root.append(toolbar, menu, slot, list, pager, trial);
+
+    function clearSource() {
+      menu.hidden = true;
+      add.setAttribute("aria-expanded", "false");
+      slot.replaceChildren();
+    }
+
+    function updateNames(next) {
+      names = next;
+      selectedNames = new Set([...selectedNames].filter(name => names.includes(name)));
+      trial.textContent = "";
+      clearSource();
+      drawNames();
+      describe();
+    }
+
+    function drawNames() {
+      displayPages(list, pager, names, name => {
+        const line = element("div", "", "process-item");
+        const mark = checkbox(line, name, selectedNames.has(name));
+        mark.onchange = () => {
+          if (mark.checked) selectedNames.add(name);
+          else selectedNames.delete(name);
+          exportList.textContent = selectedNames.size ? "导出 (" + selectedNames.size + ")" : "导出";
+        };
+        const remove = button("移除", () => updateNames(names.filter(n => n !== name)));
+        remove.setAttribute("aria-label", "移除 " + name);
+        line.append(remove);
+        return line;
+      }, 6);
+      if (!names.length) list.append(emptyState("尚未添加应用，可直接选择未运行的 EXE。"));
+      exportList.textContent = selectedNames.size ? "导出 (" + selectedNames.size + ")" : "导出";
+      exportList.disabled = trialButton.disabled = !names.length;
+    }
+
+    function accept(result, importing = false) {
+      if (!result) return;
+      const errors = result.invalid;
+      if (!importing && !errors.length && !result.merge.overflow) {
+        updateNames(result.merge.names);
+        return "新增 " + result.added.length + " 个，重复 " + result.duplicates + " 个。";
+      }
+      if (!importing) {
+        if (errors.length) return "第 " + errors.join("、") + " 项无效。请填写本机 EXE 文件名，不能包含路径。";
+        return "第 " + result.merge.overflow + " 项超出 64 个应用上限，未截断名单。";
+      }
+      clearSource();
+      slot.append(element("strong", "导入预览"));
+      const choice = selector(slot, "导入方式", [["merge", "合并到当前名单"], ["replace", "替换当前名单"]]);
+      const summary = element("p");
+      const details = element("details");
+      const accept = button("确认导入到草稿", () => {
+        const mode = result[choice.value];
+        updateNames(mode.names);
+        note("名单已放入规则草稿。保存规则后才会生效。");
+      });
+      slot.append(summary, details, accept, button("取消导入", clearSource));
+      function describeImport() {
+        const mode = result[choice.value];
+        summary.textContent = "新增 " + result.added.length + " 个，重复 " + result.duplicates +
+          " 个，无效 " + errors.length + " 个，将移除 " + mode.removed.length + " 个。" +
+          (errors.length ? " 名单第 " + errors.join("、") + " 项无效。" : "") +
+          (mode.overflow ? " 第 " + mode.overflow + " 项将超出 64 个应用上限。" : "");
+        details.replaceChildren(element("summary", "查看新增和将移除的名称"),
+          element("p", "新增 · " + (result.added.join("、") || "无")),
+          element("p", "移除 · " + (mode.removed.join("、") || "无")));
+        accept.disabled = !!errors.length || !!mode.overflow;
+      }
+      choice.onchange = describeImport;
+      describeImport();
+    }
+
+    function browse(action) {
+      clearSource();
+      work(async () => accept(await api.application_file(action, names), action === "import"));
+    }
+
+    function addNames(incoming) {
+      return work(async () => accept(await api.preview_processes(names, incoming)));
+    }
+
+    function manual() {
+      clearSource();
+      const field = element("input");
+      field.type = "text";
+      field.id = "rule-names";
+      field.placeholder = "game.exe, studio.exe";
+      field.setAttribute("aria-label", "输入进程名，用逗号分隔");
+      function add() {
+        addNames(field.value.split(/[,，]/).map(value => value.trim()));
+      }
+      field.onkeydown = e => {
+        if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); add(); }
+      };
+      slot.append(field, button("添加", add), button("取消", clearSource));
+      field.focus();
+    }
+
+    function runningApps() {
+      clearSource();
+      work(async () => {
+        const result = await api.behavior();
+        const incoming = new Set();
+        const appList = element("div", "", "running-apps");
+        const controls = element("nav", "", "pager");
+        displayPages(appList, controls, result.apps, app => {
+          const item = element("div");
+          const ch = checkbox(item, app.name + " · " + app.title, incoming.has(app.name));
+          ch.onchange = () => ch.checked ? incoming.add(app.name) : incoming.delete(app.name);
+          return item;
+        }, 5);
+        if (!result.apps.length) slot.append(emptyState(result.appsError || "未发现可添加的桌面应用。"));
+        else slot.append(appList, controls, button("添加已选应用", () => addNames([...incoming])));
+        slot.append(button("取消", clearSource));
+      });
+    }
+
+    const options = () => [["", "请选择计划"], ...planOptions()];
+    const grid = element("div", "", "fields");
+    const target = selector(grid, "应用运行时启用", options(), original.TargetPlan);
+    target.id = "rule-target-plan";
+    const restore = selector(grid, "全部退出后", [["previous", "恢复上一个计划"], ["plan", "切换至指定计划"]], original.Restore);
+    const fallback = selector(grid, "恢复到", options(), original.RestorePlan);
+    fallback.id = "rule-fallback";
+    const create = button("从预设创建副本", () => presetPanel(id => {
+      for (const input of [target, fallback]) {
+        const chosen = input === target ? id : input.value;
+        input.replaceChildren(...options().map(([key, name]) => option(key, name)));
+        input.value = chosen;
+      }
+      describe();
+      note("已选择新副本。取消规则编辑仍会保留该副本。");
+      target.focus();
+    }));
+    create.id = "rule-create";
+    const advanced = element("details");
+    advanced.append(element("summary", "冷却时间与检查间隔"));
+    const extra = element("div", "", "fields");
+    const cooldown = field(extra, "冷却时间（3～120 秒）", element("input"));
+    Object.assign(cooldown, {type: "number", min: 3, max: 120, required: true, value: original.CooldownSeconds});
+    const interval = selector(extra, "检查间隔（秒）", [3, 4, 5].map(n => [n, n]), original.IntervalSeconds);
+    advanced.append(extra);
+    const summary = element("p", "", "rule-summary");
+    summary.id = "rule-preview";
+    root.append(grid, create, advanced, summary);
+    body().append(root);
+    function current() {
+      return {Enabled: enabled.checked, Processes: names, TargetPlan: target.value || null,
+        Restore: restore.value, RestorePlan: fallback.value || null, CooldownSeconds: Number(cooldown.value),
+        IntervalSeconds: Number(interval.value)};
+    }
+    const save = button("保存规则", () => work(async () => {
+      const config = current();
+      const reply = await window.workspace.decision(config.Enabled ? "替换自动切换规则" : "关闭自动切换");
+      if (reply.choice === "cancel") return "已取消，旧规则仍然有效。";
+      try {
+        data.settings = await api.save_behavior({AutoSwitch: config}, reply.choice, reply.round);
+        original = data.settings.AutoSwitch;
+        updateNames([...original.Processes]);
+        return original.Enabled ? "已保存并启用，下一次检查会按新规则处理。" : "规则已保存，自动切换已关闭。";
+      } finally {
+        if (reply.choice === "restore") await update(false, false);
+        else await window.workspace.sync();
+      }
+    }), "primary");
+    save.id = "rule-save";
+    actions().append(button("取消", close), save);
+    function describe() {
+      const config = current();
+      const fixed = restore.value === "plan";
+      fallback.parentElement.hidden = !fixed;
+      const plan = select => plans.find(p => p.id === select.value)?.name;
+      const missing = !plan(target) || fixed && !plan(fallback);
+      const invalid = !cooldown.checkValidity() || !Number.isInteger(config.CooldownSeconds);
+      const fault = invalid ? "请填写 3～120 之间的整数秒。" :
+        missing ? "请选择有效的目标和恢复计划。" : !names.length ? "请添加应用。" : "";
+      summary.textContent = "任一应用运行时切到“" + (plan(target) || "待选择") +
+        "”，全部退出 " + (cooldown.value || "—") + " 秒后" +
+        (fixed ? "切换到“" + (plan(fallback) || "待选择") + "”" : "恢复上一个计划") + "。" + fault;
+      const changed = Object.keys(config).some(k => JSON.stringify(config[k]) !== JSON.stringify(original[k]));
+      mark(changed);
+      create.disabled = planStatus !== "ready" || window.workspace.unknown();
+      save.disabled = !!data.issue || !changed || invalid || (enabled.checked && (!!fault || create.disabled));
+    }
+    enabled.onchange = describe;
+    grid.onchange = extra.oninput = extra.onchange = describe;
+    drawNames();
+    describe();
+    if (data.issue) note("设置文件无法核对。请先在常规设置中确认重置。");
+  }
+
+  return {init, open};
+})();
+

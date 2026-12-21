@@ -1,16 +1,5 @@
 // Dialogs keep the target plan fixed while an operation is in progress.
 let working = false;
-let dirty = false;
-let draftCount = 0;
-let returnToEditor;
-let reviewBeforeClose;
-function setDirty(value, count = value ? 1 : 0, review = null) {
-  reviewBeforeClose = value ? review : null;
-  draftCount = value ? Math.max(Number(count) || 0, 1) : 0;
-  if (dirty === value) return;
-  dirty = value;
-  api?.mark_draft?.(value);
-}
 const modeQuery = matchMedia("(prefers-color-scheme: dark)");
 const accents = {System: ["系统强调色", "AccentColor"], Ocean: ["海洋蓝", "#2563eb"],
   Forest: ["森林绿", "#16805d"], Iris: ["鸢尾紫", "#7953bf"], Amber: ["暖琥珀", "#aa630e"],
@@ -113,37 +102,25 @@ function openPanel(title, template) {
   const body = el("panel-body");
   body.replaceChildren();
   if (template) body.append(el(template).content.cloneNode(true));
-  window.workspace?.editorTools(template === "editor-template");
+  el("close-panel").textContent = "关闭";
   el("panel-message").textContent = "";
   if (!el("panel").open) el("panel").showModal();
   if (window.workspace) syncMonitor();
   return body;
 }
-function allowClose() {
-  if (working) return false;
-  if (!dirty || window.workspace?.isParked()) return true;
-  return confirm("还有 " + draftCount + " 项待保存修改，放弃这些草稿？\n选择“取消”可返回继续编辑。");
-}
 function installCloseHandlers() {
   const panel = document.getElementById("panel");
-  function close(e) {
-    if (pendingAppearance) return e.preventDefault();
-    if (returnToEditor) {
-      e.preventDefault();
-      if (!working) { returnToEditor(); returnToEditor = null; }
-    } else if (!working && reviewBeforeClose && !window.workspace?.isParked()) {
-      e.preventDefault();
-      reviewBeforeClose(true);
-    } else if (!allowClose()) e.preventDefault();
-  }
-  panel.addEventListener("cancel", close);
-  panel.querySelector("form").onsubmit = close;
-  panel.addEventListener("close", () => {
-    if (!panel.open && !window.workspace?.isParked()) setDirty(false);
-    if (window.workspace) syncMonitor();
+  const preventBusy = e => { if (working) e.preventDefault(); };
+  panel.addEventListener("cancel", preventBusy);
+  panel.querySelector("form").onsubmit = preventBusy;
+  panel.addEventListener("close", () => { if (window.workspace) syncMonitor(); });
+  // Keep a WebView reload from bypassing the per-plan native exit prompt.
+  window.addEventListener("keydown", e => {
+    if ((e.key === "F5" || e.ctrlKey && e.key.toLowerCase() === "r") &&
+        (parameters.dirty() || working || pendingAppearance)) e.preventDefault();
   });
   window.addEventListener("beforeunload", e => {
-    if (dirty || working || pendingAppearance) {
+    if (working || pendingAppearance) {
       e.preventDefault();
       e.returnValue = "";
     }
@@ -151,8 +128,7 @@ function installCloseHandlers() {
 }
 installCloseHandlers();
 
-function appearancePanel() {
-  const body = openPanel("外观");
+function appearancePanel(body) {
   for (const [key, label, choices] of [
     ["Mode", "明暗模式", [["System","跟随系统"],["Light","浅色"],["Dark","深色"]]],
     ["Accent", "强调色", Object.entries(accents).map(([id, value]) => [id, value[0]])]
@@ -200,6 +176,9 @@ function appearancePanel() {
         // Both preferences share one file. Compose each write from the last successful pair.
         appearanceWrite = appearanceWrite.then(async () => {
           const next = {...appearance, [key]: id};
+          const previous = appearance;
+          appearance = next;
+          applyTheme();
           try {
             if (key === "Accent" && id === "System" && api.system_accent) {
               accents.System[1] = await api.system_accent();
@@ -209,6 +188,8 @@ function appearancePanel() {
             applyTheme();
             note.textContent = "";
           } catch (error) {
+            appearance = previous;
+            applyTheme();
             display(appearance[key]);
             note.textContent = "外观未保存，已恢复原值。" + (error.message || String(error));
           } finally {
@@ -229,19 +210,22 @@ async function planFile(action) {
   if (!result) return "";
   if (action === "export") return "已导出：" + result.value;
   selected = result.value.Id;
+  parameters.invalidate();
   await update();
   return "已创建新计划：" + result.value.Name;
 }
 
 async function tool(action) {
-  if (working || busy) return;
+  if (working || (busy && action !== "settings")) return;
   if (el("management")?.open) el("management").close();
+  if (el("tools-menu")?.open) el("tools-menu").close();
   const plan = plans.find(p => p.id === selected);
-  if (action === "appearance") return appearancePanel();
+  if (action === "settings") return preferences.open();
   if (action === "preset") return presetPanel();
   if (action === "compare") return comparePanel();
   if (action === "diagnostics") return diagnosticsPanel();
-  if (action === "behavior") return behaviorPanel();
+  if (action === "behavior") return preferences.open("rules");
+  if (action === "visibility" && plan) return openVisibility(plan);
   if (action === "files") {
     const body = openPanel("备份与恢复");
     const path = document.createElement("p");
@@ -261,12 +245,12 @@ async function tool(action) {
     const pre = document.createElement("pre");
     body.append(pre);
     return runAction(async () => {
-      const data = (await api.operation("snapshot", {id: plan.id})).value;
+      const data = await parameters.snapshot(plan.id, false);
       pre.textContent = (data.Version ? "电源计划管理器 v" + data.Version + "\n\n" : "") + data.RawOutput;
       return data.SettingsError;
     });
   }
-  if (["advanced", "display", "sleep"].includes(action)) return openEditor(plan, action);
+  if (["advanced", "display", "sleep"].includes(action)) return parameterEditor.open(plan, action);
   let name;
   if (action === "copy" || action === "rename") {
     name = prompt(action === "copy" ? "新计划名称" : "重命名计划（修改前自动备份）",
@@ -275,6 +259,7 @@ async function tool(action) {
   } else if (action === "delete" && !confirm("删除“" + plan.name + "”？\n" + plan.id + "\n备份成功后才会删除。")) return;
   await runAction(async () => {
     const result = await api.operation(action, {id: plan.id, expected: plan.name, name});
+    parameters.invalidate(plan.id);
     if (result.value?.Id) selected = result.value.Id;
     await update();
     return result.backup ? "操作完成。备份：" + result.backup : "操作完成";
@@ -287,8 +272,8 @@ function updateTools(plan) {
     const missingCommon = ["display", "sleep"].includes(action) &&
       (plan?.timeouts[action]?.ac == null && plan?.timeouts[action]?.dc == null);
     button.disabled = missingCommon || !api?.operation || busy ||
-      (planStatus !== "ready" && !["appearance", "diagnostics", "behavior"].includes(action)) ||
-      (!plan && !["files","appearance","diagnostics","behavior"].includes(action))
+      (planStatus !== "ready" && !["settings", "diagnostics", "behavior"].includes(action)) ||
+      (!plan && !["files","settings","diagnostics","behavior"].includes(action))
       || (action === "compare" && plans.length < 2)
       || (action === "delete" && (plan?.active || plans.length <= 1));
     if (!api?.operation) button.title = "请打开桌面版使用此功能";

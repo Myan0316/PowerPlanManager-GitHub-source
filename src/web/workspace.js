@@ -5,103 +5,100 @@ window.workspace = (() => {
   const find = id => plans.find(plan => plan.id === id);
   const active = () => planStatus === "ready" ? plans.find(plan => plan.active) : null;
   const text = error => error?.message || String(error);
-  const compact = matchMedia("(max-width: 719px), (max-height: 485px)");
-  const narrow = matchMedia("(max-width: 639px), (max-height: 414px)");
+  const narrow = matchMedia("(max-width: 719px)");
   let home = {};
   let statusSequence = 0;
-  let modeWrite = Promise.resolve();
-  let parked;
-  let lastEditorFocus;
+  let screen = "plans";
+  let changingMode = false;
   let scenario;
   let previewSequence = 0;
   let previewQueue = Promise.resolve();
-  let monitorPane = false;
   let visibleRefresh = false;
   let pendingTool;
   let checkingFocus = false;
 
-  function mode(value, persist = true) {
-    if (working || (persist && busy)) return;
-    cancelPreview(false);
-    const next = value === "pro" ? "pro" : "normal";
-    root.dataset.mode = next;
-    if (next === "pro") renderArtwork(find(selected));
-    for (const name of ["normal", "pro"]) {
-      el("mode-" + name).setAttribute("aria-pressed", String(name === next));
-    }
-    if (next === "pro" && parked) resumeEditor();
-    if (persist && api?.set_workspace) {
-      modeWrite = modeWrite.then(() => api.set_workspace(next)).catch(error => {
-        el("message").textContent = "未能记住界面模式。" + text(error);
-      });
-    }
-    renderStatus();
-    layout();
-  }
-
-  function editorTools(visible) {
-    el("editor-normal").hidden = el("editor-appearance").hidden = !visible;
-  }
-
-  function parkEditor(appearanceOnly = false) {
-    if (working || el("draft-review")?.open || !el("editor-normal") || parked) return;
-    const contents = document.createDocumentFragment();
-    const body = el("panel-body");
-    parked = {
-      contents, title: el("panel-title").textContent, message: el("panel-message").textContent,
-      focus: lastEditorFocus,
-      scroll: [...body.querySelectorAll("*")].filter(n => n.scrollTop).map(n => [n, n.scrollTop])
-    };
-    contents.append(...body.childNodes);
-    editorTools(false);
-    if (appearanceOnly) {
-      returnToEditor = resumeEditor;
-      appearancePanel();
-      el("close-panel").textContent = "返回编辑";
-      el("close-panel").focus();
-    } else {
-      el("panel").close();
-      mode("normal");
-      el("return-drafts").focus();
-    }
-  }
-
-  function resumeEditor() {
-    if (!parked) return;
-    const saved = parked;
-    parked = null;
-    el("panel-body").replaceChildren(saved.contents);
-    el("panel-title").textContent = saved.title;
-    el("panel-message").textContent = saved.message;
-    el("close-panel").textContent = "关闭";
-    editorTools(true);
-    if (!el("panel").open) el("panel").showModal();
-    el("save-all").dispatchEvent(new Event("editor-resumed"));
-    for (const [node, value] of saved.scroll) node.scrollTop = value;
-    if (saved.focus?.getClientRects().length) saved.focus.focus({preventScroll: true});
-    else el("search").focus();
-    renderStatus();
-  }
-
   function layout() {
-    if (!compact.matches) monitorPane = false;
+    const pro = root.dataset.mode === "pro";
+    el("normal-view").hidden = pro;
+    el("pro-view").hidden = !pro || screen !== "plans";
+    el("editor-view").hidden = !pro || screen !== "editor";
+    el("monitor-view").hidden = !pro || screen !== "monitor";
     if (!narrow.matches) el("pro-view").dataset.pane = "detail";
-    el("pro-view").dataset.monitor = String(monitorPane);
-    el("show-monitor").textContent = monitorPane ? "参数" : "监控";
-    el("show-monitor").setAttribute("aria-pressed", String(monitorPane));
+    root.dataset.screen = pro ? screen : "normal";
     syncMonitor();
   }
 
+  async function mode(value, persist = true, resume = true) {
+    if (persist && (working || busy || changingMode)) return;
+    const next = value === "pro" ? "pro" : "normal";
+    const entry = persist && next === "pro" && root.dataset.mode === "normal";
+    if (persist && next === root.dataset.mode) return;
+    parameterEditor.remember();
+    cancelPreview(false);
+    if (screen === "monitor") screen = "plans";
+    if (!resume) screen = "plans";
+    if (persist) changingMode = true;
+    try {
+      let grant;
+      if (persist && api?.set_workspace) {
+        grant = await api.set_workspace(next);
+        appearance.Workspace = next;
+        parameterEditor.showGrant(grant);
+      }
+      root.dataset.mode = next;
+      for (const name of ["normal", "pro"]) {
+        el("mode-" + name).setAttribute("aria-pressed", String(name === next));
+      }
+      layout();
+      if (next === "pro") {
+        renderArtwork(find(selected));
+        if (screen === "editor") parameterEditor.resume();
+      }
+      renderStatus();
+      if (entry && grant?.available && grant.policy === "onEntry" && !grant.expires) {
+        el("entry-authorization").showModal();
+      }
+    } catch (error) {
+      el("message").textContent = "切换模式失败。" + text(error);
+    } finally {
+      changingMode = false;
+      renderStatus();
+    }
+  }
+
   function monitorVisible() {
-    return root.dataset.mode === "pro" && !el("panel").open && !el("finish-rule").open &&
-      !el("management").open && el("pro-view").dataset.pane === "detail" &&
-      (!compact.matches || monitorPane);
+    return !el("monitor-view").hidden && !document.querySelector("dialog[open]");
+  }
+
+  function showEditor() {
+    screen = "editor";
+    layout();
+    renderStatus();
   }
 
   function showDetail(focus = true) {
+    screen = "plans";
     el("pro-view").dataset.pane = "detail";
     layout();
+    renderStatus();
     if (narrow.matches && focus) el("browse-plans").focus();
+  }
+
+  async function continueEditing() {
+    const pages = parameters.dirtyPages();
+    if (!pages.length) return;
+    const current = parameterEditor.current();
+    if (root.dataset.mode === "normal") await mode("pro", true, false);
+    if (root.dataset.mode !== "pro") return;
+    if (pages.length === 1) return parameterEditor.open(pages[0]);
+    const body = openPanel("选择要继续编辑的计划");
+    for (const page of pages) {
+      const b = element("button", page.name + " · " + page.drafts.size + " 项 · " +
+        (page.deleted ? "计划已删除" : page.id.slice(0, 8)));
+      b.onclick = () => { el("panel").close(); parameterEditor.open(page); };
+      body.append(b);
+      if (current === page) b.focus();
+    }
   }
 
   function setPrevious(button, target, action, label) {
@@ -126,45 +123,67 @@ window.workspace = (() => {
     const current = active();
     const state = home.status || {};
     el("refresh").disabled = working || busy || !api;
-    const appearanceButton = document.querySelector("header [data-tool=appearance]");
-    appearanceButton.disabled = working || busy || !api?.operation;
-    if (home.unknown && el("save-all")) {
-      el("save-all").disabled = true;
-      el("save-setting").disabled = true;
-    }
+    el("settings-button").disabled = working || changingMode || !api?.operation;
+    const unknown = home.unknown || !!parameters.pending();
+    el("manage-plan").disabled = !find(selected) || busy || working || !current;
+    el("more-tools").disabled = !api || busy || working;
+    el("show-monitor").disabled = !api?.hardware_status || working;
+    parameterEditor.status();
     if (home.unknown && el("reveal")) el("reveal").disabled = el("restore-visibility").disabled = true;
     el("current").dataset.verified = String(!!current);
     el("live-plan").setAttribute("aria-label", "当前启用 · " + (current?.name || "无法确认") + " · " + reason());
     el("reason").textContent = reason();
-    el("verify").hidden = !["failed", "partial"].includes(planStatus);
+    el("verify").hidden = !unknown && !["failed", "partial"].includes(planStatus);
     el("verify").disabled = busy || working;
+    el("refresh").hidden = !el("verify").hidden;
+    el("live-plan").disabled = busy || working;
+    if (unknown) el("active-plan").textContent = "当前计划未确认";
     const back = el("return-drafts");
-    back.hidden = !parked || root.dataset.mode !== "normal";
-    back.textContent = (draftCount ? "有 " + draftCount + " 项待保存，" : "") + "返回编辑";
+    const drafts = parameters.dirtyPages();
+    back.hidden = !drafts.length || (root.dataset.mode === "pro" && !drafts.some(p => p.deleted));
+    back.disabled = busy || working || changingMode;
+    back.textContent = drafts.length === 1 ? "继续编辑" + drafts[0].name + " · " + drafts[0].drafts.size + " 项" :
+      "继续编辑 · " + drafts.length + " 个计划";
+    back.title = back.textContent;
+    for (const b of el("plans").querySelectorAll("[data-id]")) {
+      const count = parameters.count(b.dataset.id);
+      const tag = b.querySelector(".plan-drafts");
+      tag.hidden = !count;
+      tag.textContent = count ? count + " 项修改" : "";
+    }
     const restore = el("restore-plan");
     const previous = home.previous;
-    if (state.engaged && !state.overridden) {
+    if (unknown) setPrevious(restore);
+    else if (state.engaged && !state.overridden) {
       setPrevious(restore, find(state.restore), () => restoreRound(state.round), "现在恢复并跳过本轮");
     } else if (previous && current?.id === previous.from) {
       const target = find(previous.to);
-      setPrevious(restore, target, () => runAction(async () => {
+      if (!target) {
+        setPrevious(restore, current, async () => {
+          await mode("pro", true, false);
+          showDetail();
+          el("filter-plans").focus();
+        }, "原计划已不存在 · 查看计划");
+        restore.textContent = restore.title = "原计划已不存在 · 查看计划";
+      } else setPrevious(restore, target, () => runAction(async () => {
         if (!confirm("恢复上一个计划“" + target.name + "”？")) return;
         await api.restore_previous(previous.from, previous.to);
         await update();
         return active()?.id === previous.to ? "已恢复“" + target.name + "”。" : "恢复后未能核对，请刷新。";
-      }), "恢复上一个计划");
+      }), "恢复到");
     } else setPrevious(restore);
     const summary = home.summary || (api?.home_status ? "正在读取规则状态…" : "自动切换已关闭");
     const target = state.enabled ? "→ " + (find(state.target)?.name || "待核对") : "";
     const configure = el("configure-rule");
     const off = state.enabled === false && !home.unknown && !state.paused && !state.issue;
     const waiting = state.enabled && !state.engaged && !state.paused && !state.issue && !home.unknown;
-    el("rule-summary").textContent = off ? "设置自动切换" : summary;
-    el("rule-target").textContent = off ? "已关闭" : target;
+    el("automation").hidden = off || !state.enabled && !state.paused && !state.issue;
+    el("rule-summary").textContent = waiting && narrow.matches ? "等待应用" : summary;
+    el("rule-target").textContent = target;
     configure.dataset.waiting = String(!!waiting);
     if (el("rule-runtime")) el("rule-runtime").textContent = summary;
-    configure.title = [summary, target, "自动切换与托盘"].filter(Boolean).join(" · ");
-    configure.setAttribute("aria-label", "自动切换与托盘 · " + summary + " " + target);
+    configure.title = [summary, target, "自动切换"].filter(Boolean).join(" · ");
+    configure.setAttribute("aria-label", "自动切换 · " + summary + " " + target);
     el("automation").dataset.warning = String(!!(home.unknown || state.paused || state.issue));
     el("control-rule").hidden = !state.enabled;
     el("control-rule").disabled = working || busy || (state.paused && home.unknown);
@@ -186,7 +205,11 @@ window.workspace = (() => {
     }
     el("normal-view").dataset.preview = String(!!scenario);
     el("scenario-preview").hidden = !scenario;
-    for (const name of ["normal", "pro"]) el("mode-" + name).disabled = working || busy;
+    for (const name of ["normal", "pro"]) {
+      const b = el("mode-" + name);
+      b.disabled = working || busy || changingMode || !api;
+      b.title = working ? "正在核对，完成后可切换模式" : "";
+    }
   }
 
   async function sync() {
@@ -196,7 +219,8 @@ window.workspace = (() => {
       const data = await api.home_status();
       if (request !== statusSequence) return;
       home = data;
-      if (home.unknown) {
+      if (home.issue) el("auto-message").textContent = home.issue;
+      if (home.unknown || parameters.pending()) {
         planStatus = "partial";
         el("message").textContent = "写入结果未确认。请先刷新并核对，确认前已停止新的写入。";
         render();
@@ -223,17 +247,25 @@ window.workspace = (() => {
     const body = el("preview-impact");
     body.replaceChildren();
     const available = data.options.filter(o => o.stamp);
+    el("tradeoff").textContent = "当前启用“" + data.previousName + "”。" + data.summary;
+    if (!data.unavailable && (data.create || data.duplicate || data.chooseBase)) {
+      const options = data.baseOptions.map((p, i) => [p.id, (i + 1) + ". " + p.name]);
+      if (data.chooseBase) options.unshift(["", "没有平衡计划，请选择基底"]);
+      const base = selector(body, "新副本基底", options, data.chooseBase ? "" : data.base);
+      base.onchange = () => preview(scenario.button, base.value || null);
+    }
     const choices = [["", "请选择处理方式"]];
-    const labels = {verified: "复用已核对的副本", custom: "使用自定义副本", sameName: "使用同名计划", base: "使用已符合的计划"};
+    const labels = {verified: "使用已有副本", other: "使用其他配方的副本", custom: "使用自定义副本", sameName: "使用同名计划", base: "使用已符合的计划"};
     data.options.forEach((item, i) => {
       const title = labels[item.kind] + " · " + item.name + (item.active ? "（当前启用）" : "");
       if (item.stamp) choices.push([item.id, (data.options.length > 1 ? (i + 1) + ". " : "") + title]);
       else body.append(element("p", item.name + " 的参数无法核对，不能直接复用。", "notice"));
     });
+    if (data.duplicate) choices.push(["newCopy", "另建新副本 · " + data.newName]);
     if (data.create) choices.push(["new", "创建新副本 · " + data.newName]);
     let select;
     if (data.options.length && (choices.length > 2 || !data.default) && choices.length > 1) {
-      body.append(element("p", "已有自定义、同名或多个候选计划。复用只切换计划，保留已有参数。"));
+      body.append(element("p", "使用已有计划只切换，不修改其参数。", "muted"));
       select = selector(body, "选择要启用的计划", choices, data.default);
       select.id = "scenario-choice";
       select.onchange = draw;
@@ -245,14 +277,38 @@ window.workspace = (() => {
       const item = available.find(o => o.id === choice);
       note.replaceChildren();
       scenario.choice = choice;
-      scenario.ready = (choice === "new" && data.create) || (!!item && !item.active);
-      if (choice === "new") {
-        note.append(element("p", "将以“" + data.baseName + "”为基础，新建并启用“" + data.newName +
-          "”。只修改副本中的 " + data.targets.length + " 项设置，核对通过后才启用。"));
-        const details = element("details");
-        details.append(element("summary", "查看将调整的设置"), element("p", data.targets.map(t =>
-          t.Name + "（" + (t.Ac != null && t.Dc != null ? "接电和电池" : t.Ac != null ? "接电" : "电池") + "）").join("、")));
-        note.append(details);
+      const creating = choice === "new" || choice === "newCopy";
+      el("tradeoff").textContent = "当前启用“" + data.previousName + "”。" +
+        (item ? "复用已有计划将保留它的实际参数。" : data.summary);
+      scenario.ready = (creating && !data.chooseBase && !!(data.create || data.duplicate)) || (!!item && !item.active);
+      if (creating && data.chooseBase) {
+        note.append(element("p", "本机未找到平衡计划，请先指定基底。", "notice"));
+      } else if (creating) {
+        note.append(element("p", "将以“" + data.baseName + "”新建“" + data.newName +
+          "”，仅调整副本的 " + data.targets.length + " 项设置。"));
+        for (const side of ["Ac", "Dc"]) {
+          const changes = data.items.filter(row => row[side]?.Changed);
+          const label = side === "Ac" ? "插电" : "电池";
+          const primary = changes.slice(0, 3).map(row =>
+            row.Name + " → " + formatted(row, row[side].Target));
+          note.append(element("p", label + " · " + (primary.join("、") || "保持基底") +
+            (changes.length > 3 ? " 等 " + changes.length + " 项" : "")));
+        }
+        const adjusted = data.items.filter(row => row.Status === "aligned").length;
+        note.append(element("p", "按本机步长调整 " + adjusted + " 项，不完全支持 " + data.skipped.length +
+          " 项。" + (data.limited ? "核心项受限，效果可能有限。" : ""), "muted"));
+        const detail = element("details");
+        detail.append(element("summary", "查看参数"));
+        for (const row of data.items) {
+          if (!row.Ac) continue;
+          const value = side => {
+            const part = row[side];
+            return formatted(row, part.Current) + (part.Changed ? " → " + formatted(row, part.Target) : "") +
+              (part.Note ? "（" + part.Note + "）" : part.Changed ? "" : "（已符合）");
+          };
+          detail.append(element("p", row.Name + "　插电 " + value("Ac") + " · 电池 " + value("Dc")));
+        }
+        note.append(detail, inheritedDetails(data.principal));
       } else if (item) {
         note.append(element("p", (item.active ? "当前已启用" : "将直接启用") + "“" + item.name + "”。不会重写参数或创建副本。"));
       } else if (choices.length === 1) {
@@ -265,16 +321,16 @@ window.workspace = (() => {
         for (const row of data.skipped) details.append(element("p", row.name + " · " + row.reason));
         note.append(details);
       }
-      el("apply-preview").textContent = item?.active ? "当前已启用" : choice === "new" ? "创建并应用" : "确认应用";
+      el("apply-preview").textContent = item?.active ? "当前已启用" : creating ? "创建并启用" : "启用已有计划";
       renderStatus();
     }
     draw();
   }
 
-  function preview(button) {
+  function preview(button, base = null) {
     const key = button.dataset.preset;
     const request = ++previewSequence;
-    scenario = {key};
+    scenario = {key, button, base};
     el("preview-title").textContent = button.querySelector("strong").textContent;
     el("tradeoff").textContent = button.querySelector("span span").textContent;
     el("preview-impact").textContent = "正在核对设备和已有计划…";
@@ -286,7 +342,7 @@ window.workspace = (() => {
     previewQueue = previewQueue.then(async () => {
       if (request !== previewSequence) return;
       try {
-        const data = await api.preview_scenario(key);
+        const data = await api.preview_scenario(key, base);
         if (request !== previewSequence) return;
         scenario.token = data.token;
         impact(data);
@@ -298,13 +354,16 @@ window.workspace = (() => {
 
   function applyPreview() {
     if (!scenario?.ready || busy || working) return;
-    const {key, token, choice} = scenario;
+    const {key, token, choice, base, button, expired} = scenario;
+    if (expired) return preview(button);
+    let keepPreview = false;
     scenario.ready = false;
     el("apply-preview").disabled = true;
     el("preview-impact").textContent = "正在应用并核对，完成前请勿重复提交。";
     return runAction(async () => {
       try {
-        const result = await api.apply_scenario(key, token, choice);
+        const result = await api.apply_scenario(key, token, choice, base);
+        parameters.invalidate();
         if (result.Unconfirmed) {
           await sync();
           return (result.Error || "结果未确认。") + " 请先刷新并核对副本，不能重复创建。";
@@ -316,9 +375,20 @@ window.workspace = (() => {
         }
         if (active()?.id !== result.PlanId) return "无法核对当前启用计划，请刷新检查。";
         return "已启用“" + result.Name + "”。" + (result.Notice || "");
+      } catch (error) {
+        if (scenario && /预览|已变化|已改变/.test(text(error))) {
+          keepPreview = true;
+          scenario.expired = scenario.ready = true;
+          el("preview-impact").textContent = text(error);
+          el("apply-preview").textContent = "重新预览";
+          return "";
+        }
+        throw error;
       } finally {
-        cancelPreview(false);
-        setTimeout(() => document.querySelector('[data-preset="' + key + '"]').focus(), 0);
+        if (!keepPreview) {
+          cancelPreview(false);
+          requestAnimationFrame(() => button.focus());
+        }
       }
     });
   }
@@ -373,6 +443,9 @@ window.workspace = (() => {
 
   function statusPanel() {
     const body = openPanel("当前计划与自动切换");
+    const refresh = element("button", "刷新并核对");
+    refresh.onclick = () => { el("panel").close(); refreshPlans(); };
+    body.append(refresh);
     body.append(element("h3", "当前启用 · " + (active()?.name || "尚未确认")), element("p", reason()),
       element("p", home.summary || "自动切换已关闭"));
     const rule = home.settings?.AutoSwitch;
@@ -401,6 +474,7 @@ window.workspace = (() => {
   // Coalesce native notifications that arrive during a confirmed operation.
   function needRefresh() {
     visibleRefresh = true;
+    parameters.invalidate();
     if (working || busy || document.hidden || window.desktopVisible === false) return;
     visibleRefresh = false;
     if (planStatus === "ready" && !home.unknown) update(false, false);
@@ -435,7 +509,7 @@ window.workspace = (() => {
   function openFromTray(action) {
     // Restoring the window requests fresh plans before the menu event arrives.
     // Keep the last requested panel, never replay a plan activation or a save.
-    if (el("panel").open || working) {
+    if (document.querySelector("dialog[open]") || working) {
       el(el("panel").open ? "panel-message" : "message").textContent =
         "请先完成当前操作，再从托盘重试。";
       return;
@@ -451,17 +525,29 @@ window.workspace = (() => {
       el("message").textContent = "自动切换状态已改变，请核对后重试。";
       return;
     }
-    if (action === "behavior") return tool(action);
+    if (action === "behavior" || action === "settings") return tool(action);
   }
 
   function init() {
+    parameterEditor.init();
+    preferences.init();
+    layout();
     el("mode-normal").onclick = () => mode("normal");
-    el("mode-pro").onclick = el("return-drafts").onclick = () => mode("pro");
-    el("editor-normal").onclick = () => parkEditor();
-    el("editor-appearance").onclick = () => parkEditor(true);
+    el("mode-pro").onclick = () => mode("pro");
+    el("return-drafts").onclick = continueEditing;
+    el("authorize-entry").onclick = async () => {
+      if (working) return;
+      el("entry-authorization").close();
+      await runAction(async () => {
+        try {
+          parameterEditor.showGrant(await api.authorize_parameters());
+          return "参数写入已授权。回到普通模式、锁屏或隐藏窗口将结束授权。";
+        } catch (error) { return "尚未授权，草稿可继续编辑。" + text(error); }
+      });
+    };
     el("live-plan").onclick = statusPanel;
     el("control-rule").onclick = ruleControl;
-    el("verify").onclick = () => update();
+    el("verify").onclick = refreshPlans;
     el("cancel-preview").onclick = () => cancelPreview();
     el("apply-preview").onclick = applyPreview;
     for (const button of el("scenarios").children) button.onclick = () => preview(button);
@@ -471,26 +557,27 @@ window.workspace = (() => {
       el("back-to-plan").focus();
     };
     el("back-to-plan").onclick = () => showDetail();
-    el("show-monitor").onclick = () => { monitorPane = !monitorPane; layout(); };
-    el("manage-plan").onclick = () => {
-      el("management").showModal();
-      syncMonitor();
+    el("show-monitor").onclick = () => {
+      screen = "monitor";
+      layout();
+      el("back-monitor").focus();
     };
-    el("management").addEventListener("close", syncMonitor);
-    document.addEventListener("focusin", e => {
-      if (el("panel-body").contains(e.target) && el("search")) lastEditorFocus = e.target;
-    });
+    el("back-monitor").onclick = () => { showDetail(false); el("show-monitor").focus(); };
+    for (const [id, dialog] of [["manage-plan", "management"], ["more-tools", "tools-menu"]]) {
+      el(id).onclick = () => { el(dialog).showModal(); syncMonitor(); };
+      el(dialog).addEventListener("close", syncMonitor);
+    }
     document.addEventListener("keydown", e => {
-      if (e.key !== "Escape" || working || el("panel").open || el("finish-rule").open) return;
+      if (e.key !== "Escape" || working || e.defaultPrevented || document.querySelector("dialog[open]")) return;
       if (scenario) { e.preventDefault(); cancelPreview(); }
+      else if (screen === "monitor") el("back-monitor").click();
       else if (el("pro-view").dataset.pane === "plans") showDetail();
     });
-    compact.addEventListener("change", layout);
-    narrow.addEventListener("change", layout);
+    narrow.addEventListener("change", () => { layout(); renderStatus(); });
     window.addEventListener("focus", checkOnReturn);
   }
 
   return {init, mode, renderStatus, sync, afterAction, needRefresh, openFromTray, showDetail, monitorVisible, decision,
-    restoreRound, editorTools, isParked: () => !!parked, cancelPreview, unknown: () => !!home.unknown,
+    restoreRound, showEditor, cancelPreview, unknown: () => !!home.unknown || !!parameters.pending(),
     ruleState: () => ({summary: home.summary, paused: home.status?.paused})};
 })();

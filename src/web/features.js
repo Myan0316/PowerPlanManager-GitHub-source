@@ -62,8 +62,13 @@ function recipeRow(parent, item) {
   }
   const controls = {};
   for (const side of ["Ac", "Dc"]) {
-    const title = (side === "Ac" ? "接通电源" : "使用电池") + " · " +
-      formatted(item, item[side].Current) + " →";
+    const source = side === "Ac" ? "接通电源" : "使用电池";
+    const title = source + " · " + formatted(item, item[side].Current) + " →";
+    if (item[side].Note === "保持基底" || item[side].Unsupported) {
+      row.append(element("p", source + " · " + formatted(item, item[side].Current) +
+        "（" + item[side].Note + "）", "muted"));
+      continue;
+    }
     let input;
     if (item.Choices.length) {
       input = selector(row, title, item.Choices.map(c => [c.Value, formatted(item, c.Value)]),
@@ -74,7 +79,7 @@ function recipeRow(parent, item) {
         step: item.Increment, value: item[side].Target});
       input.after(element("small", item.Min + "–" + item.Max + (item.Unit || "") + " · 步长 " + item.Increment));
     }
-    if (item[side].Note === "保持基底") input.after(element("small", "默认保持基底"));
+    if (item[side].Note) input.after(element("small", item[side].Note));
     input.oninput = () => { check.checked = true; };
     controls[side] = input;
   }
@@ -86,22 +91,34 @@ function recipeRow(parent, item) {
       const value = Number(input.value);
       if (value !== item[side].Current) result[side] = value;
     }
-    return result;
+    return "Ac" in result || "Dc" in result ? result : null;
   };
+}
+
+function inheritedDetails(items) {
+  const detail = element("details");
+  detail.append(element("summary", "基底的处理器和空闲设置"));
+  for (const row of items || []) {
+    const format = v => formatted({...row, SettingId: row.Key.split("/")[1]}, v);
+    detail.append(element("p", row.Name + "　插电 " + format(row.Ac) + " · 电池 " + format(row.Dc)));
+  }
+  return detail;
 }
 
 function presetPanel(back = null) {
   const body = openPanel("从预设创建电源计划");
   if (back) {
-    returnToEditor = back;
     el("close-panel").textContent = "返回规则";
   }
   return runAction(async () => {
     const presets = (await api.operation("presets", {})).value;
     const scroll = element("div", "", "recipe-list");
     const fields = element("div", "", "fields");
-    const mode = selector(fields, "场景", presets.map(p => [p.Id, p.Name]));
-    const base = selector(fields, "基底计划", planOptions());
+    const names = {performance: "高性能", quiet: "清凉静音", battery: "离电长续航", overnight: "夜间挂机"};
+    const mode = selector(fields, "场景", presets.map(p => [p.Id, names[p.Id]]));
+    const recipe = selector(fields, "配方", [["classic-v1", "当前默认"], ["focused-v1", "精简候选 · 待实测"]]);
+    const balanced = "381b4222-f694-41f0-9685-ff5bb260df2e";
+    const base = selector(fields, "基底计划", [["", "请选择基底计划"], ...planOptions()]);
     const name = field(fields, "新计划名称", element("input"));
     name.maxLength = 128;
     const summary = element("p");
@@ -109,13 +126,21 @@ function presetPanel(back = null) {
     const actions = element("div", "", "actions sticky-actions");
     const activate = back ? null : checkbox(actions, "创建后立即启用");
     if (back) actions.append(element("span", "只创建副本，不立即启用", "muted"));
-    let readers, previewActive;
+    let readers = [], previewActive, token;
     const create = actionButton("创建独立计划", async () => {
       const items = readers.map(read => read()).filter(Boolean);
-      const result = (await api.operation("createPreset", {
-        id: base.value, name: name.value.trim(), items, activate: !!activate?.checked, preset: mode.value,
-        expectedActive: activate?.checked ? previewActive : null
-      })).value;
+      if (!items.length) throw Error("没有有效变更。可以直接使用已有的计划。");
+      let result;
+      try {
+        result = (await api.operation("createPreset", {
+          id: base.value, name: name.value.trim(), items, activate: !!activate?.checked, preset: mode.value,
+          expectedActive: previewActive, version: recipe.value, token
+        })).value;
+      } catch (error) {
+        if (String(error.message).includes("预览")) create.disabled = true;
+        throw error;
+      }
+      parameters.invalidate();
       create.disabled = true;
       if (!back) selected = result.PlanId;
       const report = [result.Complete ? (result.Activated ? "已创建并启用" : "已创建") : "创建未完整完成",
@@ -128,6 +153,7 @@ function presetPanel(back = null) {
       } else {
         await update();
         if (back && result.Complete && planStatus === "ready" && plans.some(p => p.id === result.PlanId)) {
+          el("panel").close();
           back(result.PlanId);
           return "已创建并选中“" + result.Name + "”。取消规则设置仍会保留副本。" + (result.Notice || "");
         }
@@ -136,7 +162,7 @@ function presetPanel(back = null) {
       return report.filter(Boolean).join("\n");
     });
     create.className = "primary";
-    actions.append(create);
+    actions.append(actionButton("重新预览", async () => { await update(false, false); await preview(false); }), create);
     scroll.append(fields, summary, list);
     body.append(scroll, actions);
     async function preview(reset) {
@@ -145,16 +171,26 @@ function presetPanel(back = null) {
       list.replaceChildren();
       const preset = presets.find(p => p.Id === mode.value);
       if (reset) {
-        base.value = preset.BaseId;
-        name.value = preset.Name;
+        base.value = plans.some(p => p.id === balanced) ? balanced : "";
+        name.value = names[preset.Id] + (recipe.value === "focused-v1" ? " · 精简" : "");
       }
       summary.textContent = preset.Scene + "。 " + preset.Summary;
-      const data = (await api.operation("previewPreset", {preset: mode.value, id: base.value})).value;
+      if (!base.value) {
+        summary.textContent = "未选择基底。建议使用本机平衡计划，不可用时请手动选择其他计划。";
+        return;
+      }
+      const data = (await api.operation("previewPreset", {
+        preset: mode.value, id: base.value, version: recipe.value
+      })).value;
+      token = data.Token;
+      summary.textContent = data.Unavailable || (data.Summary +
+        (data.Limited ? " 部分核心项不受支持，场景效果有限。" : ""));
+      list.append(inheritedDetails(data.Principal));
       readers = data.Items.map(item => recipeRow(list, item));
-      create.disabled = false;
+      create.disabled = !!data.Unavailable || !data.Items.some(row => row.Ac);
     }
     mode.onchange = () => runAction(() => preview(true));
-    base.onchange = () => runAction(() => preview(false));
+    recipe.onchange = base.onchange = () => runAction(() => preview(false));
     await preview(true);
   });
 }
@@ -192,7 +228,7 @@ function comparePanel() {
 
   async function read(select) {
     try {
-      const data = (await api.operation("snapshot", {id: select.value, hidden: true})).value;
+      const data = await parameters.snapshot(select.value, true, {fresh: true});
       if (data.SettingsError) throw Error(data.SettingsError);
       if (!data.Settings?.length || (data.PlanId && data.PlanId !== select.value) ||
           data.Settings.some(s => !s.GroupId || !s.SettingId || s.AcValue == null || s.DcValue == null)) {
@@ -214,8 +250,8 @@ function comparePanel() {
     }
     let rows;
     try {
-      // Desktop operations are exclusive. Never overlap the two snapshot requests.
-      rows = differences(await read(a), await read(b)).filter(row => row.diff);
+      const [left, right] = await Promise.all([read(a), read(b)]);
+      rows = differences(left, right).filter(row => row.diff);
     } catch (error) {
       results.append(element("p", error.message, "notice"), actionButton("重试", compare));
       return;
@@ -292,164 +328,6 @@ function diagnosticsPanel() {
   return runAction(load);
 }
 
-function behaviorPanel() {
-  const title = "自动切换与托盘";
-  const body = openPanel(title);
-  return runAction(async () => {
-    const {settings, apps, appsError} = await api.behavior();
-    await window.workspace.sync();
-    let auto = settings.AutoSwitch;
-    const form = element("div", "", "rule-form");
-    const runtime = element("p", window.workspace.ruleState().summary, "muted");
-    runtime.id = "rule-runtime";
-    form.append(runtime);
-    const actions = element("div", "", "actions sticky-actions");
-    const section = name => {
-      const group = element("fieldset");
-      group.append(element("legend", name));
-      form.append(group);
-      return group;
-    };
-    const appSection = section("1　选择游戏或应用");
-    if (appsError) appSection.append(element("p", appsError, "notice"));
-    appSection.append(element("p", "同名进程均会匹配。请选择应用本体，常驻启动器会推迟恢复。", "muted"));
-    const names = field(appSection, "触发进程名（用逗号分隔）", element("input"));
-    names.id = "rule-names";
-    names.placeholder = "game.exe, Premiere.exe";
-    names.value = auto.Processes.join(", ");
-    const parse = () => new Set(names.value.split(/[,，]/).map(n => n.trim().toLowerCase()).filter(Boolean));
-    const details = element("details");
-    details.append(element("summary", "从正在运行的桌面应用添加"));
-    const list = element("div", "", "app-list");
-    const boxes = new Map();
-    for (const app of apps) {
-      const key = app.name.toLowerCase();
-      if (boxes.has(key)) continue;
-      const box = checkbox(list, app.name + " · " + app.title, auto.Processes.includes(key));
-      boxes.set(key, box);
-      box.onchange = () => {
-        const items = parse();
-        if (box.checked) items.add(key);
-        else items.delete(key);
-        names.value = [...items].join(", ");
-        updateNames();
-      };
-    }
-    if (!apps.length) list.append(emptyState("未发现可添加的应用，请手填进程文件名。"));
-    details.append(list);
-    appSection.append(details);
-    const trial = element("p", "", "muted");
-    trial.setAttribute("role", "status");
-    const check = actionButton("仅检查匹配", async () => {
-      const found = await api.check_processes([...parse()]);
-      trial.textContent = found.length ? "当前命中 " + found.length + " 个名称 · " + found.join("、") :
-        "当前未命中。请打开应用并核对文件名和 .exe 后缀。";
-    });
-    check.id = "check-processes";
-    appSection.append(check, trial);
-
-    const planSection = section("2　选择计划和恢复方式");
-    const grid = element("div", "", "fields");
-    const options = () => [["", "请选择计划"], ...planOptions()];
-    const target = selector(grid, "进程启动时启用", options(), auto.TargetPlan);
-    target.id = "rule-target-plan";
-    const restore = selector(grid, "全部退出后", [["previous", "恢复触发前的计划"],
-      ["plan", "切换至指定计划"]], auto.Restore);
-    const fallback = selector(grid, "指定恢复计划", options(), auto.RestorePlan);
-    fallback.id = "rule-fallback";
-    const cooldown = field(grid, "回切冷却时间（秒）", element("input"));
-    Object.assign(cooldown, {type: "number", min: 3, max: 120, value: auto.CooldownSeconds});
-    const interval = selector(grid, "检查间隔（秒）", [3, 4, 5].map(n => [n, n]), auto.IntervalSeconds);
-    const close = selector(grid, "点击主窗口关闭按钮时",
-      [["exit", "直接退出程序"], ["tray", "最小化到系统托盘"]], settings.CloseAction);
-    for (const control of [restore, cooldown, interval, close]) control.className = "short-value";
-    const create = element("button", "从预设创建副本");
-    create.id = "rule-create";
-    create.onclick = () => {
-      const scrollTop = form.scrollTop;
-      presetPanel(id => {
-        returnToEditor = null;
-        body.replaceChildren(form, actions);
-        el("close-panel").textContent = "关闭";
-        el("panel-title").textContent = title;
-        el("panel-message").textContent = "";
-        for (const select of [target, fallback]) {
-          const chosen = select === target && id ? id : select.value;
-          select.replaceChildren(...options().map(([key, name]) => option(key, name)));
-          select.value = chosen;
-        }
-        describe();
-        form.scrollTop = scrollTop;
-        (id ? target : create).focus();
-      });
-    };
-    planSection.append(grid, create);
-    const confirmSection = section("3　确认执行条件");
-    const summary = element("p", "", "rule-summary");
-    summary.id = "rule-preview";
-    confirmSection.append(summary, element("p", "只改变活动电源计划。应用已运行时，保存并启用后可能在下一轮检查立即切换。", "muted"));
-    const enabled = checkbox(actions, "启用进程自动切换", auto.Enabled);
-    enabled.id = "rule-enabled";
-    const save = actionButton("保存设置", async () => {
-      const config = {Enabled: enabled.checked, TargetPlan: target.value || null, Processes: [...parse()],
-        Restore: restore.value, RestorePlan: fallback.value || null, CooldownSeconds: Number(cooldown.value),
-        IntervalSeconds: Number(interval.value)};
-      const changed = Object.keys(config).some(key => JSON.stringify(config[key]) !== JSON.stringify(auto[key]));
-      const decision = changed ? await window.workspace.decision(enabled.checked ? "替换当前规则" : "关闭自动切换") : {};
-      if (decision.choice === "cancel") return "已取消。原规则仍然有效。";
-      const saved = await api.save_behavior({CloseAction: close.value, AutoSwitch: config}, decision.choice, decision.round);
-      auto = saved.AutoSwitch;
-      names.value = auto.Processes.join(", ");
-      el("auto-message").textContent = "";
-      if (decision.choice === "restore") await update();
-      else await window.workspace.sync();
-      updateNames();
-      return "设置已保存。";
-    });
-    save.className = "primary";
-    save.id = "rule-save";
-    actions.append(save);
-    body.append(form, actions);
-
-    function updateNames() {
-      const items = parse();
-      for (const [name, box] of boxes) box.checked = items.has(name);
-      trial.textContent = "";
-      describe();
-    }
-    function describe() {
-      const fixed = restore.value === "plan";
-      fallback.parentElement.hidden = !fixed;
-      const process = [...parse()].join("、");
-      const findName = select => plans.some(p => p.id === select.value) ? select.selectedOptions[0]?.text : null;
-      const fallbackText = fixed ? "切换至“" + (findName(fallback) || "待选择") + "”" : "恢复本轮触发前的计划";
-      const missing = !findName(target) || (fixed && !findName(fallback));
-      const invalid = planStatus !== "ready" || missing || !process || !cooldown.value || !cooldown.checkValidity();
-      summary.textContent = "每 " + interval.value + " 秒检查一次，检测到 " + (process || "待选应用") +
-        " 时切换到“" + (findName(target) || "待选择") + "”。最后一个匹配进程退出后等待 " +
-        (cooldown.value || "待填写") + " 秒，在下一次检查时" + fallbackText + "。" +
-        (close.value === "tray" ? "关闭窗口后驻留托盘，继续监测。" : "关闭窗口将退出并结束监测。") +
-        (enabled.checked && invalid ? " 请核对进程名、计划和冷却时间（3 至 120 秒）。" : "");
-      save.disabled = enabled.checked && invalid;
-      create.disabled = planStatus !== "ready";
-      check.disabled = !process;
-      save.textContent = enabled.checked ? "保存并启用" : "保存设置";
-      if (window.workspace.ruleState().paused && enabled.checked && auto.Enabled) {
-        summary.textContent += " 已暂停的原规则需在首页选择“继续监测”。";
-        save.textContent = "保存设置";
-      }
-    }
-    names.oninput = updateNames;
-    form.addEventListener("input", describe);
-    form.addEventListener("change", describe);
-    enabled.onchange = () => {
-      describe();
-      confirmSection.scrollIntoView({block: "nearest"});
-    };
-    describe();
-  });
-}
-
 function showHardware(data) {
   const panel = el("monitor");
   const lines = [];
@@ -465,14 +343,19 @@ function showHardware(data) {
     }
     lines.push(row);
   }
-  line("CPU", [["占用 ", data.cpu, "%"], ["平均 ", data.mean, " GHz", 2],
+  const missing = "— · 当前设备未提供";
+  line("供电", [["", data.power ?? missing], ["电量 ", data.battery, "%"],
+    ["", data.batteryNote], [data.rate > 0 ? "充电 " : "放电 ", data.rate == null ? null : Math.abs(data.rate), " W", 1]]);
+  line("CPU", [["占用 ", data.cpu ?? (data.cold ? "正在采集" : missing), data.cpu == null ? "" : "%"], ["平均 ", data.mean, " GHz", 2],
     ["最高 ", data.peak, " GHz", 2], ["基准 ", data.base, " GHz", 2]]);
   data.gpu.forEach((gpu, i) => line(gpu.name || "GPU " + i, [["占用 ", gpu.usage, "%"],
-    ["", gpu.clock, " MHz"], ["", gpu.temperature, " ℃"], ["", gpu.watts, " W", 1],
+    ["", gpu.clock, " MHz"], ["温度 ", gpu.temperature ?? missing, gpu.temperature == null ? "" : " ℃"],
+    ["", gpu.watts, " W", 1],
     ["", gpu.note, "", 0, "hardware-note"]], "hardware-gpu"));
-  line("供电", [["", data.power], ["电量 ", data.battery, "%"],
-    [data.rate > 0 ? "充电 " : "放电 ", data.rate == null ? null : Math.abs(data.rate), " W", 1],
-    ["热区 ", data.thermal, " ℃", 1], ["", data.thermalNote]]);
+  if (!data.gpu.length || data.gpuNote) line("GPU", [["", data.gpuNote || missing]]);
+  line("系统热区", [["", data.thermal, " ℃", 1], ["", data.thermal == null ? data.thermalNote || missing : null]]);
+  el("sample-time").textContent = "更新于 " + new Date(data.sampledAt ?? Date.now()).toLocaleTimeString();
+  el("sample-time").title = (data.cold ? "初始化及首轮采样 " : "本轮采样 ") + data.sampleMs + " ms";
   panel.replaceChildren(...(lines.length ? lines : [element("span", "当前设备未提供可用读数。")]));
   panel.hidden = false;
 }
@@ -484,7 +367,8 @@ let monitorGeneration = 0;
 let monitorRunning;
 let samplingGeneration;
 function monitorVisible() {
-  return window.desktopVisible !== false && !document.hidden && api?.hardware_status &&
+  return window.desktopVisible !== false && !document.hidden && document.hasFocus?.() !== false &&
+    api?.hardware_status &&
     (!window.workspace || window.workspace.monitorVisible());
 }
 
@@ -497,47 +381,84 @@ async function sampleHardware(generation = monitorGeneration) {
     if (data && generation === monitorGeneration && monitorVisible()) showHardware(data);
   } catch {
     if (generation === monitorGeneration && monitorVisible()) {
-      el("monitor").textContent = "硬件读数暂时不可用。";
+      el("sample-time").textContent = "更新失败";
+      el("monitor").textContent = "硬件读数暂时不可用，将在下一轮重新读取。";
       el("monitor").hidden = false;
     }
   } finally {
     if (samplingGeneration === generation) samplingGeneration = undefined;
     if (generation === monitorGeneration && monitorVisible()) {
-      monitorTimer = setTimeout(() => sampleHardware(generation), 1800);
+      monitorTimer = setTimeout(() => sampleHardware(generation), 2000);
     }
   }
 }
 
 function syncMonitor() {
-  if (monitorSession == null) return;
   const visible = !!monitorVisible();
-  if (visible === monitorRunning) return;
+  if (monitorSession == null && visible) return startMonitor();
+  if (monitorSession == null || visible === monitorRunning) return;
   monitorRunning = visible;
   monitorGeneration++;
   clearTimeout(monitorTimer);
-  if (visible) sampleHardware(monitorGeneration);
-  else api?.pause_hardware?.(monitorGeneration, monitorSession).catch(() => {});
+  if (visible) {
+    el("sample-time").textContent = "正在更新…";
+    el("monitor").textContent = "正在读取当前设备…";
+    sampleHardware(monitorGeneration);
+  } else {
+    el("sample-time").textContent = "已暂停";
+    api?.pause_hardware?.(monitorGeneration, monitorSession).catch(() => {});
+  }
 }
 
 function startMonitor() {
   if (monitorStart) return monitorStart;
-  document.addEventListener("visibilitychange", syncMonitor);
-  monitorStart = (async () => {
-    try {
-      monitorSession = await api.begin_hardware();
-      if (monitorSession != null) syncMonitor();
-    } catch {
-      el("monitor").hidden = true;
+  if (!monitorVisible()) return;
+  el("sample-time").textContent = "正在更新…";
+  el("monitor").textContent = "正在读取当前设备…";
+  const task = Promise.resolve(api.begin_hardware()).then(session => {
+    if (task !== monitorStart || session == null) {
+      if (session != null) api.pause_hardware(monitorGeneration, session).catch(() => {});
+      if (task === monitorStart) monitorStart = null;
+      return;
     }
-  })();
-  return monitorStart;
+    monitorSession = session;
+    syncMonitor();
+  }).catch(() => {
+    if (task === monitorStart) {
+      el("monitor").textContent = "无法初始化基础监控，请重新进入此页。";
+      el("sample-time").textContent = "不可用";
+      monitorStart = null;
+    }
+  });
+  monitorStart = task;
+  return task;
 }
 
+document.addEventListener("visibilitychange", syncMonitor);
+window.addEventListener("focus", syncMonitor);
+window.addEventListener("blur", syncMonitor);
 window.desktopEvent = async event => {
+  if (event.type === "batch-progress") return parameterEditor.progress(event);
+  if (event.type === "wake") {
+    parameters.invalidate();
+    window.workspace?.needRefresh();
+    return;
+  }
+  if (event.type === "tray-error" || event.type === "close-busy") {
+    el("auto-message").textContent = event.message;
+    return;
+  }
   if (event.type === "visibility") {
+    const wasHidden = window.desktopVisible === false;
     window.desktopVisible = event.visible;
     syncMonitor();
-    if (event.visible) window.workspace?.needRefresh();
+    if (!event.visible) {
+      monitorStart = monitorSession = null;
+      monitorRunning = false;
+    } else if (wasHidden) {
+      window.workspace?.needRefresh();
+      if (window.workspace && parameterEditor.visible()) parameterEditor.authorization();
+    }
     return;
   }
   if (event.type === "restore-round") return window.workspace?.restoreRound(event.round);
@@ -551,8 +472,7 @@ window.desktopEvent = async event => {
         : "计划状态未确认，请在主窗口刷新后重试。";
       return;
     }
-    selected = event.plan;
-    await update(true, false, event.expected);
+    await update(true, false, event.expected, event.plan);
     return;
   }
   if (window.workspace && event.type !== "close-busy") {

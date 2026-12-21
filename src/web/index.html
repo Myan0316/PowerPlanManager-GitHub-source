@@ -5,13 +5,16 @@
 <title>电源计划管理器</title>
 <link rel="stylesheet" href="styles.css">
 <link rel="stylesheet" href="workspace.css">
+<link rel="stylesheet" href="parameters.css">
+<link rel="stylesheet" href="preferences.css">
+<script>window.performance?.mark?.("frame-start")</script>
 <header>
   <strong>电源计划管理器<span id="source"></span></strong>
   <div class="mode-switch" role="group" aria-label="工作模式">
     <button id="mode-normal" aria-pressed="true">普通模式</button>
     <button id="mode-pro" aria-pressed="false">专业模式</button>
   </div>
-  <div class="utility"><button id="refresh">刷新</button><button data-tool="appearance">外观</button></div>
+  <div class="utility"><button id="settings-button" data-tool="settings" aria-haspopup="dialog">设置</button></div>
 </header>
 <main>
   <div class="feedback">
@@ -24,22 +27,22 @@
     <div id="scenarios">
       <button data-preset="quiet" aria-pressed="false">
         <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M8 15h17a5 5 0 1 0-5-5M5 24h31a6 6 0 1 0-6-6M10 33h15a5 5 0 1 1-5 5"/></svg>
-        <span><strong>清凉静音</strong><span>适合日常办公，峰值性能可能受限。</span></span>
+        <span><strong>清凉静音</strong><span>日常办公，优先降低风扇噪声</span></span>
         <small></small>
       </button>
       <button data-preset="performance" aria-pressed="false">
         <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M28 5 10 27h12l-2 16 18-23H26z" fill="currentColor"/></svg>
-        <span><strong>满血高性能</strong><span>插电游戏或渲染，功耗和风扇噪声可能增加。</span></span>
+        <span><strong>高性能</strong><span>插电运行游戏或编译任务</span></span>
         <small></small>
       </button>
       <button data-preset="overnight" aria-pressed="false">
         <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M39 30A17 17 0 0 1 18 8a17 17 0 1 0 21 22z"/><path d="m33 6 2 6 6 2-6 2-2 6-2-6-6-2 6-2z" fill="currentColor" stroke="none"/></svg>
-        <span><strong>夜间挂机</strong><span>插电下载或导出，保持唤醒会持续耗电。</span></span>
+        <span><strong>夜间挂机</strong><span>插电下载，熄屏后保持唤醒</span></span>
         <small></small>
       </button>
       <button data-preset="battery" aria-pressed="false">
         <svg viewBox="0 0 48 48" aria-hidden="true"><rect x="5" y="13" width="34" height="22" rx="5"/><path d="M44 21v6"/><rect x="10" y="18" width="19" height="12" rx="2" stroke="none" fill="currentColor"/></svg>
-        <span><strong>离电长续航</strong><span>适合移动办公，使用电池时更早熄屏和睡眠。</span></span>
+        <span><strong>离电长续航</strong><span>移动办公，更早熄屏与睡眠</span></span>
         <small></small>
       </button>
     </div>
@@ -54,11 +57,13 @@
   </section>
   <section id="pro-view" aria-label="计划和工具" data-pane="detail">
   <aside>
-    <div class="section"><h2>电源计划</h2><button id="back-to-plan">返回详情</button></div>
+    <div class="section"><h2>电源计划</h2><button data-tool="preset">从预设创建</button>
+      <button id="back-to-plan">返回详情</button></div>
+    <input id="filter-plans" type="search" aria-label="筛选计划" placeholder="筛选计划">
     <nav aria-label="电源计划" id="plans"></nav>
     <div class="tools">
-      <button data-tool="preset">从预设创建</button><button data-tool="compare">计划对比</button>
-      <button data-tool="diagnostics">睡眠问题诊断</button><button data-tool="files">备份与恢复</button>
+      <button data-tool="compare">计划对比</button><button id="show-monitor">硬件监控</button>
+      <button id="more-tools" aria-haspopup="dialog">工具</button>
     </div>
   </aside>
   <article>
@@ -67,6 +72,7 @@
       <canvas id="wave" width="1000" height="300" aria-hidden="true"></canvas>
       <h1 id="name">正在读取…</h1>
       <p id="state">—</p>
+      <button id="activate" class="primary" disabled>启用此计划</button>
     </div>
     <div class="plan-body"><table><caption>空闲时的电源设置</caption>
       <thead><tr><th scope="col">操作</th><th scope="col" class="plug">接通电源</th><th scope="col" class="battery">使用电池</th></tr></thead>
@@ -75,16 +81,54 @@
         <tr id="sleep-row"><th scope="row"><button data-tool="sleep" title="调整进入睡眠时间">进入睡眠</button></th><td id="sleep-ac">—</td><td id="sleep-dc">—</td></tr>
       </tbody>
     </table>
-    <div class="actions plan-actions"><button id="activate" disabled>启用此计划</button><button data-tool="advanced">高级设置</button>
-      <button id="show-monitor">监控</button><button id="manage-plan" aria-haspopup="dialog">管理</button></div>
+    <div class="actions plan-actions"><button data-tool="advanced">高级设置</button>
+      <button id="manage-plan" aria-haspopup="dialog">管理</button></div>
     </div>
-    <section id="monitor" aria-label="实时硬件状态" hidden></section>
+    <dialog id="tools-menu" aria-labelledby="tools-title"><h2 id="tools-title">工具</h2>
+      <button data-tool="diagnostics">睡眠问题诊断</button>
+      <button data-tool="visibility">管理 Windows 隐藏项</button>
+      <button data-tool="files">备份与恢复</button>
+      <form method="dialog"><button>返回</button></form>
+    </dialog>
     <dialog id="management" aria-labelledby="management-title"><h2 id="management-title">计划管理与技术详情</h2><code id="guid">—</code>
       <div class="actions"><button data-tool="copy">复制为新计划</button><button data-tool="rename">重命名</button>
       <button data-tool="delete">删除计划</button><button data-tool="technical">技术详情</button></div>
       <form method="dialog"><button>返回</button></form>
     </dialog>
   </article>
+  </section>
+  <section id="monitor-view" hidden aria-labelledby="monitor-title">
+    <div class="section"><button id="back-monitor">‹ 返回计划</button><h2 id="monitor-title">硬件监控</h2>
+      <span id="sample-time" class="muted"></span></div>
+    <section id="monitor" aria-label="实时硬件状态" tabindex="0"></section>
+    <p class="muted">仅在此页可见时采样，约每 2 秒更新。热区温度不等同于 CPU 核心温度。</p>
+  </section>
+  <section id="editor-view" hidden aria-label="高级设置">
+    <div class="editor-head">
+      <button id="back-editor">‹ 返回计划</button><h2 id="editor-title" tabindex="0">高级设置</h2>
+      <button id="editor-auth" aria-haspopup="dialog">保存时按需授权</button>
+    </div>
+    <div class="editor-filters">
+      <select id="category-select" aria-label="参数分类"></select>
+      <input id="search" type="search" aria-label="搜索设置" placeholder="搜索名称、分类或 GUID">
+      <label class="check"><input id="hidden-settings" type="checkbox"> 包含隐藏项</label>
+      <span id="setting-count" class="muted"></span>
+    </div>
+    <section class="parameter-area">
+      <nav id="category-nav" class="category-nav" aria-label="参数分类"></nav>
+      <div class="parameter-table">
+        <div class="column-labels"><span>设置项</span><span>接通电源</span><span>使用电池</span></div>
+        <section id="setting-list" aria-label="设置列表" tabindex="0"></section>
+        <nav id="setting-pages" class="pager" aria-label="设置分页"></nav>
+      </div>
+    </section>
+    <div id="editor-notice" role="status"></div>
+    <div class="editor-actions">
+      <button id="discard-drafts">放弃修改</button>
+      <span id="draft-status" role="status"></span>
+      <button id="first-error" hidden>定位第一个错误</button>
+      <button id="save-all" class="primary" disabled>预览变更</button>
+    </div>
   </section>
   <footer>
   <section id="current" aria-label="当前状态">
@@ -93,11 +137,12 @@
       <b id="active-plan">正在核对…</b>
       <span id="reason"></span>
     </button>
+    <button id="refresh" title="刷新计划和参数">刷新</button>
     <button id="restore-plan" hidden></button>
     <button id="return-drafts" hidden></button>
   </section>
   <section id="automation" aria-label="自动切换">
-    <button id="configure-rule" data-tool="behavior" aria-label="自动切换与托盘">
+    <button id="configure-rule" data-tool="behavior" aria-label="自动切换">
       <b id="rule-summary"></b><span id="rule-target"></span>
     </button>
     <button id="control-rule" hidden>暂停</button>
@@ -105,10 +150,14 @@
   </footer>
 </main>
 <dialog id="panel" aria-labelledby="panel-title"><form method="dialog" class="section"><h2 id="panel-title"></h2>
-  <button type="button" id="editor-normal" hidden>普通模式</button>
-  <button type="button" id="editor-appearance" hidden>外观</button>
   <button id="close-panel" value="close">关闭</button></form>
   <section id="panel-body"></section><p id="panel-message" role="status"></p>
+</dialog>
+<dialog id="entry-authorization" aria-labelledby="entry-title">
+  <h2 id="entry-title">允许本次专业模式连续保存电源参数？</h2>
+  <p>仅授权已确认的参数批次，最长 5 分钟。回到普通模式、隐藏窗口或锁屏将结束授权。</p>
+  <form method="dialog" class="actions"><button autofocus>暂不授权</button>
+    <button type="button" class="primary" id="authorize-entry">继续授权</button></form>
 </dialog>
 <dialog id="finish-rule" aria-labelledby="finish-title">
   <h2 id="finish-title">本轮自动切换仍在生效</h2>
@@ -119,44 +168,34 @@
     <button value="restore" class="primary">按规则恢复后继续</button>
   </form>
 </dialog>
-<template id="editor-template">
-  <div class="editor-toolbar">
-    <label class="search-field"><span>搜索</span><input id="search" type="search" aria-label="搜索设置" placeholder="名称、分类或 GUID"></label>
-    <label class="check"><input id="hidden-settings" type="checkbox"> 包含隐藏项</label>
-    <p id="draft-status" class="draft-status" role="status" aria-live="polite">无待保存修改</p>
-    <button type="button" id="save-all" class="primary" disabled>保存全部</button>
+<dialog id="draft-review" aria-labelledby="draft-title">
+  <h2 id="draft-title"></h2>
+  <p id="draft-notice"></p>
+  <ol id="draft-changes" tabindex="0" aria-label="变更明细"></ol>
+  <nav id="draft-pages" class="pager" aria-label="变更明细分页"></nav>
+  <p id="draft-progress" role="status"></p>
+  <div class="actions">
+    <button id="backup-folder" hidden>打开备份目录</button>
+    <button id="cancel-drafts" autofocus>继续编辑</button>
+    <button id="confirm-drafts" class="primary">确认保存</button>
   </div>
-  <p class="muted editor-help">“保存全部”会列出所有分类的修改，包括筛选后看不到的项目。</p>
-  <dialog id="draft-review" aria-labelledby="draft-title">
-    <h2 id="draft-title" tabindex="0"></h2>
-    <ol id="draft-changes" tabindex="0" aria-label="修改明细"></ol>
-    <nav id="draft-pages" class="pager" aria-label="变更明细分页"></nav>
-    <p class="muted">逐项备份、写入并核对，可能需要分别授权。遇到错误会停止，已保存的项目仍然生效。</p>
-    <div class="actions">
-      <button type="button" id="discard-drafts">放弃修改并关闭</button>
-      <button type="button" id="cancel-drafts" autofocus>继续编辑</button>
-      <button type="button" id="confirm-drafts" class="primary">确认保存</button>
-    </div>
-  </dialog>
-  <div class="step-nav"><button id="step-back">返回</button><b id="step-name"></b></div>
-  <div class="editor-grid" data-step="categories">
-    <nav id="category-nav" class="category-nav" aria-label="设置分类"></nav>
-    <div class="setting-pane">
-      <p id="setting-count" class="muted"></p>
-      <div id="setting-list" class="setting-list" role="group" aria-label="设置列表"></div>
-    </div>
-    <section id="setting-detail" class="setting-detail" aria-live="polite">
-      <div class="parameters" tabindex="0">
-      <p id="setting-info">请选择一个设置。</p>
-      <label id="raw-label" hidden><input id="raw" type="checkbox"> 使用精确秒数</label>
-      <div class="fields"><label>接通电源<span id="ac-field"></span></label><label>使用电池<span id="dc-field"></span></label></div>
-      <p id="save-scope" class="muted">仅保存当前设置，不会保存其他草稿。</p>
-      <details><summary>技术标识</summary><p id="setting-guid" class="muted guid"></p></details>
-      </div>
-      <div class="actions"><button id="save-setting" disabled>保存当前项</button><button id="visibility" aria-label="管理 Windows 隐藏项">管理隐藏项</button></div>
+</dialog>
+<dialog id="settings" aria-labelledby="settings-title">
+  <div class="section">
+    <button id="settings-back">‹ 返回</button>
+    <h2 id="settings-title">设置</h2>
+    <button id="settings-close" autofocus>完成</button>
+  </div>
+  <div class="preferences-body">
+    <nav id="settings-nav" aria-label="设置分类"></nav>
+    <section class="preferences-detail">
+      <h3 id="preference-title" tabindex="-1"></h3>
+      <div id="preferences" tabindex="0"></div>
+      <p id="settings-note" role="status"></p>
+      <div class="actions" id="settings-actions"></div>
     </section>
   </div>
-</template>
+</dialog>
 <template id="visibility-template">
   <p class="notice">显示属性影响本机所有计划，修改前会备份。</p>
   <div class="editor-toolbar">
@@ -182,8 +221,11 @@
   </div>
 </template>
 <script src="management.js"></script>
+<script src="drafts.js"></script>
 <script src="editor.js"></script>
+<script src="parameters.js"></script>
 <script src="features.js"></script>
+<script src="preferences.js"></script>
 <script src="workspace.js"></script>
 <script src="app.js"></script>
 </html>
