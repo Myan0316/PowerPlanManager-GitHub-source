@@ -10,10 +10,12 @@ metadata does not list are skipped instead of guessed.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from typing import Any
 
-from core import elevation, plans, power_plans, privileged, settings
+from core import batch_protocol, elevation, hardware, plans, power_plans, privileged, settings
 from core.validation import parse_input_number, resolve_guid, validate_plan_name
 
 SUB_PROCESSOR = "54533251-82be-4824-96c1-47b60b740d00"
@@ -33,10 +35,10 @@ SETTINGS: dict[str, tuple[str, str, str, str, str]] = {
                  "CPU 空闲时允许降到的最低性能百分比。调高可减少从空闲拉起的延迟，调低更省电更凉。"),
     "proc_max": (SUB_PROCESSOR, "bc5038f7-23e0-4960-96da-33abaf5935ec",
                  "最大处理器状态", "处理器",
-                 "CPU 允许达到的最高性能百分比。设为 99% 在多数平台上会关闭睿频，明显降温降噪。"),
+                 "CPU 允许达到的最高性能百分比。降低上限可能限制提升频率，具体取决于处理器与驱动。"),
     "boost": (SUB_PROCESSOR, "be337238-0d82-4146-a960-4f3749d470c7",
               "处理器性能提升模式", "处理器",
-              "控制睿频（Turbo Boost / Precision Boost）激进程度。禁用后频率稳定在基准频率以内，发热和风扇噪音显著降低。"),
+              "控制睿频（Turbo Boost / Precision Boost）激进程度。禁用可能降低发热和性能，效果取决于硬件支持。"),
     "epp": (SUB_PROCESSOR, "36687f9e-e3a5-4dbf-b1dc-15eb381c6863",
             "处理器能效偏好 (EPP)", "处理器",
             "0% 表示纯性能优先，100% 表示纯节能优先。仅在支持硬件调速（HWP / CPPC）的处理器上生效。"),
@@ -60,7 +62,7 @@ SETTINGS: dict[str, tuple[str, str, str, str, str]] = {
                     "无人操作多久后熄屏。熄屏不会中断下载、渲染或远程任务。"),
     "sleep_after": (SUB_SLEEP, "29f6c1db-86da-48c5-9fdb-f2b67b1f44da",
                     "在此时间后睡眠", "睡眠",
-                    "无人操作多久后进入睡眠。睡眠会中断网络和后台任务，“从不”可保证挂机不断连。"),
+                    "无人操作多久后进入睡眠。“从不”只取消此项空闲睡眠计时，合盖、休眠和设备策略仍可能中断任务。"),
     "hibernate_after": (SUB_SLEEP, "9d7815a6-7ee4-497e-8888-515a05f02364",
                         "在此时间后休眠", "睡眠",
                         "睡眠一段时间后转入休眠（写入硬盘并断电）。“从不”可避免长时任务被休眠打断。"),
@@ -81,7 +83,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "Name": "预调教满血高性能",
         "Icon": "bolt",
         "Scene": "游戏、编译、渲染等重度负载",
-        "Summary": "接通电源时 CPU 全速常驻、睿频积极、关闭 USB/PCIe/无线节能以消除延迟；使用电池时保持基底计划默认，避免电池断崖掉电。",
+        "Summary": "插电时提高处理器性能偏好，减少多种外设节能。功耗和风扇噪声可能升高，电池侧保持基底值。",
         "Items": [
             ("proc_min", 100, None), ("proc_max", 100, None), ("boost", 2, None),
             ("epp", 0, None), ("cooling", 1, None), ("usb_suspend", 0, None),
@@ -93,7 +95,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "Name": "老电脑养老 · 清凉静音",
         "Icon": "leaf",
         "Scene": "散热老化的笔记本、风扇易狂转设备、日常轻办公与看视频",
-        "Summary": "关闭睿频、最大处理器状态 99%，CPU 稳定在基准频率以内；散热偏被动、EPP 偏节能，显著降温降噪。可在创建前把最大处理器状态调低到 80%~90%。",
+        "Summary": "限制处理器上限和提升模式，优先节能和安静。响应和长任务速度可能下降。",
         "Items": [
             ("boost", 0, 0), ("proc_max", 99, 99), ("proc_min", 5, 5),
             ("cooling", 0, 0), ("epp", 75, 80), ("aspm", 2, 2),
@@ -104,7 +106,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "Name": "夜间挂机 · 下载渲染不断连",
         "Icon": "moon",
         "Scene": "长时间下载、跑脚本、视频导出、远程桌面值守",
-        "Summary": "接通电源时 5 分钟熄屏防烧屏，但从不睡眠、从不休眠、硬盘不停转；USB 与无线网卡不节能休眠，CPU 维持清凉低功耗。",
+        "Summary": "插电时 5 分钟熄屏，取消空闲睡眠和休眠计时。合盖、拔电或厂商策略仍可能中断任务。",
         "Items": [
             ("display_off", 300, None), ("sleep_after", 0, None),
             ("hibernate_after", 0, None), ("disk_off", 0, None),
@@ -124,6 +126,36 @@ PRESETS: dict[str, dict[str, Any]] = {
         ],
     },
 }
+
+# Keep the shipped presets as the default until platform measurements exist.
+CLASSIC = "classic-v1"
+CANDIDATE = "focused-v1"
+CANDIDATES = {
+    "performance": ("插电时偏向性能，保留提升模式与外设节能。高负载可能增加功耗和噪声。",
+                    [("proc_min", 5, None), ("proc_max", 100, None), ("epp", 25, None)]),
+    "quiet": ("仅提高能效偏好，继承提升模式和处理器上限，响应速度可能下降。",
+              [("epp", 75, 80)]),
+    "overnight": ("插电时 5 分钟熄屏并取消空闲睡眠。继承的休眠计时、合盖和拔电仍可能中断任务。",
+                  [("display_off", 300, None), ("sleep_after", 0, None)]),
+    "battery": ("电池供电时优先节能，3 分钟熄屏、10 分钟睡眠，后台任务可能中断。",
+                [("epp", None, 70), ("display_off", None, 180), ("sleep_after", None, 600)]),
+}
+PRINCIPAL = ("proc_min", "proc_max", "boost", "epp", "display_off", "sleep_after", "hibernate_after")
+CORE_ITEMS = {"performance": ("proc_max", "epp"), "quiet": ("epp",), "overnight": ("sleep_after",),
+              "battery": ("display_off", "sleep_after")}
+
+
+def recipe(preset_id, version):
+    if not isinstance(preset_id, str) or preset_id not in PRESETS:
+        raise ValueError("未知的预设模式。")
+    preset = PRESETS[preset_id]
+    if version == CLASSIC:
+        return preset
+    if version != CANDIDATE:
+        raise ValueError("配方版本已变化，请重新预览。")
+    summary, items = CANDIDATES[preset_id]
+    return {**preset, "Summary": summary, "Items": items}
+
 
 BALANCED = "381b4222-f694-41f0-9685-ff5bb260df2e"
 HIGH_PERFORMANCE = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
@@ -155,7 +187,7 @@ def default_base(plan_list: list[dict[str, Any]], preset_id: str) -> str | None:
 
 
 def _key(group: str, setting: str) -> str:
-    return group + "/" + setting
+    return (group or "") + "/" + setting
 
 
 def align_value(setting: dict[str, Any], target: int) -> tuple[int | None, str]:
@@ -187,20 +219,25 @@ def _side(setting: dict[str, Any], current: Any, target: int | None) -> dict[str
     return {"Current": current, "Target": value, "Changed": value != current, "Note": note}
 
 
-def preview(preset_id: str, base_id: str) -> dict[str, Any]:
-    if preset_id not in PRESETS:
-        raise ValueError("未知的预设模式。")
+def preview(preset_id: str, base_id: str, version=CLASSIC) -> dict[str, Any]:
     base = plans.get_managed_plan(base_id)
-    data = settings.snapshot(base["id"], True)
+    return _preview(preset_id, version, base, settings.snapshot(base["id"], True))
+
+
+def _preview(preset_id, version, base, data):
+    preset = recipe(preset_id, version)
+    if data.get("PlanId") != base["id"] or not data.get("Settings"):
+        raise ValueError(data.get("SettingsError") or "无法核对基底参数。")
     if data["SettingsError"]:
         raise ValueError(data["SettingsError"])
     by_key = {_key(item["GroupId"], item["SettingId"]): item for item in data["Settings"]}
     items = []
-    for name, ac, dc in PRESETS[preset_id]["Items"]:
+    for name, ac, dc in preset["Items"]:
         group, setting_id, label, category, description = SETTINGS[name]
         entry: dict[str, Any] = {
             "Key": _key(group, setting_id), "GroupId": group, "SettingId": setting_id,
             "Name": label, "Category": category, "Description": description,
+            "Core": name in CORE_ITEMS[preset_id],
         }
         found = by_key.get(entry["Key"])
         if found is None:
@@ -214,6 +251,9 @@ def preview(preset_id: str, base_id: str) -> dict[str, Any]:
         )
         reason = settings.read_only_reason(found, found.get("AcValue")) or \
             settings.read_only_reason(found, found.get("DcValue"))
+        if name in ("proc_min", "proc_max") and not all(
+                _key(*SETTINGS[limit][:2]) in by_key for limit in ("proc_min", "proc_max")):
+            reason = "无法同时核对处理器上下限"
         if reason:
             entry.update(Status="readonly", Note="本机元数据无法安全写入：" + reason, Selected=False)
             items.append(entry)
@@ -230,11 +270,27 @@ def preview(preset_id: str, base_id: str) -> dict[str, Any]:
         if not entry["Selected"] and entry["Status"] == "ok":
             entry["Note"] = "基底计划已是目标值"
         items.append(entry)
-    preset = PRESETS[preset_id]
+    inherited = []
+    for name in PRINCIPAL:
+        group, identifier, label, *_ = SETTINGS[name]
+        found = by_key.get(_key(group, identifier)) or {}
+        inherited.append({"Name": label, "Key": _key(group, identifier),
+                          "Ac": found.get("AcValue"), "Dc": found.get("DcValue"),
+                          "Choices": found.get("Choices", []), "Unit": found.get("Unit", "")})
+    unavailable = ""
+    if preset_id == "battery" and hardware.battery_present() is False:
+        unavailable = "本机未检测到电池，离电参数无法生效。"
+    # Bind hidden and inherited settings too. Sorting makes enumeration order irrelevant.
+    token = hashlib.sha256(json.dumps(
+        [preset_id, version, preset["Items"], base["id"], base["name"], by_key, unavailable],
+        sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return {
         "PresetId": preset_id, "Name": preset["Name"], "Scene": preset["Scene"],
         "Summary": preset["Summary"], "BaseId": base["id"], "BaseName": base["name"],
-        "Items": items,
+        "Items": items, "Principal": inherited, "Version": version, "Token": token,
+        "Unavailable": unavailable,
+        "Limited": any(item["Core"] and item["Status"] in ("missing", "readonly", "partial")
+                       for item in items),
     }
 
 
@@ -267,7 +323,7 @@ def _requested(items: Any) -> list[dict[str, Any]]:
 
 
 def create(base_id: str, name: str, items: Any, activate: bool = False, *,
-           expected_active=None) -> dict[str, Any]:
+           expected_active=None, preset_id=None, version=CLASSIC, token=None) -> dict[str, Any]:
     """Clone ``base_id`` into a new plan and batch-write the selected items.
 
     Runs in one write session (at most one UAC prompt).  Partial failures are
@@ -282,6 +338,18 @@ def create(base_id: str, name: str, items: Any, activate: bool = False, *,
     data = settings.snapshot(base["id"], True)
     if data["SettingsError"]:
         raise ValueError(data["SettingsError"])
+    if preset_id is not None:
+        fresh = _preview(preset_id, version, base, data)
+        if fresh["Unavailable"]:
+            raise ValueError(fresh["Unavailable"])
+        if not token or token != fresh["Token"]:
+            raise ValueError("基底参数或配方已变化，请重新预览。")
+        supported = {row["Key"]: row for row in fresh["Items"] if "Ac" in row}
+        for item in wanted:
+            row = supported.get(item["Key"])
+            if not row or any(row[s].get("Unsupported") or row[s]["Note"] == "保持基底"
+                              for s in item["Sides"]):
+                raise ValueError("微调项超出当前预设可用范围，请重新预览。")
     by_key = {_key(s["GroupId"], s["SettingId"]): s for s in data["Settings"]}
     skipped = []
     for item in wanted:
@@ -306,6 +374,24 @@ def create(base_id: str, name: str, items: Any, activate: bool = False, *,
     requested = wanted
     wanted = [item for item in wanted if item["Sides"]]
 
+    if not wanted:
+        raise ValueError("没有有效变更，可直接使用已有计划。")
+    custom = True
+    if preset_id is not None:
+        defaults = {(row["Key"], side): row[side]["Target"] for row in fresh["Items"]
+                    if row["Selected"] for side in ("Ac", "Dc") if row[side]["Changed"]}
+        custom = defaults != {(item["Key"], side): target for item in wanted
+                              for side, target in item["Sides"].items()}
+    index = {(row["GroupId"], row["SettingId"]): row for row in data["Settings"]}
+    proposed = {(item["GroupId"], item["SettingId"]):
+                {s.lower(): v for s, v in {**item["Base"], **item["Sides"]}.items()}
+                for item in wanted}
+    batch_protocol.check_limits(index, proposed)
+    # Widen processor limits before narrowing them, even after manual tuning.
+    order = batch_protocol.ordered_steps({"items": [
+        {"groupId": item["GroupId"], "settingId": item["SettingId"],
+         "expected": {s.lower(): v for s, v in item["Base"].items()},
+         "target": {s.lower(): v for s, v in item["Sides"].items()}} for item in wanted]})
     new_id = str(uuid.uuid4())
     if new_id in {plan["id"] for plan in power_plans.list_plans()}:
         raise RuntimeError("新 GUID 意外冲突，请重试。")
@@ -317,7 +403,7 @@ def create(base_id: str, name: str, items: Any, activate: bool = False, *,
                    "verify": "最终核对", "activate": "启用"}
     # Do not silently replace an external plan switch made while creating the
     # preset. The helper independently checks this expected GUID at activation.
-    previous_active = power_plans.get_active_plan_id() if activate else None
+    previous_active = power_plans.get_active_plan_id() if activate or expected_active else None
     if expected_active is not None and previous_active != expected_active:
         raise ValueError("当前启用的计划已改变。请刷新后重新预览。")
 
@@ -335,21 +421,23 @@ def create(base_id: str, name: str, items: Any, activate: bool = False, *,
             session.rename(new_id, name, copied["name"])
             plans._confirm_plan(new_id, name)
             stage = "write"
-            for item in wanted:
+            for number, lower_side in order:
+                item = wanted[number]
                 current = expected[item["Key"]]
-                for side, value in item["Sides"].items():
-                    try:
-                        session.set_plan_value(
-                            new_id, item["GroupId"], item["SettingId"], side, value,
-                            current["Ac"], current["Dc"])
-                        current[side] = value
-                        applied.append({"Key": item["Key"], "Name": item["Name"],
-                                        "Side": side, "Value": value})
-                    except elevation.ElevationError as error:
-                        failed.append({"Name": item["Name"], "Side": side,
-                                       "Stage": "write", "Error": str(error)})
-                        if error.unconfirmed or error.code in ("cancelled", "start_failed", "connect_timeout"):
-                            raise
+                side = lower_side.capitalize()
+                value = item["Sides"][side]
+                try:
+                    session.set_plan_value(
+                        new_id, item["GroupId"], item["SettingId"], side, value,
+                        current["Ac"], current["Dc"])
+                    current[side] = value
+                    applied.append({"Key": item["Key"], "Name": item["Name"],
+                                    "Side": side, "Value": value})
+                except elevation.ElevationError as error:
+                    failed.append({"Name": item["Name"], "Side": side,
+                                   "Stage": "write", "Error": str(error)})
+                    if error.unconfirmed or error.code in ("cancelled", "start_failed", "connect_timeout"):
+                        raise
 
             # Finish the whole-batch read-back while the same write session is
             # still open, before activation. Checking both sides also catches
@@ -372,6 +460,15 @@ def create(base_id: str, name: str, items: Any, activate: bool = False, *,
                         failed.append({"Name": item["Name"], "Side": side,
                                        "Stage": "verify",
                                        "Error": reason or f"读回值 {actual} 与预期 {value} 不一致"})
+            if preset_id is not None:
+                # A change during UAC/duplication must not silently become part
+                # of the copy, including on a side the recipe never touched.
+                inherited_changed = set(written) != set(by_key) or any(
+                    written[key].get(side + "Value") != (
+                        expected[key][side] if key in expected else row.get(side + "Value"))
+                    for key, row in by_key.items() for side in ("Ac", "Dc"))
+                if inherited_changed:
+                    raise elevation.ElevationUnconfirmed("副本的继承值已变化，未启用。请核对新计划。")
             if mismatched:
                 raise elevation.ElevationUnconfirmed("最终读回不一致，未启用新计划。请刷新核对。")
             if activate and not failed:
@@ -387,7 +484,7 @@ def create(base_id: str, name: str, items: Any, activate: bool = False, *,
             raise
         return result(f"{stage_names[stage]}阶段未完整完成：{error}", True)
     stage = "write" if failed else "complete"
-    return result()
+    return {**result(), "Custom": custom}
 
 
 def _result(new_id, name, applied, failed, skipped, activated, error, unconfirmed,

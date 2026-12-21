@@ -59,11 +59,14 @@ def execute(action, *, _notify=None, _authorization=None, **values):
         for preset in result:
             preset["BaseId"] = presets.default_base(available, preset["Id"])
     elif action == "previewPreset":
-        result = presets.preview(_required(values, "preset"), _required(values, "id"))
+        result = presets.preview(_required(values, "preset"), _required(values, "id"),
+                                 values.get("version", presets.CLASSIC))
     elif action == "createPreset":
         result = presets.create(_required(values, "id"), _required(values, "name"),
                                 _required(values, "items"), _boolean(values, "activate"),
-                                expected_active=values.get("expectedActive"))
+                                expected_active=values.get("expectedActive"),
+                                preset_id=values.get("preset"), version=values.get("version", presets.CLASSIC),
+                                token=values.get("token"))
     elif action == "diagnostics":
         result = {key: diagnostics.query(key) for key in diagnostics.REPORTS}
     elif action == "adminReport":

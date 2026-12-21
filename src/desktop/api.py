@@ -522,11 +522,11 @@ class PlanApi:
                 self._note_error(error, {"kind": "active"})
                 raise
 
-    def preview_scenario(self, preset):
+    def preview_scenario(self, preset, base_id=None):
         with self._exclusive():
-            return home_presets.preview(preset)
+            return home_presets.preview(preset, base_id)
 
-    def _record_preset(self, value, preset, previous=None, *, custom=False):
+    def _record_preset(self, value, preset, previous=None, *, custom=False, version=presets.CLASSIC):
         if value["Unconfirmed"]:
             self._mark_unknown(None)
             self._pending_recovery = recovery.preset_target(value)
@@ -534,17 +534,18 @@ class PlanApi:
         if value["Activated"]:
             self._activated(value["PlanId"], previous)
         if preset and value.get("Complete"):
-            value["Notice"] = home_presets.remember(preset, value["PlanId"], custom=custom)
+            value["Notice"] = home_presets.remember(preset, value["PlanId"], custom=custom, version=version)
 
-    def apply_scenario(self, preset, token, choice):
+    def apply_scenario(self, preset, token, choice, base_id=None):
         with self._exclusive():
             self._require_known_state()
-            data = home_presets.resolve_choice(preset, token, choice)
+            data = home_presets.resolve_choice(preset, token, choice, base_id)
             previous = data["active"]
             try:
-                if choice == "new":
-                    result = presets.create(data["base"], data["newName"], data["targets"],
-                                            True, expected_active=previous)
+                if choice in ("new", "newCopy"):
+                    result = presets.create(data["base"], data["newName"], data["targets"], True,
+                                            expected_active=previous, preset_id=preset,
+                                            version=data["recipeVersion"], token=data["recipeToken"])
                     self._record_preset(result, preset, previous)
                     return result
                 plans = power_plans.activate(choice, expected_active=previous)
@@ -552,7 +553,7 @@ class PlanApi:
                 return {"PlanId": choice, "Name": next(p["name"] for p in plans if p["active"]),
                         "Complete": True, "Activated": True, "Reused": True}
             except Exception as error:
-                self._note_error(error, {"kind": "plans" if choice == "new" else "active"})
+                self._note_error(error, {"kind": "plans" if choice in ("new", "newCopy") else "active"})
                 raise
 
     def _entry_supported(self):
@@ -706,6 +707,8 @@ class PlanApi:
         with self._exclusive():
             if action in MUTATING_ACTIONS:
                 self._require_known_state()
+            if action == "createPreset" and (not values.get("preset") or not values.get("token")):
+                raise ValueError("请先预览配方并核对基底设置。")
             if action in ("reveal", "restoreVisibility"):
                 # These global writes do not resolve a plan in their own route.
                 power_plans.list_plans()
@@ -716,7 +719,8 @@ class PlanApi:
                 result = execute(action, **values)
                 if action == "createPreset":
                     self._record_preset(result["value"], values.get("preset"),
-                                        values.get("expectedActive"), custom=True)
+                                        values.get("expectedActive"), custom=result["value"].get("Custom", True),
+                                        version=values.get("version", presets.CLASSIC))
                 if action == "save" and result["value"].get("Changed"):
                     warning = self._custom_copy(values["id"])
                     if warning:
