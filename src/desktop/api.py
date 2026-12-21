@@ -10,11 +10,11 @@ import winreg
 
 import webview
 
-from core import (app_settings, appearance, batch_protocol, elevation, hardware, home_presets,
+from core import (app_list, app_settings, appearance, batch_protocol, elevation, hardware, home_presets,
                   power_plans, processes, presets)
 from desktop.autoswitch import AutoSwitcher
 from desktop.operations import SYSTEM32, execute
-from desktop import recovery
+from desktop import login, recovery
 
 MUTATING_ACTIONS = {
     "copy", "rename", "delete", "save", "saveBatch", "reveal", "restoreVisibility", "createPreset",
@@ -36,13 +36,24 @@ class PlanApi:
         self._reconciled_batch = None
         self._copies = {}
         self._history = deque(maxlen=20)
-        self._monitor = hardware.Monitor()
+        self._draft_summary = []
+        self._draft_revision = -1
+        self._allow_background = False
+        self._desktop_visible = True
+        self._monitor = None
+        self._monitor_min_session = 1
         self._monitor_lock = threading.Lock()
         self._monitor_issued_session = 0
         self._monitor_session = 0
         self._monitor_generation = -1
         self._monitor_paused = False
-        self._settings = app_settings.read_settings()
+        self._config_issue = ""
+        try:
+            self._settings = app_settings.read_settings(strict=True)
+        except ValueError as error:
+            self._settings = app_settings.defaults()
+            self._config_issue = str(error)
+        self._workspace = "normal"
         self._switcher = AutoSwitcher(guard=self._background_guard, notify=self._notify)
         self._switcher.configure(self._settings["AutoSwitch"])
         self._tray = None
@@ -80,10 +91,10 @@ class PlanApi:
     def _configure(self):
         config = self._settings["AutoSwitch"]
         self._switcher.configure(config)
-        if config["Enabled"] and self._ready:
+        if config["Enabled"] and self._ready and self._allow_background:
             self._switcher.resume()
             self._switcher.start()
-        else:
+        elif not config["Enabled"]:
             self._switcher.stop()
 
     def _shutdown(self):
@@ -94,7 +105,69 @@ class PlanApi:
         self._switcher.stop()
         with self._monitor_lock:
             self._monitor_paused = True
+            self._close_monitor()
+
+    def _close_monitor(self):
+        if self._monitor is not None:
             self._monitor.close()
+            self._monitor = None
+
+    def _display_changed(self, visible):
+        self._desktop_visible = visible
+        if not visible:
+            # Reject requests issued before the native hide even if the JS
+            # visibility event cannot be delivered until after the next show.
+            self._monitor_min_session = self._monitor_issued_session + 1
+
+            def pause():
+                with self._monitor_lock:
+                    if self._monitor_session < self._monitor_min_session:
+                        self._monitor_paused = True
+                        self._close_monitor()
+            if self._monitor is not None:
+                threading.Thread(target=pause, name="PauseMonitor", daemon=True).start()
+
+    def preferences(self):
+        return {"settings": self._settings, "issue": self._config_issue,
+                "login": login.status(), "tray": bool(self._tray and self._tray.available)}
+
+    def _ensure_config(self):
+        if self._config_issue:
+            raise ValueError(self._config_issue + " 请在常规设置中确认重置。")
+
+    def reset_preferences(self):
+        with self._exclusive():
+            if not self._config_issue:
+                raise ValueError("原设置没有损坏，无需重置。")
+            self._settings = app_settings.save_settings(app_settings.defaults())
+            self._config_issue = ""
+            return self.preferences()
+
+    def change_login(self, action, token):
+        with self._exclusive():
+            self._ensure_config()
+            return login.change(action, token)
+
+    def save_preference(self, field, value):
+        with self._exclusive():
+            self._ensure_config()
+            if field not in ("StartInTray", "CloseAction"):
+                raise ValueError("未知的常规设置。")
+            if field == "StartInTray" and value and login.status()["state"] != "on":
+                raise ValueError("请先核对并开启 Windows 登录启动。")
+            if (field == "StartInTray" and value) or (field == "CloseAction" and value == "tray"):
+                if not self._tray or not self._tray.available:
+                    raise ValueError("托盘不可用，窗口将保持可见。")
+            self._settings = app_settings.save_settings({**self._settings, field: value})
+            return self._settings
+
+    def application_file(self, action, names):
+        from desktop import app_files
+        with self._exclusive():
+            return app_files.pick(action, names)
+
+    def preview_processes(self, names, incoming):
+        return app_list.preview(names, incoming)
 
     def behavior(self):
         result = {"settings": self._settings, "status": self._switcher.status()}
@@ -114,7 +187,7 @@ class PlanApi:
     def home_status(self):
         # No process enumeration, powercfg, round transitions or auto-resume.
         status = self._switcher.status()
-        return {"settings": self._settings, "status": status,
+        return {"settings": self._settings, "status": status, "issue": self._config_issue,
                 "summary": self._summary(status), "unknown": self._unknown_state,
                 "previous": self._previous, "copies": self._copies,
                 "history": list(reversed(self._history))}
@@ -186,7 +259,14 @@ class PlanApi:
 
     def save_behavior(self, settings, decision=None, round_id=None):
         with self._exclusive():
-            config = app_settings.validate_settings(settings)
+            self._ensure_config()
+            if not isinstance(settings, dict) or "AutoSwitch" not in settings:
+                raise ValueError("缺少自动切换设置。")
+            # New rule forms submit AutoSwitch alone. Older clients may
+            # intentionally include CloseAction in their combined form.
+            config = app_settings.validate_settings({
+                **self._settings, "AutoSwitch": settings["AutoSwitch"],
+                "CloseAction": settings.get("CloseAction", self._settings["CloseAction"])})
             auto = config["AutoSwitch"]
             if auto["Enabled"]:
                 self._require_known_state()
@@ -209,8 +289,10 @@ class PlanApi:
     def begin_hardware(self):
         """Give a new renderer its own sequence without revoking the old one yet."""
         with self._monitor_lock:
-            if self._closing:
+            if self._closing or not self._desktop_visible:
                 return None
+            if self._monitor is None:
+                self._monitor = hardware.Monitor()
             self._monitor_issued_session += 1
             return self._monitor_issued_session
 
@@ -218,7 +300,8 @@ class PlanApi:
         # Called only while holding the independent monitor lifecycle lock.
         if any(type(value) is not int or value < 0 for value in (generation, session)):
             raise ValueError("采样代次无效。")
-        if (self._closing or session < self._monitor_session
+        if (self._closing or not self._desktop_visible or session < self._monitor_min_session
+                or session < self._monitor_session
                 or session > self._monitor_issued_session):
             return False
         if session > self._monitor_session:
@@ -236,7 +319,12 @@ class PlanApi:
                 return None
             self._monitor_generation = generation
             self._monitor_paused = False
-            return self._monitor.sample()
+            if self._monitor is None:
+                self._monitor = hardware.Monitor()
+            result = self._monitor.sample()
+            if not self._desktop_visible or session < self._monitor_min_session:
+                return None
+            return result
 
     def pause_hardware(self, generation=0, session=0):
         with self._monitor_lock:
@@ -244,7 +332,7 @@ class PlanApi:
                 return
             self._monitor_generation = generation
             self._monitor_paused = True
-            self._monitor.close()
+            self._close_monitor()
 
     def _can_close(self):
         return not self._lock.locked()
@@ -349,7 +437,13 @@ class PlanApi:
                 self._configure()
             # Indexed labels are hints. Expensive verification is deferred to the
             # actual scenario preview, which always checks the live fingerprint.
-            self._copies = home_presets.labels({p["id"] for p in plans})
+            available = {p["id"] for p in plans}
+            rule = self._settings["AutoSwitch"]
+            if (rule["Enabled"] and not self._switcher.status()["paused"]
+                    and (rule["TargetPlan"] not in available
+                         or rule["Restore"] == "plan" and rule["RestorePlan"] not in available)):
+                self._switcher.pause("目标或恢复计划已不存在，请在设置中重新选择。")
+            self._copies = home_presets.labels(available)
             if self._previous and not any(
                     p["id"] == self._previous["from"] and p["active"] for p in plans):
                 self._previous = None
@@ -365,8 +459,17 @@ class PlanApi:
             return None
         return power_plans.get_active_plan_id()
 
-    def mark_draft(self, pending):
-        webview.windows[0].confirm_close = bool(pending)
+    def mark_draft(self, pending, summary=None, revision=None):
+        # A delayed bridge callback must not clear a newer draft warning.
+        if type(revision) is int:
+            if revision <= self._draft_revision:
+                return
+            self._draft_revision = revision
+        details = [" ".join(str(line).split())[:160] for line in summary or []]
+        self._draft_summary = (details or ["未保存的设置"]) if pending else []
+        # The native path distinguishes hiding from exiting and names each plan.
+        if not self._tray or not self._tray.attached:
+            webview.windows[0].confirm_close = bool(pending)
 
     def system_accent(self):
         try:
@@ -444,6 +547,7 @@ class PlanApi:
         with self._appearance_lock:
             prefs = appearance.read_appearance()
             appearance.save_appearance(prefs["Mode"], prefs["Accent"], workspace=workspace)
+            self._workspace = workspace
 
     def _custom_copy(self, identifier):
         if identifier in self._copies:
@@ -524,7 +628,12 @@ class PlanApi:
                         "notice": str(error), "backupPath": None, "activeRefresh": "notNeeded"}}
         if action in ("appearance", "setAppearance"):
             with self._appearance_lock:
-                return execute(action, **values)
+                result = execute(action, **values)
+                if action == "appearance":
+                    if self._config_issue:
+                        result["value"]["Workspace"] = "normal"
+                    self._workspace = result["value"].get("Workspace", "normal")
+                return result
         with self._exclusive():
             if action in MUTATING_ACTIONS:
                 self._require_known_state()

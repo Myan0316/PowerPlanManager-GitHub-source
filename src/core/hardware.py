@@ -148,7 +148,8 @@ class Counters:
         if read(*args, buffer):
             return {}
         items = ct.cast(buffer, ct.POINTER(CounterValue))
-        return {item.name: item.value for item in items[:count.value] if item.status in (0, 1)}
+        return {item.name: item.value for item in items[:count.value]
+                if item.name and item.status in (0, 1) and math.isfinite(item.value)}
 
     def close(self):
         if self.query.value:
@@ -157,18 +158,27 @@ class Counters:
 
 
 class Nvidia:
+    # https://github.com/NVIDIA/gpu-monitoring-tools/blob/master/bindings/go/nvml/nvml.h
+    NO_PERMISSION = 4
+
+    def _success(self, status):
+        if status == self.NO_PERMISSION:
+            self.denied = True
+        return status == 0
+
     def __init__(self):
+        self.denied = False
         self.devices = []
         self.dll = ct.CDLL("nvml.dll", winmode=0x800)  # system driver only
-        if self.dll.nvmlInit_v2():
+        if not self._success(self.dll.nvmlInit_v2()):
             self.dll = None
             return
         count = UINT()
         try:
-            if not self.dll.nvmlDeviceGetCount_v2(ref(count)):
+            if self._success(self.dll.nvmlDeviceGetCount_v2(ref(count))):
                 for index in range(count.value):
                     handle = HANDLE()
-                    if not self.dll.nvmlDeviceGetHandleByIndex_v2(index, ref(handle)):
+                    if self._success(self.dll.nvmlDeviceGetHandleByIndex_v2(index, ref(handle))):
                         self.devices.append((handle, self._identity(handle)))
         except (OSError, AttributeError):
             self.close()
@@ -210,7 +220,7 @@ class Nvidia:
                 fn = getattr(self.dll, "nvmlDeviceGet" + name, None)
                 values = (UINT * 2)()
                 try:
-                    if fn and not fn(device, *args, values):
+                    if fn and self._success(fn(device, *args, values)):
                         data[key] = values[0] / 1000 if key == "watts" else values[0]
                 except OSError:
                     continue
@@ -298,13 +308,16 @@ class Monitor:
         self.power_info = ct.WinDLL("powrprof.dll", winmode=0x800).CallNtPowerInformation
         self.processors = (Processor * (os.cpu_count() or 1))()
         self.active = False
+        self.denied = set()
 
     def _start(self):
         for attr, provider in (("counters", Counters), ("nvidia", Nvidia),
                                ("addresses", AdapterAddresses)):
             try:
                 setattr(self, attr, provider())
-            except (OSError, AttributeError):
+            except (OSError, AttributeError) as error:
+                if isinstance(error, PermissionError):
+                    self.denied.add(attr)
                 setattr(self, attr, None)
         self.active = True
 
@@ -339,7 +352,11 @@ class Monitor:
             return
         if status.ac in (0, 1):
             data["power"] = "接通电源" if status.ac else "使用电池"
-        if status.flags == 255 or status.flags & 128:
+        if status.flags == 255:
+            data["batteryNote"] = "无法读取电池状态"
+            return
+        if status.flags & 128:
+            data["batteryNote"] = "未检测到电池"
             return
         if status.percent <= 100:
             data["battery"] = status.percent
@@ -365,9 +382,11 @@ class Monitor:
 
     def sample(self):
         with self.lock:
-            if not self.active:
+            start = time.perf_counter()
+            first = not self.active
+            if first:
                 self._start()
-            data = {}
+            data = {"cold": first}
             collected = self.counters and self.counters.collect()
             self._cpu(data, self.counters.read("performance") if collected else {})
             self._power(data)
@@ -375,6 +394,12 @@ class Monitor:
             nvidia = self.nvidia.read() if self.nvidia else []
             windows = engine_loads(self.counters.read("gpu"), identified=True) if collected else []
             data["gpu"] = merge_gpus(nvidia, windows, self.addresses)
+            if "counters" in self.denied:
+                data["thermalNote"] = "没有读取系统性能计数器的权限"
+            if "nvidia" in self.denied or getattr(self.nvidia, "denied", False):
+                data["gpuNote"] = "没有读取 NVIDIA 传感器的权限，保留可用的系统读数"
+            data["sampleMs"] = round((time.perf_counter() - start) * 1000, 1)
+            data["sampledAt"] = int(time.time() * 1000)
             return data
 
     def close(self):
@@ -384,4 +409,5 @@ class Monitor:
                     provider.close()
             self.counters = self.nvidia = self.addresses = self.previous = None
             self.zones.clear()
+            self.denied.clear()
             self.active = False

@@ -44,10 +44,13 @@ def main(argv=None):
         from desktop.smoke import run
         return run(arguments[1])
     try:
-        from desktop.startup import webview2_version
-        webview2_version()
-        from desktop.window import run
-        run()
+        from desktop.instance import Instance
+        with Instance(login=arguments == ["--login"]) as instance:
+            if instance.primary:
+                from desktop.startup import webview2_version
+                webview2_version()
+                from desktop.window import run
+                run(instance=instance)
         return 0
     except Exception as error:
         from desktop.startup import show_startup_error

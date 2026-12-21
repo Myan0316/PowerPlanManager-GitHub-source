@@ -38,7 +38,8 @@ DEFAULT_AUTOSWITCH = {
     "CooldownSeconds": 8,
     "IntervalSeconds": 4,
 }
-DEFAULT = {"CloseAction": "exit", "AutoSwitch": DEFAULT_AUTOSWITCH}
+DEFAULT = {"CloseAction": "exit", "StartInTray": False, "ProAuthorization": "onSave",
+           "AutoSwitch": DEFAULT_AUTOSWITCH}
 
 
 def defaults():
@@ -135,63 +136,38 @@ def validate_settings(value):
     if close_action not in CLOSE_ACTIONS:
         raise ValueError("关闭窗口行为选项无效。")
     auto = value.get("AutoSwitch", DEFAULT_AUTOSWITCH)
-    return {"CloseAction": close_action, "AutoSwitch": validate_autoswitch(auto)}
+    tray = value.get("StartInTray", False)
+    if type(tray) is not bool:
+        raise ValueError("登录后收入托盘的值无效。")
+    authorization = value.get("ProAuthorization", "onSave")
+    if authorization not in ("onEntry", "onSave"):
+        raise ValueError("参数授权方式无效。")
+    return {"CloseAction": close_action, "StartInTray": tray, "ProAuthorization": authorization,
+            "AutoSwitch": validate_autoswitch(auto)}
 
 
-def _lenient_autoswitch(saved):
-    result = copy.deepcopy(DEFAULT_AUTOSWITCH)
-    if not isinstance(saved, dict):
-        return result
-    if isinstance(saved.get("Processes"), list):
-        names, seen = [], set()
-        for item in saved["Processes"]:
-            try:
-                name = validate_process_name(item)
-            except ValueError:
-                continue
-            if name not in seen and len(names) < MAX_PROCESSES:
-                seen.add(name)
-                names.append(name)
-        result["Processes"] = names
-    for key, label in (("TargetPlan", "目标计划"), ("RestorePlan", "恢复计划")):
-        try:
-            result[key] = _optional_guid(saved.get(key), label)
-        except ValueError:
-            pass
-    if saved.get("Restore") in RESTORE_MODES:
-        result["Restore"] = saved["Restore"]
-    for key, bounds in (("CooldownSeconds", COOLDOWN_RANGE),
-                        ("IntervalSeconds", INTERVAL_RANGE)):
-        try:
-            result[key] = _int_in_range(saved.get(key), bounds, key)
-        except ValueError:
-            pass
-    if saved.get("Enabled") is True:
-        # Only honour Enabled when the rest of the configuration is coherent.
-        coherent = bool(result["TargetPlan"]) and bool(result["Processes"]) and (
-            result["Restore"] != "plan" or result["RestorePlan"] is not None
-        )
-        result["Enabled"] = coherent
-    return result
+def _unique(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("设置文件含重复字段。")
+    return data
 
 
-def read_settings(path=None):
-    """Return settings; never raises. Invalid fields fall back to defaults."""
+def read_settings(path=None, *, strict=False):
+    """Never activate a partially recovered rule or silently rewrite bad data."""
     try:
         target = Path(path) if path is not None else settings_file()
-        if not target.is_file() or target.stat().st_size > MAX_BYTES:
-            return defaults()
-        saved = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RuntimeError):
-        # A damaged settings file must never prevent the application opening.
+        with target.open("rb") as stream:
+            raw = stream.read(MAX_BYTES + 1)
+        if len(raw) > MAX_BYTES:
+            raise ValueError("设置文件超过 64 KiB。")
+        return validate_settings(json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique))
+    except FileNotFoundError:
         return defaults()
-    if not isinstance(saved, dict):
+    except (OSError, ValueError, RuntimeError) as error:
+        if strict:
+            raise ValueError("设置文件无法核对，已以默认设置打开，原文件已保留。") from error
         return defaults()
-    result = defaults()
-    if saved.get("CloseAction") in CLOSE_ACTIONS:
-        result["CloseAction"] = saved["CloseAction"]
-    result["AutoSwitch"] = _lenient_autoswitch(saved.get("AutoSwitch"))
-    return result
 
 
 def save_settings(value, path=None):

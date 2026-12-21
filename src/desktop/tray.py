@@ -7,10 +7,17 @@ from core.version import TITLE
 
 
 class Tray:
-    def __init__(self, window, api):
+    def __init__(self, window, api, *, instance=None):
         self.window = window
         self.api = api
+        self.instance = instance
         self.icon = None
+        self.menu = None
+        self.attached = False
+        self.available = False
+        self.locked = False
+        self.suspended = False
+        self.events = None
         self.exiting = False
         self.visible = None
 
@@ -21,21 +28,93 @@ class Tray:
         self.form.Invoke(Action(self._install))
 
     def _install(self):
-        if self.icon is not None or self.form.IsDisposed:
+        if self.attached or self.form.IsDisposed:
             return
         from System.Windows.Forms import ContextMenuStrip, NotifyIcon
-        self.menu = ContextMenuStrip()
-        self.menu.Opening += self._populate
-        self.icon = NotifyIcon()
-        self.icon.Icon = self.form.Icon
-        self.icon.Text = TITLE + "\n双击打开"
-        self.icon.ContextMenuStrip = self.menu
-        self.icon.DoubleClick += self._show
         self.form.FormClosing += self._closing
         self.form.FormClosed += self._closed
         self.form.VisibleChanged += self._visibility
         self.form.Resize += self._visibility
-        self.icon.Visible = True
+        self.attached = True
+        self.window.confirm_close = False
+        try:
+            from Microsoft.Win32 import SystemEvents
+            self.events = SystemEvents
+            self.events.SessionSwitch += self._session
+            self.events.PowerModeChanged += self._power
+        except Exception:
+            # Without session events, never offer a long-lived authorization.
+            self._unsubscribe()
+        try:
+            self.menu = ContextMenuStrip()
+            self.menu.Opening += self._populate
+            self.icon = NotifyIcon()
+            self.icon.Icon = self.form.Icon
+            self.icon.Text = TITLE + "\n双击打开"
+            self.icon.ContextMenuStrip = self.menu
+            self.icon.DoubleClick += self._show
+            self.icon.Visible = True
+            self.available = bool(self.icon.Visible and self.icon.Icon is not None and self._shell_ready())
+        except Exception:
+            self.available = False
+        if not self.available:
+            self._show()
+            self._send({"type": "tray-error", "message": "系统托盘不可用，已保留窗口。"})
+        elif (self.instance and self.instance.login and not self.api._config_issue
+              and self.api._settings["StartInTray"]):
+            from desktop import login
+            if login.status()["state"] == "on":
+                self.form.Hide()
+        self._visibility()
+        if self.instance:
+            self.instance.listen(lambda: self._dispatch(self._show))
+
+    @staticmethod
+    def _shell_ready():
+        import ctypes
+        from ctypes import wintypes
+        find = ctypes.WinDLL("user32.dll", winmode=0x800).FindWindowW
+        find.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        find.restype = wintypes.HWND
+        return bool(find("Shell_TrayWnd", None))
+
+    def _dispatch(self, callback):
+        from System import Action
+        if self.attached and not self.form.IsDisposed:
+            try:
+                self.form.BeginInvoke(Action(callback))
+            except Exception:
+                if self.attached and not self.form.IsDisposed:
+                    raise
+
+    def _session(self, sender, args):
+        reason = str(args.Reason)
+        if reason in ("SessionLock", "SessionLogoff", "RemoteDisconnect", "ConsoleDisconnect"):
+            self.locked = True
+        elif reason in ("SessionUnlock", "RemoteConnect", "ConsoleConnect"):
+            self.locked = False
+        else:
+            return
+        self._dispatch(self._visibility)
+
+    def _power(self, sender, args):
+        mode = str(args.Mode)
+        if mode == "Suspend":
+            self.suspended = True
+            self._dispatch(self._visibility)
+        elif mode == "Resume":
+            self.suspended = False
+            self.post({"type": "wake"})
+            self._dispatch(self._visibility)
+
+    def _unsubscribe(self):
+        if self.events:
+            try:
+                self.events.SessionSwitch -= self._session
+                self.events.PowerModeChanged -= self._power
+            except Exception:
+                pass
+            self.events = None
 
     def _send(self, event):
         if not self.form.IsDisposed:
@@ -43,16 +122,16 @@ class Tray:
             self.form.browser.webview.ExecuteScriptAsync(f"window.desktopEvent?.({payload})")
 
     def post(self, event):
-        from System import Action
-        if self.icon and not self.form.IsDisposed:
-            self.form.BeginInvoke(Action(lambda: self._send(event)))
+        self._dispatch(lambda: self._send(event))
 
-    def _visibility(self, sender, args):
+    def _visibility(self, *args):
         from System.Windows.Forms import FormWindowState
-        visible = self.form.Visible and self.form.WindowState != FormWindowState.Minimized
+        visible = (self.form.Visible and self.form.WindowState != FormWindowState.Minimized
+                   and not self.locked and not self.suspended)
         if visible == self.visible:
             return
         self.visible = visible
+        self.api._display_changed(visible)
         self._send({"type": "visibility", "visible": visible})
 
     def _show(self, *args):
@@ -75,16 +154,24 @@ class Tray:
 
     def _closing(self, sender, args):
         from System.Windows.Forms import CloseReason
-        # pywebview asks about drafts after its first closing callback. A
-        # background operation may have started while that dialog was open.
+        # Hiding keeps the in-memory drafts, a full exit discards them.
         if args.Cancel:
             return
         if (not self.exiting and args.CloseReason == CloseReason.UserClosing
                 and self.api._settings["CloseAction"] == "tray"):
             args.Cancel = True
+            if not self.available or not self.icon.Visible or not self._shell_ready():
+                self._show()
+                self._send({"type": "tray-error", "message":
+                            "系统托盘不可用，窗口已保留。可在设置中改为关闭时退出。"})
+                return
             self.form.Hide()
             return
         try:
+            if not self._confirm_drafts():
+                args.Cancel = True
+                self._show()
+                return
             closed = self.api._begin_close(self._confirm_exit)
         except Exception as error:
             args.Cancel = True
@@ -96,6 +183,18 @@ class Tray:
             if not self.api._can_close():
                 self._send({"type": "close-busy", "message":
                             "电源操作仍在进行，窗口尚未退出。请等待操作完成后再次关闭。"})
+
+    def _confirm_drafts(self):
+        from System.Windows.Forms import (DialogResult, MessageBox, MessageBoxButtons,
+                                          MessageBoxDefaultButton, MessageBoxIcon)
+        for summary in self.api._draft_summary:
+            answer = MessageBox.Show(
+                self.form, summary + "\n\n退出后这些修改将丢失。确认放弃并继续退出？",
+                "未保存的修改", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2)
+            if answer != DialogResult.OK:
+                return False
+        return True
 
     def _confirm_exit(self, unknown):
         from System.Windows.Forms import DialogResult, MessageBox, MessageBoxButtons, MessageBoxDefaultButton, MessageBoxIcon
@@ -113,9 +212,13 @@ class Tray:
         return {DialogResult.Yes: "restore", DialogResult.No: "keep"}.get(answer)
 
     def _closed(self, sender, args):
-        self.icon.Visible = False
-        self.icon.Dispose()
-        self.menu.Dispose()
+        self.attached = self.available = False
+        self._unsubscribe()
+        if self.icon is not None:
+            self.icon.Visible = False
+            self.icon.Dispose()
+        if self.menu is not None:
+            self.menu.Dispose()
 
     def _add(self, label, callback=None):
         item = self.menu.Items.Add(label.replace("&", "&&"))
@@ -154,6 +257,6 @@ class Tray:
             self._add("现在恢复并跳过本轮", lambda: self._send(
                 {"type": "restore-round", "round": status["round"]}))
         self.menu.Items.Add(ToolStripSeparator())
-        self._add("设置", lambda: self._open("behavior"))
+        self._add("设置", lambda: self._open("settings"))
         self._add("彻底退出", self._exit)
         args.Cancel = False
