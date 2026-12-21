@@ -73,6 +73,11 @@ def run(output):
             result['native']={'renderer':webview.guilib.renderer,'dpi':int(window.native.DeviceDpi),
                               'title':window.evaluate_js("document.querySelector('#name').textContent"),
                               'window_title':str(window.native.Text),
+                              'startup_ms':window.evaluate_js("""
+                                  Object.fromEntries(performance.getEntriesByType('mark')
+                                    .filter(e => ['bridge-ready','theme-ready','plans-ready','plans-failed'].includes(e.name))
+                                    .map(e => [e.name, Math.round(e.startTime)]))
+                              """),
                               'refresh_started':True,
                               'plan_count':count,'refreshed_plan_count':refreshed_count,
                               'verified_plan_list_sha256':first,'refreshed_plan_list_sha256':refreshed}

@@ -15,6 +15,8 @@ const modeQuery = matchMedia("(prefers-color-scheme: dark)");
 const accents = {System: ["系统强调色", "AccentColor"], Ocean: ["海洋蓝", "#2563eb"],
   Forest: ["森林绿", "#16805d"], Iris: ["鸢尾紫", "#7953bf"], Amber: ["暖琥珀", "#aa630e"],
   Rose: ["玫瑰红", "#b54870"], Graphite: ["石墨灰", "#596579"]};
+let appearanceWrite = Promise.resolve();
+let pendingAppearance = 0;
 let appearance = {Mode: "System", Accent: "System"};
 
 function applyTheme() {
@@ -125,6 +127,7 @@ function allowClose() {
 function installCloseHandlers() {
   const panel = document.getElementById("panel");
   function close(e) {
+    if (pendingAppearance) return e.preventDefault();
     if (returnToEditor) {
       e.preventDefault();
       if (!working) { returnToEditor(); returnToEditor = null; }
@@ -140,7 +143,7 @@ function installCloseHandlers() {
     if (window.workspace) syncMonitor();
   });
   window.addEventListener("beforeunload", e => {
-    if (dirty || working) {
+    if (dirty || working || pendingAppearance) {
       e.preventDefault();
       e.returnValue = "";
     }
@@ -152,21 +155,72 @@ function appearancePanel() {
   const body = openPanel("外观");
   for (const [key, label, choices] of [
     ["Mode", "明暗模式", [["System","跟随系统"],["Light","浅色"],["Dark","深色"]]],
-    ["Accent", "颜色组合", Object.entries(accents).map(([id, value]) => [id, value[0]])]
+    ["Accent", "强调色", Object.entries(accents).map(([id, value]) => [id, value[0]])]
   ]) {
-    const field = document.createElement("label");
-    field.textContent = label;
-    const select = document.createElement("select");
-    select.replaceChildren(...choices.map(([id, text]) => option(id, text)));
-    select.value = appearance[key];
-    select.onchange = () => runAction(async () => {
-      appearance[key] = select.value;
-      applyTheme();
-      await api.operation("setAppearance", {mode: appearance.Mode, accent: appearance.Accent});
-      return "外观已保存";
-    });
-    field.append(select);
-    body.append(field);
+    const row = element("div", "", "preference");
+    const title = element("strong", label);
+    const group = element("div", "", key === "Mode" ? "theme-options" : "swatches");
+    group.setAttribute("role", "radiogroup");
+    group.setAttribute("aria-label", label);
+    const note = element("span", "", "preference-note");
+    note.setAttribute("role", "status");
+    const colorName = element("span", "", "muted");
+    if (key === "Accent") title.append(colorName);
+    const inputs = new Map();
+    function display(id) {
+      inputs.get(id).checked = true;
+      if (key === "Accent") colorName.textContent = accents[id][0];
+    }
+    for (const [id, name] of choices) {
+      const choice = element("label");
+      const input = element("input");
+      Object.assign(input, {type: "radio", name: key, value: id});
+      input.setAttribute("aria-label", name);
+      inputs.set(id, input);
+      const face = element("span", key === "Mode" ? name : "");
+      if (key === "Accent") face.style.setProperty("--swatch", accents[id][1]);
+      choice.title = name;
+      choice.append(input, face);
+      group.append(choice);
+      input.onkeydown = event => {
+        if (group.hasAttribute("aria-busy") && event.key !== "Tab") {
+          event.preventDefault();
+          return;
+        }
+        if (event.key === "Enter") {
+          event.preventDefault();
+          input.click();
+        }
+      };
+      input.onchange = () => {
+        display(id);
+        note.textContent = "正在保存…";
+        group.setAttribute("aria-busy", "true");
+        pendingAppearance++;
+        // Both preferences share one file. Compose each write from the last successful pair.
+        appearanceWrite = appearanceWrite.then(async () => {
+          const next = {...appearance, [key]: id};
+          try {
+            if (key === "Accent" && id === "System" && api.system_accent) {
+              accents.System[1] = await api.system_accent();
+            }
+            await api.operation("setAppearance", {mode: next.Mode, accent: next.Accent});
+            appearance = next;
+            applyTheme();
+            note.textContent = "";
+          } catch (error) {
+            display(appearance[key]);
+            note.textContent = "外观未保存，已恢复原值。" + (error.message || String(error));
+          } finally {
+            group.removeAttribute("aria-busy");
+            pendingAppearance--;
+          }
+        });
+      };
+    }
+    display(appearance[key]);
+    row.append(title, group, note);
+    body.append(row);
   }
 }
 

@@ -524,7 +524,7 @@ class Continuity:
 
 def restore_window(ui, api):
     if not api.user.IsWindowVisible(ui.hwnd):
-        ui.tray_action("显示主窗口")
+        ui.restore_from_tray()
     if api.user.IsIconic(ui.hwnd):
         ui.window.restore()
     ui.window.set_focus()

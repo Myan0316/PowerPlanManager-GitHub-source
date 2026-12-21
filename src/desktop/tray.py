@@ -28,7 +28,7 @@ class Tray:
         self.menu.Opening += self._populate
         self.icon = NotifyIcon()
         self.icon.Icon = self.form.Icon
-        self.icon.Text = TITLE
+        self.icon.Text = TITLE + "\n双击打开"
         self.icon.ContextMenuStrip = self.menu
         self.icon.DoubleClick += self._show
         self.form.FormClosing += self._closing
@@ -132,8 +132,6 @@ class Tray:
             item = self.menu.Items[0]
             self.menu.Items.RemoveAt(0)
             item.Dispose()
-        self._add("显示主窗口", self._show)
-        self.menu.Items.Add(ToolStripSeparator())
         try:
             self.api._require_known_state()
             available = power_plans.list_plans()
@@ -146,8 +144,6 @@ class Tray:
                     self._send({"type": "activate", "plan": identifier, "expected": current})
                 self._add(plan["name"], activate).Checked = plan["active"]
         self.menu.Items.Add(ToolStripSeparator())
-        self._add("从预设创建", lambda: self._open("preset"))
-        self._add("待机体检", lambda: self._open("diagnostics"))
         status = self.api._switcher.status()
         self._add(self.api._summary(status))
         if status["enabled"] and not self.api._unknown_state:
@@ -158,6 +154,7 @@ class Tray:
         if status["engaged"] and not status["overridden"] and not self.api._unknown_state:
             self._add("现在恢复并跳过本轮", lambda: self._send(
                 {"type": "restore-round", "round": status["round"]}))
-        self._add("自动切换与托盘", lambda: self._open("behavior"))
+        self.menu.Items.Add(ToolStripSeparator())
+        self._add("设置", lambda: self._open("behavior"))
         self._add("彻底退出", self._exit)
         args.Cancel = False

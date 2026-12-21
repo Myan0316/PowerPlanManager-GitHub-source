@@ -225,9 +225,12 @@ async function connect() {
   if (api) return;
   api = window.pywebview.api;
   el("source").textContent = "本机";
+  window.performance?.mark?.("bridge-ready");
   await loadTheme();
+  window.performance?.mark?.("theme-ready");
   window.workspace?.mode(appearance.Workspace, false);
   await update();
+  window.performance?.mark?.(planStatus === "ready" ? "plans-ready" : "plans-failed");
   if (api.hardware_status) startMonitor();
 }
 window.addEventListener("pywebviewready", connect, {once: true});

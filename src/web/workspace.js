@@ -154,13 +154,18 @@ window.workspace = (() => {
         return active()?.id === previous.to ? "已恢复“" + target.name + "”。" : "恢复后未能核对，请刷新。";
       }), "恢复上一个计划");
     } else setPrevious(restore);
-    el("rule-summary").textContent = home.summary || (api?.home_status ? "正在读取规则状态…" : "自动切换已关闭");
-    if (el("rule-runtime")) el("rule-runtime").textContent = el("rule-summary").textContent;
-    el("rule-target").textContent = state.enabled
-      ? "规则目标 · " + (find(state.target)?.name || "待核对") : "为游戏或应用指定电源计划";
-    el("rule-status").title = el("rule-summary").textContent + " · " + el("rule-target").textContent;
+    const summary = home.summary || (api?.home_status ? "正在读取规则状态…" : "自动切换已关闭");
+    const target = state.enabled ? "→ " + (find(state.target)?.name || "待核对") : "";
+    const configure = el("configure-rule");
+    const off = state.enabled === false && !home.unknown && !state.paused && !state.issue;
+    const waiting = state.enabled && !state.engaged && !state.paused && !state.issue && !home.unknown;
+    el("rule-summary").textContent = off ? "设置自动切换" : summary;
+    el("rule-target").textContent = off ? "已关闭" : target;
+    configure.dataset.waiting = String(!!waiting);
+    if (el("rule-runtime")) el("rule-runtime").textContent = summary;
+    configure.title = [summary, target, "自动切换与托盘"].filter(Boolean).join(" · ");
+    configure.setAttribute("aria-label", "自动切换与托盘 · " + summary + " " + target);
     el("automation").dataset.warning = String(!!(home.unknown || state.paused || state.issue));
-    el("configure-rule").textContent = state.enabled ? "规则设置" : "设置自动切换";
     el("control-rule").hidden = !state.enabled;
     el("control-rule").disabled = working || busy || (state.paused && home.unknown);
     el("control-rule").textContent = state.paused ? "继续监测" : "暂停";
@@ -446,8 +451,7 @@ window.workspace = (() => {
       el("message").textContent = "自动切换状态已改变，请核对后重试。";
       return;
     }
-    if (action === "preset" && planStatus !== "ready") return;
-    if (["preset", "diagnostics", "behavior"].includes(action)) return tool(action);
+    if (action === "behavior") return tool(action);
   }
 
   function init() {
@@ -455,7 +459,7 @@ window.workspace = (() => {
     el("mode-pro").onclick = el("return-drafts").onclick = () => mode("pro");
     el("editor-normal").onclick = () => parkEditor();
     el("editor-appearance").onclick = () => parkEditor(true);
-    el("live-plan").onclick = el("rule-status").onclick = statusPanel;
+    el("live-plan").onclick = statusPanel;
     el("control-rule").onclick = ruleControl;
     el("verify").onclick = () => update();
     el("cancel-preview").onclick = () => cancelPreview();

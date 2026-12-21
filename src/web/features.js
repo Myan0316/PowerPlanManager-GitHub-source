@@ -181,70 +181,92 @@ function comparePanel() {
   const fields = element("div", "", "fields");
   const a = selector(fields, "计划 A", planOptions(), selected);
   const b = selector(fields, "计划 B", planOptions(), plans.find(p => p.id !== selected).id);
-  const filter = selector(fields, "筛选", [["diff", "全部差异"], ["ac", "接通电源差异"],
-    ["dc", "使用电池差异"], ["all", "全部设置"]]);
-  const search = field(fields, "搜索", element("input"));
-  search.type = "search";
-  search.placeholder = "名称、分类或 GUID";
-  const hidden = checkbox(fields, "包含系统隐藏项", true);
   const count = element("p", "", "compare-count");
+  count.setAttribute("role", "status");
   const results = element("div", "", "compare-results");
   results.tabIndex = 0;
-  const choices = element("details", "", "comparison-filters");
-  choices.open = !matchMedia("(max-width: 650px), (max-height: 520px)").matches;
-  choices.append(element("summary", "选择计划与筛选条件"), fields);
   const pages = element("nav", "", "pager");
   pages.setAttribute("aria-label", "对比结果分页");
-  body.append(choices, count, results, pages);
-  let rows = [];
-  function draw() {
-    const term = search.value.trim().toLowerCase();
-    const visible = rows.filter(row => (filter.value === "all" || row[filter.value]) &&
-      matchesSetting(row.setting, term));
-    count.textContent = "共 " + rows.filter(r => r.diff).length + " 项差异 · 筛选后 " + visible.length + " 项";
-    displayPages(results, pages, visible, row => {
-      const line = element("div", "", "comparison");
-      const title = element("div", categoryName(row.setting), "muted");
-      title.append(element("strong", settingName(row.setting)));
-      if (row.only) title.append("仅单侧存在");
-      line.append(title);
-      for (const [label, value] of [["A", row.a], ["B", row.b]]) {
-        const col = element("div");
-        col.append(element("strong", "计划 " + label));
-        for (const side of ["Ac", "Dc"]) {
-          col.append(element("div", side.toUpperCase() + " · " + formatted(value, value?.[side + "Value"]),
-            row[side.toLowerCase()] ? "changed" : ""));
-        }
-        line.append(col);
-      }
-      return line;
-    });
-    if (!visible.length) results.append(emptyState("没有符合当前条件的设置。"));
-  }
-  async function compare() {
-    rows = [];
-    draw();
-    if (a.value === b.value) return "请选择两个不同的电源计划。";
-    async function read(id) {
-      const data = (await api.operation("snapshot", {id, hidden: hidden.checked})).value;
+  fields.className = "compare-plans";
+  body.append(fields, count, results, pages);
+
+  async function read(select) {
+    try {
+      const data = (await api.operation("snapshot", {id: select.value, hidden: true})).value;
       if (data.SettingsError) throw Error(data.SettingsError);
+      if (!data.Settings?.length || (data.PlanId && data.PlanId !== select.value) ||
+          data.Settings.some(s => !s.GroupId || !s.SettingId || s.AcValue == null || s.DcValue == null)) {
+        throw Error("设置快照不完整。");
+      }
       return data.Settings;
+    } catch (error) {
+      throw Error("无法读取“" + select.selectedOptions[0].text + "”。" + (error.message || String(error)));
     }
-    rows = differences(await read(a.value), await read(b.value));
-    draw();
   }
-  filter.onchange = search.oninput = draw;
-  a.onchange = b.onchange = hidden.onchange = () => runAction(compare);
+
+  async function compare() {
+    results.replaceChildren();
+    pages.replaceChildren();
+    count.textContent = "";
+    if (a.value === b.value) {
+      count.textContent = "请选择两个不同的计划";
+      return;
+    }
+    let rows;
+    try {
+      // Desktop operations are exclusive. Never overlap the two snapshot requests.
+      rows = differences(await read(a), await read(b)).filter(row => row.diff);
+    } catch (error) {
+      results.append(element("p", error.message, "notice"), actionButton("重试", compare));
+      return;
+    }
+    if (!rows.length) {
+      count.textContent = "未发现不同的设置";
+      return;
+    }
+    count.textContent = "共 " + rows.length + " 项差异";
+    const groups = new Map();
+    for (const row of rows) {
+      const id = row.setting.GroupId.toLowerCase();
+      if (!groups.has(id)) groups.set(id, []);
+      row.firstInGroup = !groups.get(id).length;
+      groups.get(id).push(row);
+    }
+    const sorted = [...groups.values()].flat();
+    displayPages(results, pages, sorted, (row, index) => {
+      const item = element("section", "", "comparison");
+      if (!index || row.firstInGroup) {
+        item.append(element("h3", row.setting.GroupName || "未命名分类"));
+      }
+      item.append(element("strong", row.setting.Name || "未命名设置"));
+      for (const side of ["Ac", "Dc"]) {
+        if (!row[side.toLowerCase()]) continue;
+        const line = element("div", "", "compare-side");
+        line.append(element("span", side === "Ac" ? "插电" : "电池", "muted"));
+        for (const [select, setting] of [[a, row.a], [b, row.b]]) {
+          const value = element("div");
+          value.append(element("span", select.selectedOptions[0].text, "muted"),
+            element("b", setting ? formatted(setting, setting[side + "Value"]) : "未提供"));
+          line.append(value);
+        }
+        item.append(line);
+      }
+      return item;
+    });
+  }
+  a.onchange = b.onchange = () => runAction(compare);
   return runAction(compare);
 }
 
 function diagnosticsPanel() {
-  const body = openPanel("待机与唤醒体检");
-  const titles = {a: "睡眠状态", lastwake: "上次唤醒", waketimers: "唤醒定时器", requests: "阻止睡眠的活动"};
+  const body = openPanel("睡眠问题诊断");
+  const titles = {requests: "可能阻止睡眠的程序", lastwake: "上次唤醒来源",
+    waketimers: "计划唤醒时间", a: "设备支持的睡眠状态"};
   function draw(reports) {
     body.replaceChildren();
     const content = element("div", "", "diagnostics-content");
     content.tabIndex = 0;
+    content.append(element("p", "排查无法睡眠或自动唤醒。以下记录仅供排查，不能单独确定原因。", "muted"));
     const raw = element("details");
     raw.append(element("summary", "原始命令输出"));
     for (const [command, title] of Object.entries(titles)) {
@@ -263,7 +285,7 @@ function diagnosticsPanel() {
       return "已复制原始输出。";
     }));
     content.append(raw);
-    actions.append(actionButton("重新体检", load));
+    actions.append(actionButton("重新诊断", load));
     body.append(content, actions);
   }
   async function load() { draw((await api.operation("diagnostics", {})).value); }
@@ -340,6 +362,7 @@ function behaviorPanel() {
     const interval = selector(grid, "检查间隔（秒）", [3, 4, 5].map(n => [n, n]), auto.IntervalSeconds);
     const close = selector(grid, "点击主窗口关闭按钮时",
       [["exit", "直接退出程序"], ["tray", "最小化到系统托盘"]], settings.CloseAction);
+    for (const control of [restore, cooldown, interval, close]) control.className = "short-value";
     const create = element("button", "从预设创建副本");
     create.id = "rule-create";
     create.onclick = () => {

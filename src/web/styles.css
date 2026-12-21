@@ -56,7 +56,7 @@ button {
   background: var(--surface);
   border: 1px solid var(--control);
   border-radius: 7px;
-  padding: 7px 14px;
+  padding: 5px 13px;
 }
 button:hover:enabled {
   background: var(--subtle);
@@ -252,13 +252,19 @@ tbody button::before, .actions button::before { margin-right: 8px; }
 #activate:hover:enabled, #save-setting:hover:enabled, .primary:hover:enabled {
   background: color-mix(in srgb, var(--primary) 90%, black);
 }
+:root[data-dark=true] :is(#activate, #save-setting, .primary):enabled {
+  background: var(--ink); color: var(--canvas);
+}
 #activate::before { content: "\e7e8" / ""; }
 article:has(#state[data-active=true]) #activate {
   background: var(--positive-bg);
   color: var(--positive);
   opacity: 1;
 }
-article:has(#state[data-active=true]) #activate::before { content: "\e73e" / ""; }
+article:has(#state[data-active=true]) :root[data-dark=true] :is(#activate, #save-setting, .primary):enabled {
+  background: var(--ink); color: var(--canvas);
+}
+#activate::before { content: "\e73e" / ""; }
 #monitor {
   font-size: .88rem;
   font-variant-numeric: tabular-nums;
@@ -319,7 +325,7 @@ dialog {
   scrollbar-width: thin;
   scroll-padding-top: 80px;
 }
-dialog::backdrop { background: rgb(14 24 45 / .36); backdrop-filter: blur(3px); }
+dialog::backdrop { background: rgb(14 24 45 / .36); }
 dialog .section {
   position: sticky;
   z-index: 2;
@@ -362,7 +368,7 @@ dialog pre {
 .fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(190px,100%),1fr)); gap: 0 16px; }
 #panel-body > button { margin: 4px; }
 #panel-message, #message, pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-.recipe-row, .comparison {
+.recipe-row {
   display: grid;
   grid-template-columns: minmax(0, 1.4fr) repeat(2, minmax(0, 1fr));
   gap: 12px;
@@ -370,9 +376,6 @@ dialog pre {
   padding: 12px 0;
   overflow-wrap: anywhere;
 }
-.comparison { font-size: .9rem; }
-.comparison strong { display: block; margin-bottom: 4px; }
-.comparison .changed { font-weight: 600; background: var(--tint); color: var(--ink); }
 dialog .recipe-row label:not([hidden]) { margin: 0 0 4px; font-size: .9rem; }
 .recipe-row p { margin: 4px 0; }
 .recipe-row small { display: block; }
@@ -381,8 +384,8 @@ dialog .recipe-row label:not([hidden]) { margin: 0 0 4px; font-size: .9rem; }
 .app-list { max-height: 26vh; overflow-y: auto; }
 dialog .app-list label:not([hidden]) { margin: 4px 0; }
 @media (max-width: 620px) {
-  .recipe-row, .comparison { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .recipe-row > :first-child, .comparison > :first-child { grid-column: 1 / -1; }
+  .recipe-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .recipe-row > :first-child { grid-column: 1 / -1; }
 }
 /* Advanced settings and hidden-option editors: category navigation, setting list, detail pane. */
 dialog .editor-toolbar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px 18px; margin: 6px 0 10px; }

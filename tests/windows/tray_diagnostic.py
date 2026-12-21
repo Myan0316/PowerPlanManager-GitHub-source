@@ -258,7 +258,7 @@ def source_child(output):
                             "tray_object_present": tray is not None, "notify_icon_present": icon is not None,
                             "notify_icon_image_present": bool(icon is not None and icon.Icon is not None),
                             "notify_icon_visible": bool(icon is not None and icon.Visible),
-                            "notify_icon_text_matches_title": bool(icon is not None and str(icon.Text) == TITLE),
+                            "notify_icon_text_matches_title": bool(icon is not None and str(icon.Text) == TITLE + "\n双击打开"),
                             "notify_icon_menu_present": bool(icon is not None and icon.ContextMenuStrip is not None),
                             "source_shell_geometry": observe_shell_registration(icon)})
                     window.native.Invoke(Action(snapshot))

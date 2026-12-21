@@ -14,15 +14,6 @@
   <div class="utility"><button id="refresh">刷新</button><button data-tool="appearance">外观</button></div>
 </header>
 <main>
-  <section id="current" aria-label="当前状态">
-    <button id="live-plan" aria-label="查看当前计划和生效原因">
-      <span class="status-title">当前启用</span>
-      <b id="active-plan">正在核对…</b>
-      <span id="reason"></span>
-    </button>
-    <button id="restore-plan" hidden></button>
-    <button id="return-drafts" hidden></button>
-  </section>
   <div class="feedback">
     <p role="status" id="message" tabindex="0"></p>
     <p role="status" id="auto-message" tabindex="0"></p>
@@ -67,7 +58,7 @@
     <nav aria-label="电源计划" id="plans"></nav>
     <div class="tools">
       <button data-tool="preset">从预设创建</button><button data-tool="compare">计划对比</button>
-      <button data-tool="diagnostics">待机体检</button><button data-tool="files">备份与恢复</button>
+      <button data-tool="diagnostics">睡眠问题诊断</button><button data-tool="files">备份与恢复</button>
     </div>
   </aside>
   <article>
@@ -95,11 +86,23 @@
     </dialog>
   </article>
   </section>
-  <section id="automation" aria-label="自动切换">
-    <button id="rule-status"><b id="rule-summary">自动切换</b><span id="rule-target"></span></button>
-    <button id="control-rule" hidden>暂停</button>
-    <button id="configure-rule" data-tool="behavior" aria-label="自动切换与托盘">设置自动切换</button>
+  <footer>
+  <section id="current" aria-label="当前状态">
+    <button id="live-plan" aria-label="查看当前计划和生效原因">
+      <span class="status-title">当前启用</span>
+      <b id="active-plan">正在核对…</b>
+      <span id="reason"></span>
+    </button>
+    <button id="restore-plan" hidden></button>
+    <button id="return-drafts" hidden></button>
   </section>
+  <section id="automation" aria-label="自动切换">
+    <button id="configure-rule" data-tool="behavior" aria-label="自动切换与托盘">
+      <b id="rule-summary"></b><span id="rule-target"></span>
+    </button>
+    <button id="control-rule" hidden>暂停</button>
+  </section>
+  </footer>
 </main>
 <dialog id="panel" aria-labelledby="panel-title"><form method="dialog" class="section"><h2 id="panel-title"></h2>
   <button type="button" id="editor-normal" hidden>普通模式</button>

@@ -81,6 +81,18 @@ class DiagnosticTests(unittest.TestCase):
             self.assertEqual(1, len(diagnostics.timers(text)))
             self.assertIn("Update", diagnostics.timers(text)[0])
 
+    def test_sleep_diagnostic_results_are_independent(self):
+        outputs = {"/a": "unknown locale", "/requests": "DISPLAY:\nNone.\nSYSTEM:\nNone.",
+                   "/lastwake": "Wake History Count - 0", "/waketimers": ""}
+        with patch.object(system, "powercfg", side_effect=outputs.__getitem__) as run:
+            report = operations.execute("diagnostics")["value"]
+            self.assertEqual(run.call_count, 4)
+            self.assertIn("未发现记录", report["requests"]["lines"][0])
+            self.assertIn("未发现记录", report["lastwake"]["lines"][0])
+            self.assertIn("系统未提供", report["waketimers"]["lines"][0])
+            self.assertIn("未识别", report["a"]["lines"][0])
+            self.assertEqual(report["a"]["raw"], "unknown locale")
+
     def test_initial_queries_cannot_prompt(self):
         self.assertTrue(system.classify_failure(1, "此命令需要管理员权限")[0])
         denied = system.PowerCfgError("拒绝访问", access_denied=True)

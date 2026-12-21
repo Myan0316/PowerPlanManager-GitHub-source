@@ -172,17 +172,16 @@ def observe(archive, expected, output, draft_close, capture_home=False, check_sn
         menu = ui.open_tray_menu()
         report["tray_icon_observed"] = True
         report["owned_menu_observed"] = True
-        ui.invoke(menu["显示主窗口"])
+        ui.invoke(menu["设置"])
         # UIA Invoke can return before the native popup releases input.
         # Do not type or post SC_CLOSE while it still owns the interaction.
         desktop.wait_for(lambda: win.user.IsWindowVisible(ui.hwnd)
                          and all(w.element_info.handle == ui.hwnd for w in ui.owned_windows()),
                          "main window restored without a tray popup", child=child)
-        ui.control("高级设置", "Button")
-        report["main_window_ready_after_menu"] = True
+        ui.control("保存设置", "Button")
+        report["settings_opened_from_tray"] = True
         if draft_close:
             # Only change the isolated profile. Never select a plan or save an edit.
-            ui.click("自动切换与托盘")
             ui.select("点击主窗口关闭按钮时", "最小化到系统托盘" if draft_close == "tray" else "直接退出程序")
             ui.checkbox("启用进程自动切换", False)
             ui.set_text("触发进程名（用逗号分隔）", "ppm_probe_disabled.exe")
@@ -190,10 +189,12 @@ def observe(archive, expected, output, draft_close, capture_home=False, check_sn
             desktop.wait_for(lambda: ui.text_present("设置已保存。"), "saved preferences", child=child)
             ui.close_panel()
             ui.control("高级设置", "Button")
-            ui.exercise_tray_panels()
+            ui.exercise_workspace_tools()
             ui.exercise_close({"close": draft_close}, 1)
             start = ui.exit_started
         else:
+            ui.close_panel()
+            ui.control("高级设置", "Button")
             start = time.monotonic()
             ui.close_request()
             if child.wait(10) != 0 or not child.clean_naturally(start):

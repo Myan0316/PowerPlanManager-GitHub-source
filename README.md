@@ -9,7 +9,7 @@
 - **普通模式**可预览清凉静音、满血高性能、夜间挂机和离电长续航。确认时核对本机支持情况和已有副本，应用后可恢复上一个计划。
 - **专业模式**区分当前启用和正在查看的计划，支持调整参数、监控、计划管理和恢复。窗口可自由调整大小和最大化，分屏由 Windows 贴靠功能处理。
 - **从预设创建**：选择四种场景之一，在创建独立副本前调整 AC/DC 参数，可选择是否立即启用。
-- **计划对比与待机体检**：比较两份计划，筛选差异和单侧设置，查看睡眠状态、上次唤醒和阻止睡眠的活动。
+- **计划对比与睡眠问题诊断**只列出两份计划中不同的供电侧，支持查看睡眠请求、上次唤醒、定时器和睡眠状态。
 - **硬件状态**：在前台查看当前设备可提供的 CPU、GPU、供电和电池数据。
 - **自动切换与托盘**支持仅检查匹配、按进程名切换、全部退出后冷却恢复、手动接管和跳过本轮。默认关闭，开启后可在两种模式或托盘暂停。
 - **电源计划管理**：查看并切换启用计划，支持复制、重命名、删除，以及 `.pow` 文件导出、导入与从备份恢复为新计划。
@@ -19,9 +19,9 @@
 
 ## 下载与版本状态
 
-本分支开发 **v0.5.0**。具体构建版本见 [version.py](src/core/version.py)。下方保留历史下载入口，已公开的预发布版和正式版请以 [GitHub Releases](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases) 的标记为准。请从同一版本下载便携包和校验文件。
+本分支开发 **v0.5.1-rc1**，见[本地试用说明](docs/RELEASE_NOTES_v0.5.1-rc1.md)。具体构建版本见 [version.py](src/core/version.py)。下方保留历史下载入口，已公开的预发布版和正式版请以 [GitHub Releases](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases) 的标记为准。请从同一版本下载便携包和校验文件。
 
-**[下载最新稳定版](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases/latest)** · **[v0.5.0 使用指南](docs/USER_GUIDE.md)** · [v0.4.0 预览版](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases/tag/v0.4.0) · [v0.3.2 说明](docs/RELEASE_NOTES_v0.3.2.md)
+**[下载最新稳定版](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases/latest)** · **[试用版使用指南](docs/USER_GUIDE.md)** · [v0.4.0 预览版](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases/tag/v0.4.0) · [v0.3.2 说明](docs/RELEASE_NOTES_v0.3.2.md)
 
 - **v0.4.0** 引入 Python + WebView2 桌面实现，详见 [v0.4.0 验证矩阵](docs/RELEASE_NOTES_v0.4.0.md)。
 - **v0.3.2** 使用旧版 PowerShell / WinForms 实现，对应源码保留在 Git 历史记录中。

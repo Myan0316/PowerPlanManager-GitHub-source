@@ -39,10 +39,26 @@ function fixture() {
     operation: async (action, values) => {
       if (action === "appearance") return {value: copy(test.preferences)};
       if (action === "setAppearance") {
+        if (test.failTheme) throw Error("文件不可写");
         Object.assign(test.preferences, {Mode: values.mode, Accent: values.accent});
         return {value: copy(test.preferences)};
       }
-      if (action === "snapshot") return {value: {Settings: copy(test.snapshots)}};
+      if (action === "snapshot") {
+        if (test.compareCase && !values.hidden) throw Error("缺少隐藏项");
+        const rows = copy(test.snapshots);
+        if (test.compareCase && values.id === test.plans[1].id) {
+          if (test.compareCase === "fail") return {value:{SettingsError:"读取超时"}};
+          if (test.compareCase === "empty") return {value:{Settings:[]}};
+          if (test.compareCase === "many") rows.forEach(s => s.AcValue++);
+          if (test.compareCase === "three") {
+            rows[0].DcValue++;
+            rows[1].AcValue++;
+            rows[1].DcValue++;
+            rows.splice(2, 1);
+          }
+        }
+        return {value: {Settings: rows}};
+      }
       if (action === "visibility") return {value:{records:{},entries:test.snapshots.map(s=>({
         ...copy(s),Key:s.GroupId+"/"+s.SettingId,Kind:"单项设置",Snapshot:{Kind:"DWord",Hidden:true}
       }))}};
@@ -236,6 +252,32 @@ function geometry(scale) {
     const checkFrame = async name => assert.deepEqual(await p.evaluate(inspectFrame),[],name);
     assert.equal(await read("samples"),0);
     await shot("home-normal");
+    await click("[data-tool=appearance]");
+    assert.equal(await p.locator(".swatches input").count(),7);
+    for (const [width, height] of [[1200,800],[940,620],[800,560],[720,500],[420,460]]) {
+      await p.setViewportSize({width,height});
+      await checkFrame("appearance");
+      const rect = await p.locator(".theme-options").boundingBox();
+      assert.ok(rect.width >= 200 && rect.width <= 240, String(rect.width));
+      assert.ok(await p.locator(".swatches label").evaluateAll(nodes=>nodes.every(n=>n.offsetWidth>=32)));
+      await shot("appearance-"+width);
+    }
+    await p.locator(".theme-options input:checked").focus();
+    await p.keyboard.press("ArrowRight");
+    assert.equal((await read("preferences")).Mode,"Dark");
+    await click(".swatches input[value=Forest]");
+    assert.equal((await read("preferences")).Accent,"Forest");
+    await shot("appearance-dark");
+    await p.evaluate(()=>{fixture.failTheme=true;});
+    await click(".swatches input[value=Rose]");
+    assert.match(await p.locator(".swatches + .preference-note").textContent(),/已恢复原值/);
+    assert.ok(await p.locator(".swatches input[value=Forest]").isChecked());
+    await p.evaluate(()=>{fixture.failTheme=false;});
+    await click(".theme-options input[value=Light]");
+    await click(".swatches input[value=Ocean]");
+    await p.keyboard.press("Escape");
+    await p.setViewportSize({width:924,height:581});
+    report.checks.push("theme controls, keyboard selection, persistence and failure rollback");
     await checkFrame("normal");
     for (const reducedMotion of ["no-preference","reduce"]) {
       await p.emulateMedia({reducedMotion});
@@ -444,12 +486,44 @@ function geometry(scale) {
     await click("#mode-pro");
     await click("[data-tool=compare]");
     await idle();
-    await p.locator(".comparison-filters select").nth(2).selectOption("all");
+    const compare = async (scenario, index=1) => {
+      await p.evaluate(value=>{fixture.compareCase=value;}, scenario);
+      await p.locator(".compare-plans select").last().selectOption({index});
+      await idle();
+    };
+    await p.locator(".compare-plans select").first().selectOption({index:0});
+    await idle();
+    await compare("same",1);
+    assert.equal(await p.locator(".compare-count").textContent(),"未发现不同的设置");
+    await compare("same",0);
+    assert.match(await p.locator(".compare-count").textContent(),/不同的计划/);
+    await compare("three");
+    assert.equal(await p.locator(".compare-count").textContent(),"共 3 项差异");
+    assert.equal(await p.locator(".comparison h3").count(),3);
+    assert.equal(await p.locator(".compare-side").count(),5);
+    assert.doesNotMatch(await p.locator(".comparison").first().textContent(),/插电|00000000/);
+    assert.match(await p.locator(".comparison").first().textContent(),/电池/);
+    assert.match(await p.locator(".comparison").last().textContent(),/未提供/);
+    await shot("compare-three");
+    const oldSize=p.viewportSize();
+    await p.setViewportSize({width:420,height:460});
+    await checkFrame("narrow comparison");
+    await shot("compare-narrow");
+    await p.setViewportSize(oldSize);
+    for (const scenario of ["fail","empty"]) {
+      await compare(scenario);
+      assert.equal(await p.locator(".compare-count").textContent(),"");
+      assert.match(await p.locator(".compare-results").textContent(),/无法读取.*重试/);
+      assert.equal(await p.locator(".comparison").count(),0);
+    }
+    await p.evaluate(()=>{fixture.compareCase="many";});
+    await click(".compare-results button");
+    await idle();
     assert.equal(await p.locator(".comparison").count(),8);
     await click(".pager button:last-child");
     assert.match(await p.locator(".pager span").textContent(),/2 \/ 4/);
-    await p.locator(".comparison-filters input[type=search]").fill("睡眠");
-    assert.equal(await p.locator(".comparison").count(),1);
+    assert.equal(await p.locator(".comparison").first().locator("h3").count(),1);
+    await p.evaluate(()=>{fixture.compareCase=null;});
     await click("#close-panel");
     await click("[data-tool=advanced]");
     await idle();
@@ -491,6 +565,9 @@ function geometry(scale) {
     await click("[data-tool=diagnostics]");
     await idle();
     await checkFrame("diagnostics narrow");
+    assert.deepEqual(await p.locator(".diagnostics-content h3").allTextContents(),
+      ["可能阻止睡眠的程序","上次唤醒来源","计划唤醒时间","设备支持的睡眠状态"]);
+    await shot("diagnostics");
     await click("#close-panel");
     await click("#configure-rule");
     await idle();
@@ -523,7 +600,7 @@ function geometry(scale) {
       const sizes = geometry(scale);
       report.layout.push(...sizes);
       const screenSizes = new Map(sizes.filter(s=>s.supported).map(s=>[s.width+"x"+s.height,s]));
-      if (scale===1) for (const [width,height] of [[364,361],[604,301],[624,307],[420,460],[704,481],[720,486],[750,490],[837,1353],[1264,657],[1707,1353]]) {
+      if (scale===1) for (const [width,height] of [[1200,800],[940,620],[800,560],[720,500],[364,361],[604,301],[624,307],[420,460],[704,481],[720,486],[750,490],[837,1353],[1264,657],[1707,1353]]) {
         screenSizes.set(width+"x"+height,{width,height});
       }
       await page.evaluate(async () => {

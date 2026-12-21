@@ -35,12 +35,14 @@ def sleep_states(raw):
                 continue
             if current in labels:
                 states[current] = "可用" if available else "不可用"
+    if not states:
+        return []
     return [f"{label} · {states.get(key, '未识别')}" for key, label in labels.items()]
 
 
 def last_wake(raw):
     if re.search(r"(?:wake (?:history|source) count|唤醒(?:历史记录|源)计数)\s*[-:：]\s*0\b", raw, re.I):
-        return ["系统未记录具体唤醒源"]
+        return ["未发现记录 · 系统未记录具体唤醒源"]
     sources = []
     for block in re.split(r"(?:wake source|唤醒源)\s*\[\d+\]", raw, flags=re.I):
         fields = {}
@@ -61,7 +63,7 @@ def last_wake(raw):
 
 def timers(raw):
     if re.search(r"no active wake timers|没有活动的唤醒定时器|没有活动的唤醒计时器", raw, re.I):
-        return ["当前没有活动的唤醒定时器"]
+        return ["未发现记录 · 当前没有活动的唤醒定时器"]
     tasks = []
     for line in raw.splitlines():
         text = line.strip()
@@ -84,7 +86,7 @@ def requests(raw):
         elif text and text.lower().rstrip(".。") not in ("none", "无"):
             label = {"DISPLAY": "阻止息屏", "SYSTEM": "阻止睡眠"}.get(group, group)
             lines.append(f"{label} · {text}" if label else text)
-    return lines or (["没有活动请求"] if group else [])
+    return lines or (["未发现记录 · 没有活动请求"] if group else [])
 
 
 REPORTS = {"a": sleep_states, "lastwake": last_wake, "waketimers": timers, "requests": requests}
@@ -92,7 +94,7 @@ REPORTS = {"a": sleep_states, "lastwake": last_wake, "waketimers": timers, "requ
 
 def query(command, authorize=False):
     if command not in REPORTS or (authorize and command not in ("requests", "waketimers")):
-        raise ValueError("未知体检项目。")
+        raise ValueError("未知诊断项目。")
     try:
         if authorize:
             with privileged.open_session("diagnostics") as session:
@@ -102,5 +104,7 @@ def query(command, authorize=False):
     except system.PowerCfgError as error:
         needs_admin = error.access_denied and command in ("requests", "waketimers")
         return {"raw": str(error), "admin": needs_admin,
-                "lines": ["此项需管理员权限读取" if needs_admin else str(error)]}
+                "lines": ["需要权限 · 此项需管理员权限读取" if needs_admin else "查询失败 · " + str(error)]}
+    if not raw.strip():
+        return {"raw": raw, "lines": ["系统未提供相关信息。"]}
     return {"raw": raw, "lines": REPORTS[command](raw) or ["未识别结果，请查看原始输出。"]}

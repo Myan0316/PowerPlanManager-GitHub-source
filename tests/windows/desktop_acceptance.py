@@ -40,8 +40,8 @@ SAFE_CONTROL_NAMES = {
     "高级设置", "自动切换与托盘", "点击主窗口关闭按钮时", "直接退出程序",
     "最小化到系统托盘", "启用进程自动切换", "触发进程名（用逗号分隔）",
     "进程启动时启用", "全部退出后", "指定恢复计划", "回切冷却时间（秒）",
-    "保存设置", "设置已保存。", "关闭", "Close", "显示主窗口", "彻底退出",
-    "从预设创建", "从预设创建电源计划", "待机体检", "待机与唤醒体检",
+    "保存设置", "设置已保存。", "关闭", "Close", "设置", "彻底退出",
+    "从预设创建", "从预设创建电源计划", "睡眠问题诊断", "重新诊断",
     "关闭屏幕", "使用精确秒数", "接通电源值", "使用电池值", "保存当前项",
     "管理 Windows 隐藏项", "刷新并核对（保留草稿）", "1 项待保存",
     "启用此计划", "当前已启用", "有未保存的设置，确认关闭窗口？",
@@ -426,7 +426,7 @@ class DesktopUI:
 
     def configure(self, mode, plans, environment):
         self.test_plan_names.update(plan["name"] for plan in plans.copies)
-        self.click("自动切换与托盘")
+        self.click("自动切换与托盘", prefix=True)
         self.select("点击主窗口关闭按钮时", "直接退出程序" if mode["close"] == "exit"
                     else "最小化到系统托盘")
         self.checkbox("启用进程自动切换", mode["auto"])
@@ -981,16 +981,16 @@ class DesktopUI:
     def menu_snapshot(self, labels):
         # Resolve the marker and commands together. Never combine two popups
         # or accept the same label twice, even across different owned windows.
-        found = {name: [] for name in ("显示主窗口", *labels)}
+        found = {name: [] for name in ("设置", "彻底退出", *labels)}
         for window in self.owned_windows():
             for item in window.descendants(control_type="MenuItem"):
                 name = self.name(item)
                 if name in found and item.is_visible():
                     found[name].append((window, item))
-        self.record["last_menu_match_count"] = len(found[labels[0] if labels else "显示主窗口"])
+        self.record["last_menu_match_count"] = len(found[labels[0] if labels else "设置"])
         if any(len(items) != 1 for items in found.values()):
             return None
-        owner = found["显示主窗口"][0][0]
+        owner = found["设置"][0][0]
         if any(items[0][0] is not owner or not items[0][1].is_enabled()
                for items in found.values()):
             return None
@@ -1051,7 +1051,7 @@ class DesktopUI:
         labels = [plan["name"] for plan in plans.copies]
         menu = self.open_tray_menu(*labels)
         checked = [self.menu_checked(menu[label]) for label in labels]
-        menu["显示主窗口"].type_keys("{ESC}")
+        menu["设置"].type_keys("{ESC}")
         if checked != [active_index == 0, active_index == 1]:
             raise AssertionError("Tray checked plan disagrees with actual active GUID.")
 
@@ -1069,21 +1069,24 @@ class DesktopUI:
                  "real window activation of disposable plan A", child=self.child)
         self.assert_tray_active(plans, 0)
         self.record["tray_and_window_active_plan_synchronized"] = True
-        self.exercise_tray_panels()
+        self.exercise_workspace_tools()
 
-    def exercise_tray_panels(self):
+    def restore_from_tray(self):
+        self.tray_icon().double_click_input()
+        wait_for(lambda: self.win.user.IsWindowVisible(self.hwnd) and not self.win.user.IsIconic(self.hwnd),
+                 "double-click tray restore", child=self.child)
+        self.record["tray_double_click_restored"] = True
+
+    def exercise_workspace_tools(self):
         for command, title, ready in (("从预设创建", "从预设创建电源计划", "创建独立计划"),
-                                      ("待机体检", "待机与唤醒体检", "重新体检")):
-            self.tray_action(command)
-            wait_for(lambda: self.text_present(title), "panel opened from tray: " + command,
+                                      ("睡眠问题诊断", "排查无法睡眠或自动唤醒", "重新诊断")):
+            self.click(command)
+            wait_for(lambda: self.text_present(title), "panel opened from workspace: " + command,
                      child=self.child)
-            # The heading and close button precede the asynchronous content.
-            # Observe readiness only. Never invoke the preset creation action.
             self.control(ready, "Button", timeout=45)
             self.close_panel()
             self.control("高级设置", "Button")
-            self.record.setdefault("tray_panels_verified", []).append(command)
-        self.record["tray_preset_and_diagnostics_opened"] = True
+            self.record.setdefault("workspace_tools_verified", []).append(command)
 
     def draft(self):
         self.click("关闭屏幕")
@@ -1175,7 +1178,7 @@ class DesktopUI:
         if mode["close"] == "tray":
             wait_for(lambda: not self.win.user.IsWindowVisible(self.hwnd),
                      "close-to-tray hide", child=self.child)
-            self.tray_action("显示主窗口")
+            self.restore_from_tray()
             wait_for(lambda: self.win.user.IsWindowVisible(self.hwnd),
                      "tray restore", child=self.child)
             if self.numeric_value("接通电源值") != wanted:
