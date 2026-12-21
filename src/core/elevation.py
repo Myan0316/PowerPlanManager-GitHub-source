@@ -81,7 +81,7 @@ INFINITE = 0xFFFFFFFF
 
 SESSION_FIELDS = (
     "operation", "plan_id", "new_id", "name", "group_id", "setting_id",
-    "staging_id",
+    "staging_id", "batch_digest",
 )
 REQUIRED_FIELDS = {
     "activate": {"plan_id"},
@@ -91,6 +91,7 @@ REQUIRED_FIELDS = {
     "import": {"new_id", "staging_id"},
     "export": {"plan_id"},
     "save": {"plan_id", "group_id", "setting_id"},
+    "saveBatch": {"plan_id", "batch_digest"},
     "visibility": {"group_id", "setting_id"},
     # v0.5.0 F01: one session duplicates the bound base plan into the bound
     # new GUID, names it, batch-writes settings of that new plan only and may
@@ -215,6 +216,7 @@ class SessionConfig:
     group_id: str | None = None
     setting_id: str | None = None
     staging_id: str | None = None
+    batch_digest: str | None = None
 
     def validate(self) -> "SessionConfig":
         if self.operation not in ALLOWED_OPERATIONS:
@@ -244,6 +246,10 @@ class SessionConfig:
             validate_plan_name(self.name)
         if self.operation == "preset" and self.plan_id.lower() == self.new_id.lower():
             raise ElevationValidationError("预设必须创建独立计划。")
+        if self.batch_digest is not None and (
+                not isinstance(self.batch_digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", self.batch_digest)):
+            raise ElevationValidationError("授权清单摘要无效。")
         if self.staging_id is not None and not re.fullmatch(
                 STAGING_ID, self.staging_id):
             raise ElevationValidationError("授权暂存标识无效。")

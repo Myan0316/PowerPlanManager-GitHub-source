@@ -110,6 +110,7 @@ def parse_helper_args(argv: list[str]) -> HelperConfig:
     parser.add_argument("--group-id")
     parser.add_argument("--setting-id")
     parser.add_argument("--staging-id")
+    parser.add_argument("--batch-digest")
     namespace = parser.parse_args(argv)
     now = time.time()
     if not now <= namespace.expires <= now + elevation.SESSION_TTL_SECONDS:
@@ -122,6 +123,7 @@ def parse_helper_args(argv: list[str]) -> HelperConfig:
         group_id=namespace.group_id,
         setting_id=namespace.setting_id,
         staging_id=namespace.staging_id,
+        batch_digest=namespace.batch_digest,
     ).validate()
     if not re.fullmatch(r"PowerPlanManager-Elevation-[0-9a-f]{32}", namespace.pipe):
         raise argparse.ArgumentTypeError("授权通道名称无效")
@@ -145,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
         config = parse_helper_args(arguments)
     except SystemExit:
         return 2
-    except (argparse.ArgumentTypeError, ValueError) as error:
+    except (argparse.ArgumentTypeError, ValueError, elevation.ElevationError) as error:
         _error(f"授权 helper 参数无效：{error}")
         return 2
     if not elevation.is_process_elevated():
@@ -848,6 +850,11 @@ def _validate_header(message: dict[str, Any], config: HelperConfig,
 def _serve_channel(config: HelperConfig, channel, executor: Callable) -> int:
     """Validate and execute framed requests until the channel closes."""
     state = {"last_seq": 0, "used": set()}
+    # Batch commands are stateful. Only this authenticated connection owns
+    # their manifest, next step and undo history. No generic primitive access.
+    if config.session.operation == "saveBatch":
+        from core.batch_protocol import BoundCommands
+        executor = BoundCommands(config.session, config.expires).execute
     while time.time() <= config.expires:
         try:
             message = channel.read_frame()

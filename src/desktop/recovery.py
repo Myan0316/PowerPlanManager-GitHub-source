@@ -11,6 +11,12 @@ def _setting_target(item):
 
 def operation_target(action, values):
     """Capture direct targets; restore errors carry their actual loaded IDs."""
+    if action == "saveBatch":
+        return {"kind": "settings", "plan": resolve_guid(values["id"]),
+                "requestId": values["requestId"],
+                "items": [{"GroupId": resolve_guid(item["groupId"]),
+                           "SettingId": resolve_guid(item["settingId"]),
+                           "expected": dict(item["expected"])} for item in values["items"]]}
     if action == "save":
         return {"kind": "settings", "plan": resolve_guid(values.get("id")),
                 "items": [_setting_target(values.get("setting") or {})]}
@@ -61,10 +67,13 @@ def verify(target, plan_list):
     plan_id = target["plan"]
     if not any(plan["id"] == plan_id for plan in plan_list):
         # A confirmed deletion/absent duplicate leaves no setting to reconcile.
+        if target.get("requestId"):
+            return {"planId": plan_id, "requestId": target["requestId"], "deleted": True}
         return
     data = settings.snapshot(plan_id, True)
     if data.get("PlanId") != plan_id or data.get("SettingsError") or not data.get("Settings"):
         raise ValueError(data.get("SettingsError") or "目标计划的设置仍无法读回。")
+    observed = []
     for item in target["items"]:
         matches = [row for row in data["Settings"]
                    if row.get("GroupId") == item["GroupId"]
@@ -76,3 +85,7 @@ def verify(target, plan_list):
             reason = settings.read_only_reason(row, row.get(side))
             if reason:
                 raise ValueError("上次修改的设置仍无法可靠核对：" + reason)
+        observed.append({"groupId": item["GroupId"], "settingId": item["SettingId"],
+                         "ac": row["AcValue"], "dc": row["DcValue"]})
+    if target.get("requestId"):
+        return {"planId": plan_id, "requestId": target["requestId"], "items": observed}

@@ -36,7 +36,6 @@ class Tray:
         self.form.VisibleChanged += self._visibility
         self.form.Resize += self._visibility
         self.icon.Visible = True
-        self.api._configure()
 
     def _send(self, event):
         if not self.form.IsDisposed:

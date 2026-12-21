@@ -167,9 +167,10 @@ def parse_settings(output):
     return settings
 
 
-def snapshot(plan_id, include_hidden=False):
+def snapshot(plan_id, include_hidden=False, *, group_id=None):
     guid = resolve_guid(plan_id)
-    output = system.powercfg("/qh" if include_hidden else "/query", guid)
+    scope = (resolve_guid(group_id),) if group_id is not None else ()
+    output = system.powercfg("/qh" if include_hidden else "/query", guid, *scope)
     try:
         settings = parse_settings(output)
         settings_error = ""

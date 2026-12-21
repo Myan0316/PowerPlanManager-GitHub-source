@@ -1,5 +1,7 @@
 """Absolute-path powercfg execution without a shell."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 import re
 import subprocess
@@ -71,6 +73,20 @@ def classify_failure(returncode, text):
     return access, policy
 
 
+_counts = ContextVar("powercfg_counts", default=None)
+
+
+@contextmanager
+def count_commands():
+    """Only opt-in work on this thread contributes to the operation totals."""
+    counts = {"commands": 0, "fullSnapshots": 0, "groupReads": 0}
+    token = _counts.set(counts)
+    try:
+        yield counts
+    finally:
+        _counts.reset(token)
+
+
 def powercfg(*arguments, timeout_ms=15000, allow_failure=False):
     """Run powercfg.exe with a validated absolute path and an argument list.
 
@@ -87,6 +103,11 @@ def powercfg(*arguments, timeout_ms=15000, allow_failure=False):
         if "\x00" in text:
             raise ValueError("命令参数不能包含空字符。")
         values.append(text)
+    counts = _counts.get()
+    if counts is not None:
+        counts["commands"] += 1
+        if values and values[0].lower() in ("/query", "/qh"):
+            counts["groupReads" if len(values) > 2 else "fullSnapshots"] += 1
     try:
         result = subprocess.run(
             [str(executable), *values],

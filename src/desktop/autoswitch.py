@@ -285,6 +285,11 @@ class AutoSwitcher:
             self._emit(event)
             return event
 
+    def invalidate_scan(self):
+        """Reject an in-flight process snapshot, without overriding the active round."""
+        with self._lock:
+            self._manual_generation += 1
+
     def note_manual_switch(self, plan_id):
         """Called by the GUI/tray after the user switches plans manually."""
         try:

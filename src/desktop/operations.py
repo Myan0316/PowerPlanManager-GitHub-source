@@ -46,7 +46,7 @@ def _snapshot(plan_id, include_hidden):
     return data
 
 
-def execute(action, **values):
+def execute(action, *, _notify=None, _authorization=None, **values):
     """Dispatch a whitelisted action and return {value, backup} for this call.
 
     ``backup`` starts empty on every call, so a previous operation's path can
@@ -93,6 +93,10 @@ def execute(action, **values):
         result = _legacy_plan(plans.import_plan(_required(values, "path")))
     elif action == "snapshot":
         result = _snapshot(_required(values, "id"), _boolean(values, "hidden"))
+    elif action == "saveBatch":
+        from core.batch import BatchRun
+        result = BatchRun(values, notify=_notify, authorization=_authorization).run()
+        backup = result["backupPath"]
     elif action == "save":
         result = settings.save_setting(
             _required(values, "id"),

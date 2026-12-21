@@ -1,5 +1,6 @@
 import os
 from contextlib import contextmanager
+from copy import deepcopy
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -9,14 +10,19 @@ import winreg
 
 import webview
 
-from core import app_settings, appearance, elevation, hardware, home_presets, power_plans, processes, presets
+from core import (app_settings, appearance, batch_protocol, elevation, hardware, home_presets,
+                  power_plans, processes, presets)
 from desktop.autoswitch import AutoSwitcher
 from desktop.operations import SYSTEM32, execute
 from desktop import recovery
 
 MUTATING_ACTIONS = {
-    "copy", "rename", "delete", "save", "reveal", "restoreVisibility", "createPreset",
+    "copy", "rename", "delete", "save", "saveBatch", "reveal", "restoreVisibility", "createPreset",
 }
+
+
+class OperationBusy(RuntimeError):
+    """No operation was started. A later deliberate submission is safe."""
 
 
 class PlanApi:
@@ -26,6 +32,8 @@ class PlanApi:
         self._unknown_state = False
         self._pending_recovery = None
         self._previous = None
+        self._batches = {}
+        self._reconciled_batch = None
         self._copies = {}
         self._history = deque(maxlen=20)
         self._monitor = hardware.Monitor()
@@ -39,6 +47,7 @@ class PlanApi:
         self._switcher.configure(self._settings["AutoSwitch"])
         self._tray = None
         self._closing = False
+        self._ready = False
 
     @contextmanager
     def _background_guard(self):
@@ -71,7 +80,7 @@ class PlanApi:
     def _configure(self):
         config = self._settings["AutoSwitch"]
         self._switcher.configure(config)
-        if config["Enabled"]:
+        if config["Enabled"] and self._ready:
             self._switcher.resume()
             self._switcher.start()
         else:
@@ -259,7 +268,7 @@ class PlanApi:
     @contextmanager
     def _exclusive(self):
         if not self._lock.acquire(blocking=False):
-            raise RuntimeError(
+            raise OperationBusy(
                 "已有操作正在进行，本次请求未执行。请等待当前操作结束，"
                 "不要重复点击。"
             )
@@ -296,7 +305,13 @@ class PlanApi:
     def _verify_pending_write(self, plans):
         if self._unknown_state:
             try:
-                recovery.verify(self._pending_recovery, plans)
+                result = recovery.verify(self._pending_recovery, plans)
+                if result:
+                    self._reconciled_batch = result
+                    if result.get("items") and any(
+                            any(item[s] != original["expected"][s] for s in batch_protocol.SIDES)
+                            for item, original in zip(result["items"], self._pending_recovery["items"])):
+                        result["notice"] = self._custom_copy(result["planId"])
             except Exception as error:
                 raise RuntimeError(
                     "上次写操作的结果仍未确认，新的写入和自动切换继续暂停。"
@@ -329,11 +344,17 @@ class PlanApi:
                 self._verify_pending_write(plans)
             except RuntimeError as error:
                 return {"status": "partial", "plans": plans, "message": str(error)}
-            self._copies = home_presets.labels({p["id"] for p in plans}, verify=True)
+            if not self._ready:
+                self._ready = True
+                self._configure()
+            # Indexed labels are hints. Expensive verification is deferred to the
+            # actual scenario preview, which always checks the live fingerprint.
+            self._copies = home_presets.labels({p["id"] for p in plans})
             if self._previous and not any(
                     p["id"] == self._previous["from"] and p["active"] for p in plans):
                 self._previous = None
-            return {"status": "ready", "plans": plans, "message": ""}
+            return {"status": "ready", "plans": plans, "message": "",
+                    "reconciled": self._reconciled_batch}
 
     def active_plan(self):
         """Best-effort focus hint, never a write precondition or reconciliation."""
@@ -424,14 +445,83 @@ class PlanApi:
             prefs = appearance.read_appearance()
             appearance.save_appearance(prefs["Mode"], prefs["Accent"], workspace=workspace)
 
+    def _custom_copy(self, identifier):
+        if identifier in self._copies:
+            self._copies[identifier]["custom"] = True
+        try:
+            return home_presets.mark_custom(identifier)
+        except Exception:
+            return "已保存参数，但未能更新副本标记。"
+
+    def _save_batch(self, request):
+        # The shared non-blocking operation lock serializes registration,
+        # execution, publication and recovery against manual and automatic writes.
+        identifier = request["requestId"]
+        signature = batch_protocol.digest(request)
+        if identifier in self._batches:
+            previous, reply = self._batches[identifier]
+            if previous != signature:
+                raise ValueError("请求标识已绑定其他内容，未执行。")
+            return deepcopy(reply)
+        self._require_known_state()
+        target = recovery.operation_target("saveBatch", request)
+        self._switcher.invalidate_scan()
+        notify = self._tray.post if self._tray else None
+        try:
+            reply = execute("saveBatch", _notify=notify, **request)
+            result = reply["value"]
+            if result["status"] == "unknown":
+                self._mark_unknown(target)
+            elif result["status"] in ("verified", "partial") and any(
+                    side["observed"] != side["before"] for item in result["items"]
+                    for side in (item["ac"], item["dc"])):
+                warning = self._custom_copy(request["id"])
+                if warning:
+                    result["notice"] = " ".join(filter(None, (result["notice"], warning)))
+        except Exception:
+            self._mark_unknown(target)
+            reply = {"backup": None, "value": {"requestId": identifier, "planId": request["id"],
+                     "status": "unknown", "activeRefresh": "unknown", "items": [], "backupPath": None,
+                     "notice": "无法确认写入结果，请刷新并核对。"}}
+        self._batches[identifier] = (signature, deepcopy(reply))
+        return reply
+
+    def report_lost_batch(self, request):
+        """A renderer lost the reply. Do not replay, even for a known request."""
+        normalized = batch_protocol.normalize(request)
+        # If the original request is still running, register after it has
+        # published its result. If it never arrived, reserve its ID now.
+        with self._lock:
+            identifier = normalized["requestId"]
+            signature = batch_protocol.digest(normalized)
+            record = self._batches.get(identifier)
+            if record and record[0] != signature:
+                raise ValueError("批次内容不匹配。")
+            if not record:
+                self._batches[identifier] = (signature, {"backup": None, "value": {
+                    "requestId": identifier, "planId": normalized["id"], "status": "unknown",
+                    "activeRefresh": "unknown", "backupPath": None, "items": [],
+                    "notice": "响应丢失，未重放请求。请刷新核对现值。"}})
+            if not self._unknown_state:
+                self._mark_unknown(recovery.operation_target("saveBatch", normalized))
+
     def operation(self, action, values):
         allowed = {
-            "copy", "rename", "delete", "snapshot", "save", "visibility",
+            "copy", "rename", "delete", "snapshot", "save", "saveBatch", "visibility",
             "reveal", "restoreVisibility", "appearance", "setAppearance",
             "presets", "previewPreset", "createPreset", "diagnostics", "adminReport",
         }
         if action not in allowed:
             raise ValueError("未知操作")
+        if action == "saveBatch":
+            request = batch_protocol.normalize(values)
+            try:
+                with self._exclusive():
+                    return self._save_batch(request)
+            except OperationBusy as error:
+                return {"backup": None, "value": {"requestId": request["requestId"],
+                        "planId": request["id"], "status": "busy", "items": [],
+                        "notice": str(error), "backupPath": None, "activeRefresh": "notNeeded"}}
         if action in ("appearance", "setAppearance"):
             with self._appearance_lock:
                 return execute(action, **values)
@@ -450,11 +540,9 @@ class PlanApi:
                     self._record_preset(result["value"], values.get("preset"),
                                         values.get("expectedActive"), custom=True)
                 if action == "save" and result["value"].get("Changed"):
-                    warning = home_presets.mark_custom(values["id"])
+                    warning = self._custom_copy(values["id"])
                     if warning:
                         result["value"]["Notice"] = warning
-                    if values["id"] in self._copies:
-                        self._copies[values["id"]]["custom"] = True
                 return result
             except Exception as error:
                 if action in MUTATING_ACTIONS:
@@ -496,6 +584,13 @@ class PlanApi:
             except Exception as error:
                 self._note_error(error, {"kind": "plans"})
                 raise
+
+    def open_backups(self):
+        from core.paths import backups_directory
+        folder = backups_directory()
+        if not folder.is_dir():
+            raise ValueError("备份目录不存在。")
+        os.startfile(str(folder))
 
     def control_panel(self):
         subprocess.Popen([str(SYSTEM32 / "control.exe"), "/name", "Microsoft.PowerOptions"])

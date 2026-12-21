@@ -42,7 +42,7 @@ def _confirm_plan(plan_id, expected_name=None):
         ) from error
 
 
-def export_plan(plan_id, path, overwrite=False):
+def export_plan(plan_id, path, overwrite=False, *, denied_export=None):
     plan = get_managed_plan(plan_id)
     full = resolve_plan_file(path)
     directory = full.parent
@@ -66,9 +66,12 @@ def export_plan(plan_id, path, overwrite=False):
             # exporting does not change the source plan.
             temporary.unlink(missing_ok=True)
             from core.backup_export import decode_data
-            config = elevation.SessionConfig(operation="export", plan_id=plan["id"])
-            with elevation.ElevationClient(config) as client:
-                result = client.request("export", {"PlanId": plan["id"]})
+            if denied_export is not None:
+                result = denied_export(plan["id"])
+            else:
+                config = elevation.SessionConfig(operation="export", plan_id=plan["id"])
+                with elevation.ElevationClient(config) as client:
+                    result = client.request("export", {"PlanId": plan["id"]})
             with temporary.open("xb") as stream:
                 stream.write(decode_data(result))
         assert_plan_file(temporary)
@@ -91,7 +94,7 @@ def export_plan(plan_id, path, overwrite=False):
                 pass
 
 
-def backup_plan(plan, backup_root=None):
+def backup_plan(plan, backup_root=None, *, denied_export=None):
     identifier = resolve_guid(plan["id"])
     root = Path(backup_root) if backup_root is not None else backups_directory()
     try:
@@ -100,7 +103,9 @@ def backup_plan(plan, backup_root=None):
         raise RuntimeError(f"无法创建备份目录：{error}") from error
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:-3]
     name = f"{identifier}-{stamp}-{uuid.uuid4().hex}.pow"
-    return export_plan(identifier, str(root / name))
+    if denied_export is None:
+        return export_plan(identifier, str(root / name))
+    return export_plan(identifier, str(root / name), denied_export=denied_export)
 
 
 def copy_plan(source_id, name):
