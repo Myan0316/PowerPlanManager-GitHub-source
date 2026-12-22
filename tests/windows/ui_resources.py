@@ -30,6 +30,39 @@ def wait_for_measurement_state(predicate, message):
         time.sleep(.1)
 
 
+def open_monitor(window):
+    # Mode switching can await the desktop bridge. Use actual workspace
+    # controls, and wait for the monitor route to be available before opening.
+    window.evaluate_js("""(() => {
+        const deadline = performance.now() + 20000;
+        const visible = item => !!item?.getClientRects().length;
+        function enter() {
+            if (visible(document.querySelector('#monitor-view'))) return;
+            const root = document.documentElement;
+            if (root.dataset.mode !== 'pro') {
+                document.querySelector('#mode-pro').click();
+            } else {
+                const monitor = document.querySelector('#show-monitor');
+                if (visible(monitor) && !monitor.disabled) {
+                    monitor.click();
+                    return;
+                }
+                const browse = document.querySelector('#browse-plans');
+                if (!visible(monitor) && visible(browse) && !browse.disabled) browse.click();
+            }
+            if (performance.now() < deadline) setTimeout(enter, 100);
+        }
+        enter();
+    })()""")
+
+
+def show_normal(window):
+    window.evaluate_js("document.querySelector('#mode-normal').click()")
+    wait_for_measurement_state(
+        lambda: window.evaluate_js("document.documentElement.dataset.mode === 'normal'"),
+        "The ordinary workspace was not visible")
+
+
 def prepare_measurement_mode(window, mode, dual, transitions, counts):
     def state():
         return transitions[-1][1]
@@ -43,10 +76,12 @@ def prepare_measurement_mode(window, mode, dual, transitions, counts):
 
     # Each hidden mode must follow independently observed, visible sampling.
     # In the combined run the tray case follows the minimized case.
+    if dual and mode in ("normal", "cycles"):
+        show_normal(window)
     if mode in ("monitor", "minimized", "tray"):
-        if dual:
-            window.evaluate_js("document.querySelector('#mode-pro').click()")
         initial_samples = counts["samples"]
+        if dual:
+            open_monitor(window)
         wait_for_measurement_state(lambda: counts["samples"] > initial_samples,
                                    "The professional monitor was not sampling before " + mode)
 
@@ -62,7 +97,7 @@ def prepare_measurement_mode(window, mode, dual, transitions, counts):
 def run_window(args):
     sys.path.insert(0, str(args.source / "src"))
     import webview
-    from core import power_plans, processes
+    from core import hardware, power_plans, processes
     from desktop.api import PlanApi
     from desktop.window import create_main_window
 
@@ -87,13 +122,12 @@ def run_window(args):
             return super().operation(action, values)
 
     api = ProbeApi()
-    sample = api._monitor.sample
+    sample = hardware.Monitor.sample
 
-    def counted_sample():
+    def counted_sample(monitor):
         counts["samples"] += 1
-        return sample()
+        return sample(monitor)
 
-    api._monitor.sample = counted_sample
     api._switcher._list_processes = scan
     api._switcher._set_active = prevent_write
     api._settings["AutoSwitch"].update(
@@ -147,9 +181,12 @@ def run_window(args):
                 cycles = 0
                 if mode == "cycles":
                     while time.monotonic() - start + 2 < args.duration:
-                        for name in ("pro", "normal"):
-                            window.evaluate_js(f"document.querySelector('#mode-{name}').click()")
-                            time.sleep(1)
+                        count = counts["samples"]
+                        open_monitor(window)
+                        wait_for_measurement_state(lambda: counts["samples"] > count,
+                                                   "The visible cycle did not sample the monitor")
+                        show_normal(window)
+                        time.sleep(1)
                         cycles += 1
                 time.sleep(max(0, args.duration - (time.monotonic() - start)))
                 changes = {key: counts[key] - initial[key] for key in counts}
@@ -170,10 +207,14 @@ def run_window(args):
         finally:
             window.destroy()
 
+    hardware.Monitor.sample = counted_sample
     try:
         webview.start(observe, gui="edgechromium")
     finally:
-        api._shutdown()
+        try:
+            api._shutdown()
+        finally:
+            hardware.Monitor.sample = sample
 
 
 def gpu_peak(counters, pids):
