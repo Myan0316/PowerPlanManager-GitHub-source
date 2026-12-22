@@ -105,6 +105,59 @@ class PlanApiTests(unittest.TestCase):
             activate.assert_not_called()
             save.assert_not_called()
 
+    def test_saved_drafts_preview_is_explicit_sorted_and_does_not_touch_live_rule(self):
+        game = {"Enabled": True, "Processes": ["game.exe"], "TargetPlan": es.PLAN_B,
+                "Restore": "plan", "RestorePlan": es.PLAN_C, "CooldownSeconds": 13}
+        render = {"Enabled": True, "Processes": ["render.exe"], "TargetPlan": es.PLAN_C,
+                  "Restore": "previous", "CooldownSeconds": 7}
+        self.api.save_auto_rule_draft("游戏", game)
+        self.api.save_auto_rule_draft("渲染", render)
+        before = self.api.list_auto_rule_drafts()
+        book = Path(self.temp.name) / "PowerPlanManager" / "auto-rule-drafts.json"
+        raw = book.read_bytes()
+        plans = [{"id": ident, "active": ident == es.PLAN_A, "name": name}
+                 for ident, name in ((es.PLAN_A, "日常"), (es.PLAN_B, "游戏"), (es.PLAN_C, "渲染"))]
+        with patch.object(api_module.power_plans, "list_plans", return_value=plans) as inventory, \
+                patch.object(api_module.processes, "process_names", return_value={"game.exe", "render.exe"}) as names, \
+                patch.object(api_module.power_plans, "activate") as activate, \
+                patch.object(api_module.app_settings, "save_settings") as save, \
+                patch.object(self.api._switcher, "status") as live:
+            for supplied in (False, None, 1, "true", {"confirmed": True}):
+                with self.subTest(supplied=supplied), self.assertRaises(ValueError):
+                    self.api.preview_saved_auto_rule_drafts(supplied)
+            inventory.assert_not_called()
+            names.assert_not_called()
+            simulated = self.api.preview_saved_auto_rule_drafts(True)
+            self.assertEqual((simulated["status"], simulated["winner"], simulated["waiting"]),
+                             ("switch", before["rules"][0]["id"], [before["rules"][1]["id"]]))
+            self.assertEqual([row["name"] for row in simulated["states"]], ["游戏", "渲染"])
+            self.assertEqual((simulated["target"], simulated["restore_target"], simulated["cooldown_seconds"]),
+                             (es.PLAN_B, es.PLAN_C, 13))
+            self.assertEqual(simulated["restore_basis"], "explicit")
+            self.assertTrue(simulated["hypothetical"])
+            self.assertTrue(simulated["read_only"])
+            names.assert_called_once_with()
+            self.assertEqual(inventory.call_count, 2)
+            names.side_effect = OSError("读取进程失败")
+            blocked = self.api.preview_saved_auto_rule_drafts(True)
+            self.assertEqual((blocked["status"], blocked["reason"], blocked["winner"]),
+                             ("blocked", "higher_priority_unverified", None))
+            live.assert_not_called()
+            activate.assert_not_called()
+            save.assert_not_called()
+        self.assertEqual(self.api.list_auto_rule_drafts(), before)
+        self.assertEqual(book.read_bytes(), raw)
+        self.assertFalse(any(rule["enabled"] for rule in before["rules"]))
+
+    def test_saved_drafts_preview_empty_or_uncertain_never_reads_processes(self):
+        with patch.object(api_module.power_plans, "list_plans") as inventory, \
+                patch.object(api_module.processes, "process_names") as names:
+            self.assertEqual(self.api.preview_saved_auto_rule_drafts(True)["reason"], "no_saved_drafts")
+            self.api._unknown_state = True
+            self.assertEqual(self.api.preview_saved_auto_rule_drafts(True)["reason"], "write_unconfirmed")
+            inventory.assert_not_called()
+            names.assert_not_called()
+
     def test_auto_rule_preview_stops_on_inventory_drift_and_failed_process_snapshot(self):
         first = [{"id": es.PLAN_A, "name": "基底", "active": True},
                  {"id": es.PLAN_B, "name": "游戏", "active": False}]

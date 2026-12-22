@@ -610,6 +610,46 @@ const preferences = (() => {
         renderDrafts(book);
         return book.rules.length ? "" : "尚无独立规则草稿。";
       })), drafts);
+      if (api.preview_saved_auto_rule_drafts) {
+        const simulation = element("section");
+        simulation.setAttribute("role", "status");
+        library.append(element("p", "可假设全部草稿从当前计划开始新一轮；不会启用草稿、影响运行中的规则或切换计划。"),
+          button("假设启用全部草稿并预演", () => work(async () => {
+            simulation.replaceChildren();
+            const result = await api.preview_saved_auto_rule_drafts(true);
+            const labels = {
+              write_unconfirmed: "上次写入结果未确认，请先刷新核对。",
+              no_saved_drafts: "没有已保存的规则草稿。",
+              snapshot_changed: "读取期间计划已变化，请重新预演。",
+              inventory_unverified: "未能核对当前计划。",
+              no_match: "没有草稿匹配当前进程。",
+              higher_priority_unverified: "优先草稿的匹配无法确认，不能选用后续草稿。",
+              target_missing: "获胜草稿没有可用的目标计划。",
+              restore_missing: "缺少本轮恢复目标，不能预测切换。",
+            };
+            const planName = id => result.plan_names?.[id] || "待核对";
+            const states = result.states || [];
+            const winner = states.find(row => row.id === result.winner);
+            if (result.status === "switch" || result.status === "keep") {
+              const decision = result.status === "switch" ? "预计切换到" : "已经在目标计划";
+              simulation.append(element("p", `优先采用「${winner.name}」：${decision}「${planName(result.target)}」。`));
+              const basis = result.restore_basis === "explicit" ? "该草稿指定的计划" : "新一轮开始前的计划";
+              simulation.append(element("p", `全部退出后冷却 ${result.cooldown_seconds} 秒，预计恢复到「${planName(result.restore_target)}」（${basis}）。`));
+            } else simulation.append(element("p", labels[result.reason] || "无法核对草稿预演。"));
+            if (states.length) {
+              const order = element("ol");
+              order.setAttribute("aria-label", "草稿预演优先顺序");
+              for (const row of states) {
+                const names = row.matched_names.join("、");
+                const state = row.state === "unverified" ? "匹配待核对" : row.state === "not_running" ? "未匹配" :
+                  row.id === result.winner ? "优先匹配" : result.waiting.includes(row.id) ? "已匹配，等待" : "已匹配";
+                order.append(element("li", `第 ${row.order} 位 · ${row.name} · ${state}${names ? "：" + names : ""}`));
+              }
+              simulation.append(order);
+            }
+            simulation.append(element("p", "这是假设预演，未保存或启用规则，也未切换计划。"));
+          })), simulation);
+      }
       root.append(library);
     }
     body().append(root);

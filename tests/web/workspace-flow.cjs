@@ -29,7 +29,7 @@ function fixture() {
       Restore: "previous", RestorePlan: null, CooldownSeconds: 8, IntervalSeconds: 4}},
     copies: {}, writes: [], scans: [], samples: 0, pauses: 0, controls: [], reads: [],
     active: 1, overview: "ready", history: [], mark: false, previewDelay: 0,
-    rules: [], ruleDrafts: [], snapshots: Array.from({length: 26}, (_, i) => ({
+    rules: [], ruleDrafts: [], draftSimulations: [], snapshots: Array.from({length: 26}, (_, i) => ({
       Name: ["关闭显示器时间", "睡眠时间", "最大处理器状态"][i] || "设置选项 " + (i + 1),
       GroupName: ["显示", "睡眠", "处理器"][i] || "其他设置", GroupId: key(15 + Math.min(i, 3)),
       SettingId: key(100 + i), AcValue: 20, DcValue: 10, Min: 0, Max: 100,
@@ -153,10 +153,22 @@ function fixture() {
     },
     list_auto_rule_drafts:async()=>({interval_seconds:4,rules:copy(test.ruleDrafts)}),
     save_auto_rule_draft:async(name,draft)=>{
-      test.ruleDrafts.push({name,target:draft.TargetPlan,enabled:false,
+      test.ruleDrafts.push({id:key(201+test.ruleDrafts.length),order:1+test.ruleDrafts.length,
+        name,target:draft.TargetPlan,enabled:false,
         restore:draft.Restore,restore_plan:draft.RestorePlan,cooldown:draft.CooldownSeconds,
         matches:draft.Processes.map(value=>({kind:"name",value}))});
       return {interval_seconds:draft.IntervalSeconds,rules:copy(test.ruleDrafts)};
+    },
+    preview_saved_auto_rule_drafts:async hypothetical=>{
+      test.draftSimulations.push(hypothetical);
+      if(hypothetical!==true) throw Error("Missing explicit hypothetical choice");
+      const active=test.plans.find(p=>p.active).id;
+      const [first,...rest]=test.ruleDrafts;
+      if(!first) return {status:"idle",reason:"no_saved_drafts"};
+      return {status:"switch",winner:first.id,target:first.target,restore_target:active,
+        restore_basis:"previous",cooldown_seconds:first.cooldown,waiting:rest.map(row=>row.id),
+        plan_names:Object.fromEntries(test.plans.map(p=>[p.id,p.name])),
+        states:test.ruleDrafts.map(row=>({id:row.id,name:row.name,order:row.order,state:"matched",matched_names:["game.exe"]}))};
     },
     preview_processes: async (existing, incoming) => {
       const names = [...new Set([...existing,...incoming.map(name=>name.toLowerCase())])];
@@ -550,6 +562,21 @@ function geometry(scale) {
     assert.equal((await read("ruleDrafts"))[0].enabled,false);
     assert.deepEqual(await read("writes"),beforeTrial);
     assert.deepEqual(await read("rules"),[]);
+    await settingsDialog.getByRole("textbox",{name:"独立草稿名称"}).fill("备用游戏草稿");
+    await settingsDialog.getByRole("button",{name:"另存为独立草稿"}).click();
+    await settingsIdle();
+    assert.deepEqual(await read("draftSimulations"),[]);
+    const draftsBeforeSimulation = await read("ruleDrafts");
+    assert.equal(draftsBeforeSimulation.length,2);
+    await settingsDialog.getByRole("button",{name:"假设启用全部草稿并预演"}).click();
+    await settingsIdle();
+    await settingsDialog.getByText(/优先采用「晚间游戏」/).waitFor();
+    await settingsDialog.getByText(/预计恢复到「.+」（新一轮开始前的计划）/).waitFor();
+    await settingsDialog.getByRole("list",{name:"草稿预演优先顺序"}).getByText(/第 2 位 · 备用游戏草稿 · 已匹配，等待/).waitFor();
+    assert.deepEqual(await read("draftSimulations"),[true]);
+    assert.deepEqual(await read("ruleDrafts"),draftsBeforeSimulation);
+    assert.deepEqual(await read("writes"),beforeTrial);
+    assert.deepEqual(await read("rules"),[]);
     dismissNext.add(p);
     await settingsDialog.getByRole("button",{name:"载入编辑 晚间游戏"}).click();
     assert.equal(await settingsDialog.getByRole("textbox",{name:"独立草稿名称"}).inputValue(),"");
@@ -595,7 +622,7 @@ function geometry(scale) {
     await click("#control-rule");
     await idle();
     assert.equal((await read("controls")).at(-1)[0],"resume");
-    report.checks.push("one-shot matching, disabled draft save and guarded load, rule choices and resume");
+    report.checks.push("one-shot matching, disabled draft save, hypothetical ranked preview and guarded load, rule choices and resume");
     await p.evaluate(()=>{fixture.partial=true;});
     await preview("performance");
     await click("#apply-preview");

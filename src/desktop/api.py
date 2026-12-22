@@ -311,15 +311,9 @@ class PlanApi:
     def preview_processes(self, names, incoming):
         return app_list.preview(names, incoming)
 
-    def preview_auto_rule(self, draft):
-        """Read one Windows snapshot; do not save, set active, or change round state."""
-        from dataclasses import replace
-        from core.rule_preview import Round, preview_rules, single_rule
-
-        rule = single_rule(draft)
-        if self._unknown_state:
-            return {"status": "blocked", "reason": "write_unconfirmed"}
-        runtime = self._switcher.status()
+    @staticmethod
+    def _rule_preview_snapshot():
+        """Read process names once, between two complete plan inventories."""
         try:
             before = power_plans.list_plans()
             try:
@@ -333,11 +327,24 @@ class PlanApi:
         def fingerprint(rows):
             return {row["id"]: (row["name"], row["active"]) for row in rows}
 
+        return after, observed, fingerprint(before) == fingerprint(after)
+
+    def preview_auto_rule(self, draft):
+        """Read one Windows snapshot; do not save, set active, or change round state."""
+        from dataclasses import replace
+        from core.rule_preview import Round, preview_rules, single_rule
+
+        rule = single_rule(draft)
+        if self._unknown_state:
+            return {"status": "blocked", "reason": "write_unconfirmed"}
+        runtime = self._switcher.status()
+        after, observed, stable = self._rule_preview_snapshot()
+
         def round_identity(value):
             return tuple(value[key] for key in ("engaged", "round", "restore", "overridden", "paused"))
 
         if (self._unknown_state or round_identity(runtime) != round_identity(self._switcher.status())
-                or fingerprint(before) != fingerprint(after)):
+                or not stable):
             return {"status": "blocked", "reason": "snapshot_changed"}
         context = None
         if runtime["engaged"]:
@@ -358,6 +365,29 @@ class PlanApi:
 
         _, book = DraftRuleStore(data_directory() / "auto-rule-drafts.json").read()
         return to_object(book)
+
+    def preview_saved_auto_rule_drafts(self, hypothetical):
+        """Model a separate new round with all saved drafts hypothetically enabled."""
+        from dataclasses import replace
+        from core.paths import data_directory
+        from core.rule_book import DraftRuleStore
+        from core.rule_preview import preview_rules
+
+        if hypothetical is not True:
+            raise ValueError("请选择假设启用预演；不会启用已存草稿。")
+        scenario = {"hypothetical": True, "read_only": True}
+        if self._unknown_state:
+            return {**scenario, "status": "blocked", "reason": "write_unconfirmed"}
+        _, book = DraftRuleStore(data_directory() / "auto-rule-drafts.json").read()
+        if not book.rules:
+            return {**scenario, "status": "idle", "reason": "no_saved_drafts"}
+        plans, observed, stable = self._rule_preview_snapshot()
+        if self._unknown_state or not stable:
+            return {**scenario, "status": "blocked", "reason": "snapshot_changed"}
+        rules = [replace(rule, enabled=True) for rule in book.rules]
+        # Do not merge saved drafts into an already-running legacy round.
+        result = preview_rules(rules, plans, observed)
+        return {**result, **scenario, "plan_names": {row["id"]: row["name"] for row in plans}}
 
     def save_auto_rule_draft(self, name, draft):
         """Append a disabled, independent draft; never update live AutoSwitch state."""
