@@ -102,6 +102,26 @@ class ReadQueryTests(unittest.TestCase):
         self.assertEqual(self.reader.get_power_state()["reason"], "permission_denied")
         self.assertEqual(self.reader.get_sensor_snapshot()["reason"], "read_failed")
 
+    def test_invalid_injected_providers_cannot_emit_raw_values(self):
+        self.inventory.return_value = None
+        self.assertEqual(self.reader.get_power_state()["reason"], "invalid_inventory")
+        self.inventory.return_value = PlanInventory(({"id": ACTIVE, "active": True},), True)
+        invalid_clock = ReadOnlyQueries(read_inventory=self.inventory, read_sample=self.sample,
+                                        clock=lambda: "private string", supported=True)
+        self.assertEqual(invalid_clock.get_power_state()["reason"], "invalid_observation_time")
+        self.assertEqual(invalid_clock.get_sensor_snapshot()["reason"], "invalid_sample_time")
+
+    def test_thermal_only_and_fresh_monitor_are_distinct(self):
+        self.sample.return_value = {"sampledAt": 10000, "thermal": 55}
+        rows = [row for row in self.reader.get_sensor_snapshot()["metrics"] if row["status"] == "available"]
+        self.assertEqual([row["target"] for row in rows], ["system.thermal_zone"])
+        self.sample.return_value = {"sampledAt": 10000, "cold": True, "power": "使用电池"}
+        rows = {row["target"]: row for row in self.reader.get_sensor_snapshot()["metrics"]
+                if row["metric"] in ("temperature", "utilization", "power_source")}
+        self.assertEqual(rows["cpu.total"]["reason"], "warmup")
+        self.assertEqual(rows["system.thermal_zone"]["reason"], "warmup")
+        self.assertEqual(rows["system.power"]["value"], "battery")
+
     def test_native_monitor_lifecycle_closes_even_on_error(self):
         with patch("core.hardware.Monitor") as provider:
             monitor = provider.return_value

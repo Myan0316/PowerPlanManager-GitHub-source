@@ -9,7 +9,7 @@ import time
 from core.validation import resolve_guid
 
 
-_QUERY_NAMES = ("get_capabilities", "get_power_state", "get_sensor_snapshot")
+QUERY_NAMES = ("get_capabilities", "get_power_state", "get_sensor_snapshot")
 _MAX_SAMPLE_AGE_MS = 5000
 
 # These outputs are deliberately allowlisted. Do not add plan names, process
@@ -76,9 +76,11 @@ class ReadOnlyQueries:
                 name: {"available": name == "get_capabilities" or self._supported,
                        "reason": None if name == "get_capabilities" or self._supported
                        else "unsupported_platform"}
-                for name in _QUERY_NAMES
+                for name in QUERY_NAMES
             },
             "sensor_provider": "windows_builtin" if self._supported else None,
+            "sensor_scope": "single_sample",
+            "history_dependent_metrics": ["cpu.utilization", "system.thermal_zone.temperature"],
             "enhanced_monitoring": False,
         }
 
@@ -96,7 +98,11 @@ class ReadOnlyQueries:
             return result("unavailable", "unsupported_platform")
         try:
             data = self._read_inventory()
+            if not isinstance(data, PlanInventory) or type(data.complete) is not bool:
+                return result("unavailable", "invalid_inventory")
             observed_at = self._clock()
+            if not _timestamp(observed_at):
+                return result("unavailable", "invalid_observation_time")
             if not data.complete:
                 return result("partial", "incomplete_inventory", len(data.rows), observed_at=observed_at)
             ids = [resolve_guid(row["id"]) for row in data.rows]
@@ -120,6 +126,7 @@ class ReadOnlyQueries:
             return result("unavailable", "unsupported_platform")
         try:
             data = self._read_sample()
+            now = self._clock()
         except PermissionError:
             return result("unavailable", "permission_denied")
         except (AttributeError, OSError, RuntimeError, ValueError):
@@ -127,8 +134,7 @@ class ReadOnlyQueries:
         if not isinstance(data, Mapping):
             return result("unavailable", "invalid_sample")
         observed_at = data.get("sampledAt")
-        now = self._clock()
-        if not _timestamp(observed_at) or observed_at > now:
+        if not _timestamp(now) or not _timestamp(observed_at) or observed_at > now:
             return result("unavailable", "invalid_sample_time")
         if now - observed_at > _MAX_SAMPLE_AGE_MS:
             return result("stale", "sample_expired", observed_at)
@@ -139,12 +145,13 @@ class ReadOnlyQueries:
             valid = ((type(value) is int or type(value) is float and math.isfinite(value))
                      and (minimum is None or value >= minimum)
                      and (maximum is None or value <= maximum))
-            reason = (None if valid else "warmup" if key == "cpu" and data.get("cold") is True
+            reason = (None if valid else "warmup" if key in ("cpu", "thermal") and data.get("cold") is True
                       and value is None else "unavailable_from_provider")
             rows.append({"metric": metric, "target": target, "unit": unit, "source": source,
                          "value": value if valid else None, "observed_at_ms": observed_at,
                          "status": "available" if valid else "unavailable", "reason": reason})
-        power = {"接通电源": "ac", "使用电池": "battery"}.get(data.get("power")) if isinstance(data.get("power"), str) else None
+        power_value = data.get("power")
+        power = {"接通电源": "ac", "使用电池": "battery"}.get(power_value) if isinstance(power_value, str) else None
         rows.append({"metric": "power_source", "target": "system.power", "unit": None,
                      "source": "windows.power_status", "value": power, "observed_at_ms": observed_at,
                      "status": "available" if power else "unavailable",

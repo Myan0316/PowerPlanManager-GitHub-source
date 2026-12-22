@@ -39,7 +39,7 @@ DEFAULT_AUTOSWITCH = {
     "IntervalSeconds": 4,
 }
 DEFAULT = {"CloseAction": "exit", "StartInTray": False, "ProAuthorization": "onSave",
-           "AutoSwitch": DEFAULT_AUTOSWITCH}
+           "ExternalReadOnly": False, "AutoSwitch": DEFAULT_AUTOSWITCH}
 
 
 def defaults():
@@ -142,8 +142,11 @@ def validate_settings(value):
     authorization = value.get("ProAuthorization", "onSave")
     if authorization not in ("onEntry", "onSave"):
         raise ValueError("参数授权方式无效。")
+    external_read = value.get("ExternalReadOnly", False)
+    if type(external_read) is not bool:
+        raise ValueError("外部只读查询开关的值无效。")
     return {"CloseAction": close_action, "StartInTray": tray, "ProAuthorization": authorization,
-            "AutoSwitch": validate_autoswitch(auto)}
+            "ExternalReadOnly": external_read, "AutoSwitch": validate_autoswitch(auto)}
 
 
 def _unique(pairs):

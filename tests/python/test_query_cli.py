@@ -1,0 +1,83 @@
+"""Check the actual source entry and an injected query without changing settings."""
+
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock
+
+SRC = Path(__file__).resolve().parents[2] / "src"
+sys.path.insert(0, str(SRC))
+
+import query_cli
+from core.app_settings import defaults, validate_settings
+
+
+class QueryCliTests(unittest.TestCase):
+    def test_default_and_legacy_configuration_remain_off(self):
+        self.assertIs(defaults()["ExternalReadOnly"], False)
+        self.assertIs(validate_settings({})["ExternalReadOnly"], False)
+        self.assertIs(validate_settings({"ExternalReadOnly": True})["ExternalReadOnly"], True)
+        for value in ("true", 1, None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                validate_settings({"ExternalReadOnly": value})
+
+    def test_actual_entry_only_honors_explicit_true_and_does_not_write(self):
+        with TemporaryDirectory() as temp:
+            settings = Path(temp) / "PowerPlanManager" / "settings.json"
+            env = dict(os.environ, LOCALAPPDATA=temp)
+
+            def call():
+                result = subprocess.run(
+                    [sys.executable, str(SRC / "query_cli.py"), "get_capabilities"],
+                    env=env, text=True, capture_output=True, timeout=15, check=False)
+                self.assertEqual(result.stderr, "")
+                return result.returncode, json.loads(result.stdout)
+
+            self.assertEqual(call(), (3, {"status": "denied", "reason": "external_read_not_enabled"}))
+            self.assertEqual(list(Path(temp).iterdir()), [])
+            settings.parent.mkdir()
+            for raw, expected in [('{"ExternalReadOnly":"true"}', 3),
+                                  ('{"ExternalReadOnly":true,"ExternalReadOnly":true}', 3),
+                                  ('{"ExternalReadOnly":true}', 0),
+                                  ('{"ExternalReadOnly":false}', 3)]:
+                settings.write_text(raw, encoding="utf-8")
+                code, data = call()
+                self.assertEqual(code, expected)
+                if code == 0:
+                    self.assertEqual(data["result"]["external_access"], "read_only")
+                self.assertEqual(settings.read_text(encoding="utf-8"), raw)
+                self.assertEqual(list(settings.parent.iterdir()), [settings])
+
+    def test_unknown_and_extra_arguments_never_reach_permission_or_providers(self):
+        allowed = Mock()
+        provider = Mock()
+        for args in ([], ["activate"], ["get_power_state", "--enable"],
+                     ["get_capabilities", "--elevation-helper"]):
+            self.assertEqual(query_cli.execute(args, allowed=allowed, make_queries=provider)[0], 2)
+        allowed.assert_not_called()
+        provider.assert_not_called()
+
+    def test_revoke_during_read_discards_result(self):
+        consent = Mock(side_effect=[True, False])
+        provider = Mock()
+        provider.return_value.get_power_state.return_value = {"active_plan_id": "restricted"}
+        code, data = query_cli.execute(["get_power_state"], allowed=consent, make_queries=provider)
+        self.assertEqual(code, 3)
+        self.assertNotIn("active_plan_id", data)
+        provider.return_value.get_power_state.assert_called_once_with()
+        provider.return_value.get_sensor_snapshot.assert_not_called()
+
+    def test_help_has_machine_readable_output(self):
+        out = StringIO()
+        self.assertEqual(query_cli.main(["--help"], out), 0)
+        self.assertEqual(len(out.getvalue().splitlines()), 1)
+        self.assertEqual(len(json.loads(out.getvalue())["queries"]), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

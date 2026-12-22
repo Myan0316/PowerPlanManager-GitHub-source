@@ -163,7 +163,7 @@ class PlanApi:
             if field == "ProAuthorization":
                 if value != "onSave" and not self._entry_supported():
                     raise ValueError("当前版本仅支持保存时按需授权。")
-            elif field not in ("StartInTray", "CloseAction"):
+            elif field not in ("StartInTray", "CloseAction", "ExternalReadOnly"):
                 raise ValueError("未知的常规设置。")
             if field == "StartInTray" and value and login.status()["state"] != "on":
                 raise ValueError("请先核对并开启 Windows 登录启动。")
