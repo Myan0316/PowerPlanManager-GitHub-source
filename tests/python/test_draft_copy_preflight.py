@@ -2,6 +2,7 @@ from threading import Event, Thread
 import unittest
 from unittest.mock import Mock
 
+import support
 from core.draft_copy_review import CopyReviewError, MAX_REVIEW_AGE_MS
 from desktop.draft_copy_preflight import CopyPreflight
 from test_draft_copy_review import BASE, MAXIMUM, evidence, raw
@@ -56,6 +57,31 @@ class CopyPreflightTests(unittest.TestCase):
         self.observe.assert_called_once_with(BASE)
         with self.assertRaises(CopyReviewError):
             self.review.recheck(old)
+
+    def test_copy_receipt_does_not_repeat_an_inflight_or_finished_action(self):
+        token = self.review.preview(self.proposal, "待建副本")["review_id"]
+        action = Mock()
+
+        def run(_review):
+            self.assertEqual(self.review.execute_once(token, action), {"status": "pending"})
+            return {"status": "verified", "applied": []}
+
+        first = self.review.execute_once(token, run)
+        first["applied"].append("UI-only")
+        self.assertEqual(self.review.execute_once(token, action), {"status": "verified", "applied": []})
+        action.assert_not_called()
+
+    def test_lost_exception_records_uncertain_result_without_replay(self):
+        token = self.review.preview(self.proposal, "待建副本")["review_id"]
+        action = Mock(side_effect=RuntimeError("transport broke"))
+        with self.assertRaises(RuntimeError):
+            self.review.execute_once(token, action)
+        self.assertEqual(self.review.execute_once(token, action)["status"], "unknown")
+        self.review.note_reconciled(token, present=False)
+        reconciled = self.review.execute_once(token, action)
+        self.assertEqual(reconciled["status"], "reconciled")
+        self.assertIn("不代表之前未创建", reconciled["message"])
+        action.assert_called_once()
 
     def test_in_flight_preview_cannot_overwrite_later_review(self):
         first_read, unblock = Event(), Event()

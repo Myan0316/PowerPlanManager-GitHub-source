@@ -30,7 +30,7 @@ fs.mkdirSync(out,{recursive:true});
       const hidden=new Set(settings.map(s=>s.GroupId+'/'+s.SettingId));
       const firstKey=settings[0].GroupId+'/'+settings[0].SettingId;
       const preferences={CloseAction:'exit',StartInTray:false,ExternalReadOnly:false};
-      window.testState={fail:true,saves:[],preferenceWrites:[],previewReads:[],draftReads:[],copyPreflightReads:[],reportSaves:[],visibilityWrites,
+      window.testState={fail:true,saves:[],preferenceWrites:[],previewReads:[],draftReads:[],copyPreflightReads:[],copyRequests:[],reportSaves:[],visibilityWrites,
         explanation:{state:'cooling',basis:'all_matches_exited',restore:'recheck_after_cooldown',remaining_seconds:3}};
       window.pywebview={api:{list_plans:async()=>plans,system_accent:async()=>'#16805d',mark_draft:()=>{},
         home_status:async()=>({status:{enabled:false,matchedProcesses:window.testState.matchedProcesses || []},unknown:false,
@@ -52,9 +52,15 @@ fs.mkdirSync(out,{recursive:true});
           const input=JSON.parse(raw);
           window.testState.copyPreflightReads.push([input,name]);
           if (name==='目标已存在') throw Error('目标副本名称已被使用');
-          return {status:'review_only',base_name:'当前基底',copy_name:name,
+          return {status:'review_only',review_id:'review-id-fixture',base_name:'当前基底',copy_name:name,
             changes:[{name:'最大处理器状态',before:80,after:input.changes[0].value,unit:'%'}]};
         },
+        create_local_draft_copy:async id=>{
+          window.testState.copyRequests.push(id);
+          throw Error('模拟：本机响应丢失');
+        },
+        local_draft_copy_result:async id=>id==='review-id-fixture' ?
+          {status:'not_executed',message:'已取消，没有创建计划。'} : null,
         preview_pasted_draft:async raw=>{
           const input=JSON.parse(raw);
           window.testState.draftReads.push(input);
@@ -415,6 +421,17 @@ fs.mkdirSync(out,{recursive:true});
     await reviewOnly.click();
     await page.getByText(/拟用名称「安静编译」。尚未创建副本/).waitFor();
     assert.deepEqual(await page.evaluate(()=>window.testState.copyPreflightReads.at(-1)), [localRequest,'安静编译']);
+    const createCopy=page.getByRole('button',{name:'请求创建副本（不启用）',exact:true});
+    assert.deepEqual(await page.evaluate(()=>window.testState.copyRequests), []);
+    await createCopy.click();
+    await page.getByText('已取消，没有创建计划。',{exact:true}).waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.testState.copyRequests), ['review-id-fixture']);
+    assert.equal(await createCopy.isDisabled(),true);
+    await page.getByRole('button',{name:'查询上次创建结果',exact:true}).click();
+    await page.getByText('已取消，没有创建计划。',{exact:true}).waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.testState.copyRequests), ['review-id-fixture']);
+
+
 
     await page.getByRole('combobox',{name:'供电方式'}).selectOption('ac');
     assert.equal(await localValue.inputValue(),'');

@@ -243,6 +243,49 @@ function appendCopyPreflight(output, raw) {
       list.append(element("li", row.name + "：" + row.before + " → " + row.after + (row.unit || "")));
     }
     answer.append(list);
+    if (api.create_local_draft_copy && typeof result.review_id === "string") {
+      const receipt = element("section");
+      receipt.setAttribute("aria-live", "polite");
+      async function showOutcome(outcome) {
+        receipt.replaceChildren();
+        if (!outcome || ["pending", "unknown"].includes(outcome.status)) {
+          receipt.append(element("p", "结果尚未确认。请刷新核对计划，不要重复创建。"));
+          if (outcome?.message) receipt.append(element("p", outcome.message));
+          if (outcome?.status === "unknown") await window.workspace?.sync();
+        } else if (outcome.status === "verified") {
+          receipt.append(element("p", "已创建「" + outcome.copy_name + "」。创建完成时未启用，本程序没有修改基底。"));
+          if (outcome.backup_path) receipt.append(element("p", "基底备份：" + outcome.backup_path));
+          await update();
+        } else {
+          receipt.append(element("p", outcome.status === "partial" ?
+            "副本未完整创建，本程序没有启用它。请在计划列表中核对。" : (outcome.message || "没有创建计划。")));
+          if (outcome.status === "partial" && outcome.message) receipt.append(element("p", outcome.message));
+        }
+        if (outcome?.plan_id && ["partial", "unknown", "reconciled"].includes(outcome.status)) {
+          receipt.append(element("p", "待核对的副本 GUID：" + outcome.plan_id));
+        }
+      }
+      const readReceipt = actionButton("查询上次创建结果", async () => {
+        await showOutcome(await api.local_draft_copy_result(result.review_id));
+        return "";
+      });
+      readReceipt.hidden = true;
+      const create = actionButton("请求创建副本（不启用）", async () => {
+        create.disabled = true;
+        readReceipt.hidden = !api.local_draft_copy_result;
+        let outcome;
+        try {
+          outcome = await api.create_local_draft_copy(result.review_id);
+        } catch {
+          if (api.local_draft_copy_result) {
+            try { outcome = await api.local_draft_copy_result(result.review_id); } catch {}
+          }
+        }
+        await showOutcome(outcome);
+        return "";
+      });
+      answer.append(create, readReceipt, receipt);
+    }
     return "";
   });
   name.oninput = () => {
@@ -255,8 +298,10 @@ function appendCopyPreflight(output, raw) {
 }
 
 function draftAdjustPanel(plan) {
-  const body = openPanel("辅助定制 · 只预览草案");
-  body.append(element("p", "只预览差异，不会保存或启用计划，也不会上传。"));
+  const body = openPanel("辅助定制");
+  body.append(element("p", api.create_local_draft_copy ?
+    "先预览差异。只有在本机单独确认后才创建副本，不会启用计划或上传。" :
+    "只预览差异，不会保存或启用计划，也不会上传。"));
   const mode = element("div", "", "actions");
   const content = element("section");
   body.append(mode, content);

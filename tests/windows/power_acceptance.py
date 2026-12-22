@@ -548,7 +548,7 @@ class Acceptance:
 
     def observe_session(self, operation, **binding):
         """Observe real production binding; never replace a primitive or result."""
-        if operation in ("copy", "preset", "import"):
+        if operation in ("copy", "preset", "import", "draftCopy"):
             identifier = binding["new_id"]
             require(identifier not in self.original and identifier not in self.owned,
                     "A production operation attempted to reuse an existing GUID.")
@@ -857,6 +857,53 @@ class Acceptance:
         return {"plan": identifier, "injection": injected[0], "ac_dc_before": old,
                 "ac_dc_after": expected, "error_message": message,
                 "unknown_guard_and_recovery_verified": unknown}
+
+    def draft_copy_case(self):
+        from core.draft_copy_apply import create_inactive
+        from desktop.draft_copy_preflight import CopyPreflight
+
+        base = self.original_active
+        original = self.original[base]["values"]
+        group, setting_id = self.presets.SETTINGS["display_off"][:2]
+        selected = self.settings.get_managed_setting(base, group, setting_id)
+        target = self.alternative(selected, selected["AcValue"])
+        key = group + "/" + setting_id
+        raw = json.dumps({"schema_version": 1, "plan_id": base, "supply": "ac", "changes": [{
+            "group_id": group, "setting_id": setting_id, "value": target, "unit": "s",
+        }]})
+        name, identifier = "PPM 辅助副本 " + uuid.uuid4().hex[:8], str(uuid.uuid4())
+        preflight = CopyPreflight()
+        checked = preflight.preview(raw, name)
+        ticket = checked["review_id"]
+        calls = []
+
+        def apply(review):
+            calls.append(review)
+            return create_inactive(review, identifier, recheck=lambda: preflight.recheck(ticket))
+
+        initial_ids = self.list_ids()
+        result = preflight.execute_once(ticket, apply)
+        require(result["status"] == "verified" and result["plan_id"] == identifier,
+                "Reviewed copy creation was not verified: " + str(result))
+        require(preflight.execute_once(ticket, apply) == result and len(calls) == 1,
+                "Repeated review ID executed twice or lost its receipt.")
+        require(identifier in self.owned and self.list_ids() - initial_ids == {identifier},
+                "The local draft did not create exactly one registered copy.")
+        require(self.power.get_active_plan_id() == base and self.power._read_plan_name(identifier) == name,
+                "Reviewed copy changed the active plan or lost its exact name.")
+        require(snapshot_values(self.settings.snapshot(base, True)) == original,
+                "The assistant draft modified the original base.")
+        expected = copy.deepcopy(original)
+        expected[key][0] = target
+        values_hash = self.verify_values(identifier, expected, [key])
+        backup = Path(result["backup_path"])
+        require(backup.is_file() and backup.stat().st_size, "No baseline backup was saved before the reviewed copy.")
+        self.plans.assert_plan_file(backup)
+        backup_hash = digest(backup.read_bytes())
+        self.delete_owned(identifier)
+        return {"copy_count": 1, "activated": False, "base_unchanged": True, "side": "ac",
+                "values_sha256": values_hash, "backup_sha256": backup_hash,
+                "confirmation_coverage": "backend only; this check does not model a native consent dialog"}
 
     def partial_preset_case(self):
         base = self.original_active
@@ -1187,6 +1234,7 @@ def main():
                 ("unknown_result_guard_and_real_recovery", lambda: acceptance.failure_case(unknown=True), True),
                 ("partial_preset_after_real_duplicate", acceptance.partial_preset_case, True),
                 ("real_process_autoswitch", acceptance.autoswitch_case, False),
+                ("reviewed_draft_copy", acceptance.draft_copy_case, False),
             ]
             for name, action, injected in checks:
                 if not acceptance.check(name, action, injected=injected):

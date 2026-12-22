@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from core.draft_copy_review import (
     CopyReviewError, DraftCopyEvidence, MAX_REVIEW_AGE_MS, prepare_copy_review, verify_copy_review,
+    verify_copy_contents,
 )
 
 
@@ -77,6 +78,24 @@ class DraftCopyReviewTests(unittest.TestCase):
             review.target_name = "替换"
         with self.assertRaises(FrozenInstanceError):
             change.after = 5
+
+    def test_copy_verification_covers_inherited_and_requested_settings(self):
+        review = prepare(proposals=raw((MAXIMUM, "%", 85), side="dc"))
+        copy_id = OEM[1]
+        snapshot = {**evidence().snapshot, "PlanId": copy_id}
+        verify_copy_contents(review, copy_id, snapshot, changes_applied=False)
+        with self.assertRaises(CopyReviewError):
+            verify_copy_contents(review, copy_id, snapshot, changes_applied=True)
+        snapshot["Settings"][1]["DcValue"] = 85
+        verify_copy_contents(review, copy_id, snapshot, changes_applied=True)
+        for index, field, wrong in ((1, "AcValue", 99), (4, "DcValue", 1), (4, "Increment", 2)):
+            before = snapshot["Settings"][index][field]
+            snapshot["Settings"][index][field] = wrong
+            with self.subTest(index=index, field=field), self.assertRaises(CopyReviewError):
+                verify_copy_contents(review, copy_id, snapshot, changes_applied=True)
+            snapshot["Settings"][index][field] = before
+        with self.assertRaises(CopyReviewError):
+            verify_copy_contents(review, review.base_id, evidence().snapshot, changes_applied=False)
 
     def test_fresh_read_compares_inventory_rows_enum_order_and_guid_case_independently(self):
         review = prepare()

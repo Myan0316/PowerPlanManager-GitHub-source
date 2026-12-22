@@ -1,7 +1,9 @@
 """Pure, backend-only input binding for a proposed inactive power plan copy."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from hashlib import sha256
+import json
+from dataclasses import asdict, dataclass, replace
 
 from core.preset_draft import parse_draft, preview_draft
 from core.read_power_settings import project, uint32
@@ -203,3 +205,52 @@ def verify_copy_review(review, evidence, *, now_ms) -> None:
         raise CopyReviewError("需要重新读取本机计划和参数，不能重用旧快照。")
     if (base_name, active_id, settings) != (review.base_name, review.active_id, review.settings):
         raise CopyReviewError("基底名称、当前启用计划或本机参数已变化，请重新预览。")
+
+
+
+def verify_copy_contents(review, copy_id, snapshot, *, changes_applied):
+    """Prove every inherited value matches, before writing and after read-back.
+
+    The caller must supply its unscoped native snapshot of the owned copy, not
+    a renderer report. No operation, activation or authorization occurs here.
+    """
+    if type(review) is not DraftCopyReview or type(changes_applied) is not bool:
+        raise CopyReviewError("缺少有效的本机副本核对范围。")
+    copy_id = _guid(copy_id)
+    if copy_id in (review.base_id, review.active_id):
+        raise CopyReviewError("副本标识与原计划冲突。")
+    evidence = DraftCopyEvidence(plans=(), inventory_complete=False, snapshot=snapshot,
+                                 snapshot_includes_hidden=True, observed_at_ms=review.observed_at_ms)
+    observed, _ = _settings(evidence, copy_id)
+    targets = {(row.group_id, row.setting_id): row.after for row in review.changes} if changes_applied else {}
+    field = {"ac": "ac_value", "dc": "dc_value"}[review.supply]
+    expected = tuple(replace(item, **{field: targets[key]}) if (key := (item.group_id, item.setting_id)) in targets
+                     else item for item in review.settings)
+    if observed != expected:
+        raise CopyReviewError("副本读回与确认的基底和变化不一致，不应启用或重试。")
+
+
+
+def _settings_digest(rows):
+    body = json.dumps([asdict(row) for row in rows], sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return sha256(body.encode("utf-8")).hexdigest()
+
+
+def reviewed_source_digest(review):
+    if type(review) is not DraftCopyReview:
+        raise CopyReviewError("缺少本机审查对象。")
+    return _settings_digest(review.settings)
+
+
+def observed_source_digest(plan_id, snapshot):
+    plan_id = _guid(plan_id)
+    internal = DraftCopyEvidence(plans=(), inventory_complete=False, snapshot=snapshot,
+                                 snapshot_includes_hidden=True, observed_at_ms=0)
+    settings, _ = _settings(internal, plan_id)
+    return _settings_digest(settings)
+
+
+def bound_copy_digest(payload):
+    """Bind the normalized reviewed source and exact ordered write manifest."""
+    body = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return sha256(body.encode("utf-8")).hexdigest()

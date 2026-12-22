@@ -62,6 +62,12 @@ def verify(target, plan_list):
                 and type(value) is int and 0 <= value <= UINT32_MAX):
             raise ValueError("上次修改的显示属性仍无法可靠读取。")
         return
+    if kind == "draft_copy":
+        from core.draft_copy_review import observed_source_digest
+        identifier = resolve_guid(target["plan"])
+        if any(plan["id"] == identifier for plan in plan_list):
+            observed_source_digest(identifier, settings.snapshot(identifier, True))
+        return
     if kind != "settings":
         raise ValueError("未知的写入核对目标，保护仍然保留。")
     plan_id = target["plan"]

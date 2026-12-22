@@ -1,5 +1,6 @@
 """Hold one short-lived local copy review. A ticket does not authorize writes."""
 
+from copy import deepcopy
 from secrets import token_hex
 from threading import Lock
 
@@ -17,9 +18,12 @@ class CopyPreflight:
         self._ticket = None
         self._review = None
         self._revision = 0
+        self._receipts = {}
 
     def preview(self, raw, name):
         with self._lock:
+            if any(receipt["status"] == "pending" for receipt in self._receipts.values()):
+                raise CopyReviewError("本机创建确认正在进行，请先处理当前提示。")
             self._revision += 1
             revision = self._revision
             self._ticket = self._review = None
@@ -63,3 +67,41 @@ class CopyPreflight:
             raise
         with self._lock:
             return self._current(token)
+
+
+
+    def result(self, token):
+        with self._lock:
+            return deepcopy(self._receipts.get(token)) if type(token) is str else None
+
+    def note_reconciled(self, token, present):
+        """Record facts seen after an unknown operation, without guessing its history."""
+        with self._lock:
+            receipt = self._receipts.get(token)
+            if receipt and receipt["status"] == "unknown":
+                receipt.update(status="reconciled", message=(
+                    "已刷新并读回目标副本。请核对它当前的设置，不会自动重试。" if present else
+                    "刷新后未找到目标副本。不代表之前未创建，不会自动重试。"))
+
+    def execute_once(self, token, action):
+        """Admit at most one trusted on-screen action per preview, including cancellation."""
+        with self._lock:
+            if type(token) is str and token in self._receipts:
+                return deepcopy(self._receipts[token])
+            review = self._current(token)
+            # Do not silently evict an in-flight native confirmation.
+            if any(receipt["status"] == "pending" for receipt in self._receipts.values()):
+                raise CopyReviewError("另一项副本确认仍在进行。")
+            if len(self._receipts) >= 24:
+                del self._receipts[next(iter(self._receipts))]
+            self._receipts[token] = {"status": "pending"}
+        try:
+            result = action(review)
+        except BaseException:
+            # A lost exception/response does not permit another execution.
+            with self._lock:
+                self._receipts[token] = {"status": "unknown", "message": "操作结果未返回，请刷新并核对计划。"}
+            raise
+        with self._lock:
+            self._receipts[token] = deepcopy(result)
+            return deepcopy(result)

@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
 import threading
+import uuid
 import winreg
 
 import webview
@@ -205,9 +206,46 @@ class PlanApi:
         return ReadOnlyQueries().list_power_settings(resolve_guid(plan_id))
 
     def review_draft_copy_locally(self, payload, copy_name):
-        # This endpoint discloses only an on-screen review. There is no
-        # renderer, CLI or MCP operation that can use its ticket to write.
+        # Returns an on-screen review, not a write authorization. The external
+        # CLI and MCP adapters do not expose either of these desktop methods.
         return self._copy_preflight.preview(payload, copy_name)
+
+    def local_draft_copy_result(self, review_id):
+        return self._copy_preflight.result(review_id)
+
+    def create_local_draft_copy(self, review_id):
+        from core.draft_copy_apply import create_inactive
+
+        def finish(review):
+            try:
+                with self._exclusive():
+                    try:
+                        self._ensure_config()
+                        self._require_known_state()
+                        if not self._desktop_visible or not webview.windows:
+                            return {"status": "not_executed", "message": "需要在可见的本机窗口中确认。"}
+                        initial = self._copy_preflight.recheck(review_id)
+                        if initial is not review:
+                            return {"status": "not_executed", "message": "草案已变化，请重新预览。"}
+                        side = "接通电源" if review.supply == "ac" else "使用电池"
+                        changes = "\n".join(f"{row.name}：{row.before} → {row.after}{row.unit or ''}"
+                                            for row in review.changes)
+                        text = (f"基底：{review.base_name}\n副本名称：{review.target_name}\n仅改{side}：\n{changes}"
+                                "\n\n先备份基底，仅创建新计划，不启用、不修改原计划。是否继续？")
+                        if webview.windows[0].create_confirmation_dialog("仅创建副本，不启用", text) is not True:
+                            return {"status": "not_executed", "message": "已取消，没有创建计划。"}
+                    except (ValueError, RuntimeError) as error:
+                        return {"status": "not_executed", "message": str(error)}
+                    copy_id = str(uuid.uuid4())
+                    outcome = create_inactive(review, copy_id, recheck=lambda: self._copy_preflight.recheck(review_id))
+                    if outcome["status"] == "unknown":
+                        self._mark_unknown({"kind": "draft_copy", "plan": copy_id, "review_id": review_id})
+                    return outcome
+            except OperationBusy as error:
+                return {"status": "not_executed", "message": str(error)}
+
+        # A lost renderer response may request this receipt, never replay it.
+        return self._copy_preflight.execute_once(review_id, finish)
 
     def preview_pasted_draft(self, payload):
         from core.preset_draft import preview_draft
@@ -458,7 +496,11 @@ class PlanApi:
     def _verify_pending_write(self, plans):
         if self._unknown_state:
             try:
-                result = recovery.verify(self._pending_recovery, plans)
+                target = self._pending_recovery
+                result = recovery.verify(target, plans)
+                if target.get("kind") == "draft_copy":
+                    present = any(row["id"] == target["plan"] for row in plans)
+                    self._copy_preflight.note_reconciled(target.get("review_id"), present)
                 if result:
                     self._reconciled_batch = result
                     if result.get("items") and any(

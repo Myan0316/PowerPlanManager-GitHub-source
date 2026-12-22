@@ -100,6 +100,7 @@ REQUIRED_FIELDS = {
     # new GUID, names it, batch-writes settings of that new plan only and may
     # activate it.  Every setting write is still re-validated by the helper.
     "preset": {"plan_id", "new_id", "name"},
+    "draftCopy": {"plan_id", "new_id", "name", "batch_digest"},
     # Read-only wake timers and sleep requests.
     "diagnostics": set(),
 }
@@ -249,7 +250,7 @@ class SessionConfig:
                 raise ElevationValidationError("授权会话中的设置 GUID 无效。")
         if self.name is not None:
             validate_plan_name(self.name)
-        if self.operation == "preset" and self.plan_id.lower() == self.new_id.lower():
+        if self.operation in ("preset", "draftCopy") and self.plan_id.lower() == self.new_id.lower():
             raise ElevationValidationError("预设必须创建独立计划。")
         if self.batch_digest is not None and (
                 not isinstance(self.batch_digest, str)

@@ -33,6 +33,7 @@ ALLOWED_COMMANDS = {
     "save": frozenset({"setvalue", "setactive"}),
     "visibility": frozenset({"visibility"}),
     "preset": frozenset({"duplicate", "changename", "setvalue", "setactive"}),
+    "draftCopy": frozenset({"export", "duplicate", "changename", "setvalue"}),
     "diagnostics": frozenset({"requests", "waketimers"}),
 }
 STAGING_PATTERN = re.compile(r"^[0-9a-f]{32}$")
@@ -324,14 +325,39 @@ def _normalize(session: elevation.SessionConfig, command: str,
             )
         return {"PlanId": plan_id, "ExpectedActive": expected}
     if command == "duplicate":
-        _validate_payload(payload, {"SourceId", "NewId"})
+        fields = {"SourceId", "NewId"}
+        if session.operation == "draftCopy":
+            fields |= {"ExpectedActive", "ExpectedSourceName", "SourceSettingsDigest", "Writes", "ExpiresMonotonicMs"}
+        _validate_payload(payload, fields)
         source = _guid(payload, "SourceId")
         new_id = _guid(payload, "NewId")
         if source != session.plan_id or new_id != session.new_id:
             raise elevation.PrimitiveDenied(
                 "授权会话与复制计划绑定不一致。", code="validation"
             )
-        return {"SourceId": source, "NewId": new_id}
+        result = {"SourceId": source, "NewId": new_id}
+        if session.operation == "draftCopy":
+            digest = payload.get("SourceSettingsDigest")
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise elevation.PrimitiveDenied("缺少已核对的基底参数摘要。", code="validation")
+            writes = payload.get("Writes")
+            if not isinstance(writes, list) or not 1 <= len(writes) <= 5:
+                raise elevation.PrimitiveDenied("草案写入清单数量无效。", code="validation")
+            normalized = [_normalize(session, "setvalue", write) for write in writes]
+            if (len({(row["GroupId"], row["SettingId"]) for row in normalized}) != len(normalized)
+                    or len({row["Side"] for row in normalized}) != 1
+                    or any(row["Value"] == row["Expected" + row["Side"]] for row in normalized)):
+                raise elevation.PrimitiveDenied("草案写入清单必须是单侧有效变化。", code="validation")
+            expires = payload.get("ExpiresMonotonicMs")
+            if type(expires) is not int or not 0 < expires < 2 ** 63:
+                raise elevation.PrimitiveDenied("缺少有效的草案确认截止时间。", code="validation")
+            result.update(ExpectedActive=_guid(payload, "ExpectedActive"),
+                          ExpectedSourceName=_expected_name(payload, "ExpectedSourceName"),
+                          SourceSettingsDigest=digest, Writes=normalized, ExpiresMonotonicMs=expires)
+            from core.draft_copy_review import bound_copy_digest
+            if bound_copy_digest(result) != session.batch_digest:
+                raise elevation.PrimitiveDenied("草案写入清单与本机审查不一致。", code="validation")
+        return result
     if command == "changename":
         _validate_payload(payload, {"PlanId", "Name", "ExpectedName"})
         plan_id = _guid(payload, "PlanId")
@@ -341,7 +367,7 @@ def _normalize(session: elevation.SessionConfig, command: str,
             raise elevation.PrimitiveDenied(
                 "授权会话与目标名称绑定不一致。", code="validation"
             )
-        if session.operation in ("copy", "preset"):
+        if session.operation in ("copy", "preset", "draftCopy"):
             if plan_id != session.new_id:
                 raise elevation.PrimitiveDenied(
                     "授权会话不允许改名其他计划。", code="validation"
@@ -392,7 +418,11 @@ def _normalize(session: elevation.SessionConfig, command: str,
             raise elevation.PrimitiveDenied(
                 "授权设置侧必须是 Ac 或 Dc。", code="validation"
             )
-        if session.operation == "preset":
+        if session.operation in ("preset", "draftCopy"):
+            if session.operation == "draftCopy":
+                from core.read_power_settings import CATALOG
+                if (group_id, setting_id) not in CATALOG:
+                    raise elevation.PrimitiveDenied("不允许写入草案白名单之外的设置。", code="validation")
             # A preset session may write any setting, but only of the new
             # plan it created; values are re-validated against fresh metadata.
             if plan_id != session.new_id:
@@ -527,6 +557,33 @@ def _verify_name(plan_id: str, target: str) -> None:
     )
 
 
+def _verify_reviewed_source(session, values):
+    from core.draft_copy_review import MAX_REVIEW_AGE_MS, CopyReviewError, observed_source_digest
+
+    source = values["SourceId"]
+    active = values["ExpectedActive"]
+    try:
+        if not 0 <= values["ExpiresMonotonicMs"] - time.monotonic_ns() // 1_000_000 <= MAX_REVIEW_AGE_MS:
+            raise CopyReviewError("本机确认已过期。")
+        inventory = _plans()
+        base = next((row for row in inventory if row["id"] == source), None)
+        if (not base or base["name"] != values["ExpectedSourceName"]
+                or _active_plan() != active
+                or not any(row["id"] == active and row["active"] for row in inventory)
+                or any(row["name"].strip().casefold() == session.name.strip().casefold() for row in inventory)):
+            raise CopyReviewError("计划名称或当前启用项已变化。")
+        current = settings.snapshot(source, True)
+        if (observed_source_digest(source, current) != values["SourceSettingsDigest"]
+                or _current_plan(source)["name"] != values["ExpectedSourceName"]
+                or _active_plan() != active or time.monotonic_ns() // 1_000_000 > values["ExpiresMonotonicMs"]):
+            raise CopyReviewError("基底参数或当前启用项已变化。")
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise elevation.PrimitiveDenied(
+            "创建前无法复核已确认的基底，未执行复制。请重新预览。",
+            code="state_changed",
+        ) from exc
+
+
 def _execute(session: elevation.SessionConfig, command: str,
              payload: dict[str, Any]) -> dict[str, Any]:
     values = _normalize(session, command, payload)
@@ -582,6 +639,8 @@ def _execute(session: elevation.SessionConfig, command: str,
             raise elevation.PrimitiveDenied(
                 "新计划 GUID 已存在，拒绝覆盖。", code="state_changed"
             )
+        if session.operation == "draftCopy":
+            _verify_reviewed_source(session, values)
         _run_powercfg("/duplicatescheme", source, new_id)
         if new_id not in _post_read(
                 _plan_ids, "复制后无法读回计划列表，结果未确认。"):
@@ -668,6 +727,9 @@ def _execute(session: elevation.SessionConfig, command: str,
         reason = settings.read_only_reason(current, target)
         if reason:
             raise elevation.PrimitiveDenied(reason, code="validation")
+        if session.operation == "draftCopy" and _active_plan() == plan_id:
+            raise elevation.PrimitiveDenied(
+                "副本已被其他程序启用，停止写入并等待核对。", code="unconfirmed", unconfirmed=True)
         _run_powercfg(
             "/set" + side.lower() + "valueindex",
             plan_id, group_id, setting_id, str(target),
@@ -728,9 +790,48 @@ def _execute(session: elevation.SessionConfig, command: str,
     )
 
 
+class DraftCopyCommands:
+    """A draft session may only name and edit the copy it actually created."""
+    def __init__(self, session):
+        self.session = session.validate()
+        self.duplicated = False
+        self.renamed = False
+        self.uncertain = False
+        self.writes = ()
+        self.next_write = 0
+
+    def execute(self, session, command, payload):
+        if session != self.session or session.operation != "draftCopy" or self.uncertain:
+            raise elevation.PrimitiveDenied("草案副本的授权会话不可用。", code="validation")
+        if ((command in ("export", "duplicate") and self.duplicated)
+                or (command == "changename" and (not self.duplicated or self.renamed))
+                or (command == "setvalue" and not self.renamed)):
+            raise elevation.PrimitiveDenied("操作次序不符合已确认的副本流程。", code="validation")
+        normalized = _normalize(session, command, payload)
+        if command == "setvalue" and (self.next_write >= len(self.writes)
+                                      or normalized != self.writes[self.next_write]):
+            raise elevation.PrimitiveDenied("写入与已确认的草案步骤不一致。", code="validation")
+        try:
+            result = _execute(session, command, normalized)
+        except Exception as error:
+            if getattr(error, "unconfirmed", False) or not isinstance(error, elevation.PrimitiveDenied):
+                self.uncertain = True
+            raise
+        if command == "duplicate":
+            self.duplicated = True
+            self.writes = tuple(normalized["Writes"])
+        elif command == "changename":
+            self.renamed = True
+        elif command == "setvalue":
+            self.next_write += 1
+        return result
+
+
 def execute_local(session: elevation.SessionConfig, command: str,
                   payload: dict[str, Any]) -> dict[str, Any]:
     """Execute one validated primitive in this process (helper or elevated GUI)."""
+    if session.operation == "draftCopy":
+        raise elevation.PrimitiveDenied("草案副本命令需要同一有状态的会话。", code="validation")
     return _execute(session, command, payload)
 
 
@@ -784,7 +885,7 @@ def assert_unchanged(session: elevation.SessionConfig, command: str,
             state = _read_attribute(values["GroupId"], values["SettingId"])
             target = state.get("Value") == values["TargetValue"]
             unchanged = state.get("Value") == values["ExpectedValue"]
-        elif command in ("requests", "waketimers"):
+        elif command in ("requests", "waketimers", "export"):
             # Read-only query: nothing can have changed.
             unchanged = True
         else:
@@ -855,6 +956,8 @@ def _serve_channel(config: HelperConfig, channel, executor: Callable) -> int:
     if config.session.operation in ("saveBatch", "professional"):
         from core.batch_protocol import BoundCommands
         executor = BoundCommands(config.session, config.expires).execute
+    elif config.session.operation == "draftCopy":
+        executor = DraftCopyCommands(config.session).execute
     while time.time() <= config.expires:
         try:
             message = channel.read_frame()

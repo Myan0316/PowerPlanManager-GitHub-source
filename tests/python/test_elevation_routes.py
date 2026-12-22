@@ -7,7 +7,7 @@ import types
 import unittest
 import uuid
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import support
 import elevation_support as es
@@ -62,6 +62,55 @@ class PlanApiTests(unittest.TestCase):
             self.assertIs(self.api.list_draft_parameters_locally(es.PLAN_A.upper()), report)
             reader.return_value.list_power_settings.assert_called_once_with(es.PLAN_A)
             execute.assert_not_called()
+
+    def install_copy_preview(self):
+        from desktop.draft_copy_preflight import CopyPreflight
+        from test_draft_copy_review import MAXIMUM, evidence, raw
+
+        self.api._copy_preflight = CopyPreflight(observe=Mock(side_effect=[evidence(), evidence(510)]),
+                                                 clock=lambda: 520)
+        return self.api.review_draft_copy_locally(raw((MAXIMUM, "%", 85), side="dc"),
+                                                   "仅创建的示例副本")["review_id"]
+
+    def test_draft_copy_rejects_forged_permission_and_native_cancel_never_executes(self):
+        token = self.install_copy_preview()
+        self.window.confirm = False
+        start = len(self.window.dialogs)
+        with patch("core.draft_copy_apply.create_inactive") as apply:
+            with self.assertRaises(ValueError):
+                self.api.create_local_draft_copy({"review_id": token, "confirmed": True})
+            first = self.api.create_local_draft_copy(token)
+            self.assertEqual(first["status"], "not_executed")
+            self.assertEqual(self.api.create_local_draft_copy(token), first)
+            self.assertEqual(self.api.local_draft_copy_result(token), first)
+            apply.assert_not_called()
+        self.assertEqual(len(self.window.dialogs), start + 1)
+        self.assertEqual(self.window.dialogs[-1][0], "仅创建副本，不启用")
+        self.assertIn("仅改使用电池", self.window.dialogs[-1][1])
+
+    def test_hidden_window_cannot_authorize_draft_copy(self):
+        token = self.install_copy_preview()
+        self.api._desktop_visible = False
+        start = len(self.window.dialogs)
+        with patch("core.draft_copy_apply.create_inactive") as apply:
+            result = self.api.create_local_draft_copy(token)
+            self.assertEqual(result["status"], "not_executed")
+            apply.assert_not_called()
+        self.assertEqual(len(self.window.dialogs), start)
+
+    def test_confirmed_copy_is_invoked_once_and_unknown_holds_global_guard(self):
+        token = self.install_copy_preview()
+        result = {"status": "unknown", "message": "copy result unavailable"}
+        with patch("core.draft_copy_apply.create_inactive", return_value=result) as apply:
+            first = self.api.create_local_draft_copy(token)
+            self.assertEqual(self.api.create_local_draft_copy(token), first)
+            self.assertEqual(self.api.local_draft_copy_result(token), result)
+            apply.assert_called_once()
+        self.assertTrue(self.api._unknown_state)
+        self.assertEqual(self.api._pending_recovery["kind"], "draft_copy")
+        self.assertEqual(self.api._pending_recovery["plan"], apply.call_args.args[1])
+        with self.assertRaisesRegex(RuntimeError, "结果未确认"):
+            self.api.operation("copy", {"id": es.PLAN_A, "name": "should be blocked"})
 
     def test_single_operation_lock_rejects_instead_of_queueing(self):
         self.assertTrue(self.api._lock.acquire(blocking=False))

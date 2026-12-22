@@ -53,6 +53,7 @@ class WriteSession:
         self.config = config.validate()
         self.elevated = elevation.is_process_elevated()
         self._client: elevation.ElevationClient | None = None
+        self._draft_commands = None
         self._broken: elevation.ElevationError | None = None
         self._no_more_elevation = False
         self._closed = False
@@ -66,6 +67,10 @@ class WriteSession:
 
     def _local(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
         from core import elevation_server  # avoids an import cycle
+        if self.config.operation == "draftCopy":
+            if self._draft_commands is None:
+                self._draft_commands = elevation_server.DraftCopyCommands(self.config)
+            return self._draft_commands.execute(self.config, command, payload)
         return elevation_server.execute_local(self.config, command, payload)
 
     def _start_remote(self) -> None:
@@ -88,7 +93,7 @@ class WriteSession:
             raise self._broken
         try:
             # Once authorised, finish the batch through the same bound helper.
-            if self.config.operation == "preset" and self._client is not None:
+            if self.config.operation in ("preset", "draftCopy") and self._client is not None:
                 return self._client.request(command, payload)
             return self._local(command, payload)
         except elevation.PrimitiveDenied as error:
@@ -97,6 +102,10 @@ class WriteSession:
                 if translated.unconfirmed:
                     self._broken = translated
                 raise translated from error
+            if self._draft_commands is not None and self._draft_commands.duplicated:
+                # Do not adopt an already-created plan in a new helper. A
+                # completed local duplication may only be finished locally.
+                raise elevation.ElevationDenied("副本已建立但后续写入被拒绝；未重新申请授权。") from error
             # The primitive was refused.  Prove the target state was not
             # reached before asking for elevation; never replay a partial write.
             try:
@@ -145,6 +154,9 @@ class WriteSession:
         return self.request("duplicate", {
             "SourceId": source_id, "NewId": new_id,
         })
+
+    def duplicate_reviewed(self, manifest):
+        return self.request("duplicate", manifest)
 
     def rename(self, plan_id: str, name: str, expected_name: str
                ) -> dict[str, Any]:
