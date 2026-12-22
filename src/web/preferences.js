@@ -570,19 +570,20 @@ const preferences = (() => {
     if (api.list_auto_rule_drafts && api.save_auto_rule_draft) {
       const library = element("details");
       library.append(element("summary", "独立规则草稿（不会运行）"),
-        element("p", "将当前编辑内容另存为本机草稿，不替换运行中的规则。"));
+        element("p", "将当前编辑内容另存为本机草稿，不替换运行中的规则。优先级数字越小越优先；上移或下移会立即保存草稿顺序。"));
       const draftName = field(library, "独立草稿名称", element("input"));
       draftName.type = "text";
       draftName.maxLength = 64;
-      const drafts = element("ul");
+      const drafts = element("ol");
       drafts.setAttribute("aria-label", "已保存的独立规则草稿");
       const simulation = element("section");
       simulation.setAttribute("role", "status");
-      function renderDrafts(book) {
+      function renderDrafts(book, movedId, direction) {
         simulation.replaceChildren();
-        drafts.replaceChildren(...book.rules.map(rule => {
+        let refocus;
+        drafts.replaceChildren(...book.rules.map((rule, index) => {
           const targetName = plans.find(plan => plan.id === rule.target)?.name || "目标待核对";
-          const item = element("li", rule.name + " · " + targetName + " · " + rule.matches.length + " 个匹配项");
+          const item = element("li", "优先级 " + rule.order + " · " + rule.name + " · " + targetName + " · " + rule.matches.length + " 个匹配项");
           const load = button("载入编辑", () => {
             if (dirty && !confirm("用这份草稿替换尚未保存的编辑内容？当前运行的规则不会改变。")) return;
             enabled.checked = false;
@@ -601,8 +602,27 @@ const preferences = (() => {
             item.append(element("span", " · 含完整路径，当前编辑器不支持，未改写。"));
           }
           item.append(load);
+          if (api.move_auto_rule_draft && book.revision) {
+            function move(action, label, disabled) {
+              const control = button(label, () => work(async () => {
+                simulation.replaceChildren();
+                const updated = await api.move_auto_rule_draft(rule.id, action, book.revision);
+                renderDrafts(updated, rule.id, action);
+                const rank = updated.rules.find(candidate => candidate.id === rule.id).order;
+                return "已将「" + rule.name + "」移到优先级 " + rank + "，运行中的规则未改变。";
+              }));
+              control.setAttribute("aria-label", label + " " + rule.name);
+              control.disabled = disabled;
+              return control;
+            }
+            const up = move("up", "上移", index === 0);
+            const down = move("down", "下移", index === book.rules.length - 1);
+            item.append(up, down);
+            if (rule.id === movedId) refocus = direction === "up" && !up.disabled || down.disabled ? up : down;
+          }
           return item;
         }));
+        if (refocus) requestAnimationFrame(() => { if (refocus.isConnected) refocus.focus(); });
       }
       library.append(button("另存为独立草稿", () => work(async () => {
         renderDrafts(await api.save_auto_rule_draft(draftName.value, current()));

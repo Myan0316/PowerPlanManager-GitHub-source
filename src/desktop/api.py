@@ -376,11 +376,28 @@ class PlanApi:
         return {**result, "simulated_enable": not rule.enabled, "paused": runtime["paused"]}
 
     def list_auto_rule_drafts(self):
-        from core.rule_book import DraftRuleStore, to_object
+        from core.rule_book import DraftRuleStore, draft_book_view
         from core.paths import data_directory
 
-        _, book = DraftRuleStore(data_directory() / "auto-rule-drafts.json").read()
-        return to_object(book)
+        raw, book = DraftRuleStore(data_directory() / "auto-rule-drafts.json").read()
+        return draft_book_view(raw, book)
+
+    def move_auto_rule_draft(self, rule_id, direction, expected_revision):
+        """Persist one adjacent priority change only for the displayed snapshot."""
+        from core.rule_book import DraftRuleStore, draft_book_view, move_draft
+        from core.paths import data_directory
+
+        if (type(expected_revision) is not str or len(expected_revision) != 64
+                or any(char not in "0123456789abcdef" for char in expected_revision)):
+            raise ValueError("缺少有效的草稿版本，请重新查看已存草稿。")
+        with self._exclusive():
+            store = DraftRuleStore(data_directory() / "auto-rule-drafts.json")
+            raw, book = store.read()
+            if draft_book_view(raw, book)["revision"] != expected_revision:
+                raise ValueError("草稿列表已变化，请重新查看后再调整顺序。")
+            updated = move_draft(book, rule_id, direction)
+            raw, stored = store.save(updated, expected=raw)
+            return draft_book_view(raw, stored)
 
     def preview_saved_auto_rule_drafts(self, hypothetical):
         """Model a separate new round with all saved drafts hypothetically enabled."""
@@ -407,7 +424,7 @@ class PlanApi:
 
     def save_auto_rule_draft(self, name, draft):
         """Append a disabled, independent draft; never update live AutoSwitch state."""
-        from core.rule_book import DraftRuleStore, MAX_RULES, migrate_legacy, parse_book, to_object
+        from core.rule_book import DraftRuleStore, MAX_RULES, draft_book_view, migrate_legacy, parse_book, to_object
         from core.paths import data_directory
 
         if type(name) is not str:
@@ -418,10 +435,15 @@ class PlanApi:
             saved = to_object(book)
             if any(row["name"].casefold() == name.strip().casefold() for row in saved["rules"]):
                 raise ValueError("已有同名的规则草稿，请使用另一个名称。")
-            used = {row["order"] for row in saved["rules"]}
-            order = next((i for i in range(1, MAX_RULES + 1) if i not in used), None)
-            if order is None:
+            if len(saved["rules"]) >= MAX_RULES:
                 raise ValueError("规则草稿数量已达上限。")
+            order = max((row["order"] for row in saved["rules"]), default=0) + 1
+            if order > MAX_RULES:
+                # A legacy sparse rank list can use up the last numeric slot.
+                # Compact it without changing relative priority before appending.
+                for rank, item in enumerate(saved["rules"], 1):
+                    item["order"] = rank
+                order = len(saved["rules"]) + 1
             candidate = app_settings.validate_autoswitch(draft)
             if not candidate["Processes"] or not candidate["TargetPlan"]:
                 raise ValueError("另存前请填写应用及目标计划。")
@@ -434,8 +456,8 @@ class PlanApi:
             elif saved["interval_seconds"] != copy["interval_seconds"]:
                 raise ValueError(f"独立草稿共用 {saved['interval_seconds']} 秒扫描间隔，请在另存前核对。")
             saved["rules"].append(row)
-            _, stored = store.save(parse_book(saved), expected=seen)
-            return to_object(stored)
+            raw, stored = store.save(parse_book(saved), expected=seen)
+            return draft_book_view(raw, stored)
 
     def behavior(self):
         result = {"settings": self._settings, "status": self._switcher.status()}

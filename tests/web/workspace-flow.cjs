@@ -29,7 +29,7 @@ function fixture() {
       Restore: "previous", RestorePlan: null, CooldownSeconds: 8, IntervalSeconds: 4}},
     copies: {}, writes: [], scans: [], samples: 0, pauses: 0, controls: [], reads: [],
     active: 1, overview: "ready", history: [], mark: false, previewDelay: 0,
-    rules: [], ruleDrafts: [], draftSimulations: [], snapshots: Array.from({length: 26}, (_, i) => ({
+    rules: [], ruleDrafts: [], draftSimulations: [], draftMoves: [], draftRevision: 0, snapshots: Array.from({length: 26}, (_, i) => ({
       Name: ["关闭显示器时间", "睡眠时间", "最大处理器状态"][i] || "设置选项 " + (i + 1),
       GroupName: ["显示", "睡眠", "处理器"][i] || "其他设置", GroupId: key(15 + Math.min(i, 3)),
       SettingId: key(100 + i), AcValue: 20, DcValue: 10, Min: 0, Max: 100,
@@ -151,13 +151,23 @@ function fixture() {
         restore_basis:draft.Restore,cooldown_seconds:draft.CooldownSeconds,
         states:[{matched_names:matched}],simulated_enable:!draft.Enabled};
     },
-    list_auto_rule_drafts:async()=>({interval_seconds:4,rules:copy(test.ruleDrafts)}),
+    list_auto_rule_drafts:async()=>({interval_seconds:4,rules:copy(test.ruleDrafts),revision:String(test.draftRevision)}),
     save_auto_rule_draft:async(name,draft)=>{
       test.ruleDrafts.push({id:key(201+test.ruleDrafts.length),order:1+test.ruleDrafts.length,
         name,target:draft.TargetPlan,enabled:false,
         restore:draft.Restore,restore_plan:draft.RestorePlan,cooldown:draft.CooldownSeconds,
         matches:draft.Processes.map(value=>({kind:"name",value}))});
-      return {interval_seconds:draft.IntervalSeconds,rules:copy(test.ruleDrafts)};
+      return {interval_seconds:draft.IntervalSeconds,rules:copy(test.ruleDrafts),revision:String(++test.draftRevision)};
+    },
+    move_auto_rule_draft:async(id,direction,revision)=>{
+      test.draftMoves.push([id,direction,revision]);
+      if(revision!==String(test.draftRevision)) throw Error("草稿列表已变化，请重新查看后再调整顺序。");
+      const start=test.ruleDrafts.findIndex(row=>row.id===id);
+      const end=start+(direction==="up"?-1:1);
+      const from=test.ruleDrafts[start], to=test.ruleDrafts[end];
+      [from.order,to.order]=[to.order,from.order];
+      [test.ruleDrafts[start],test.ruleDrafts[end]]=[to,from];
+      return {interval_seconds:4,rules:copy(test.ruleDrafts),revision:String(++test.draftRevision)};
     },
     preview_saved_auto_rule_drafts:async hypothetical=>{
       test.draftSimulations.push(hypothetical);
@@ -589,6 +599,35 @@ function geometry(scale) {
     await settingsIdle();
     assert.equal(await settingsDialog.getByText("本次快照 · 假设开启新一轮",{exact:true}).count(),0);
     assert.deepEqual(await read("draftSimulations"),[true,true]);
+    const upBackup = settingsDialog.getByRole("button",{name:"上移 备用游戏草稿",exact:true});
+    const downBackup = settingsDialog.getByRole("button",{name:"下移 备用游戏草稿",exact:true});
+    assert.equal(await settingsDialog.getByRole("button",{name:"上移 晚间游戏",exact:true}).isDisabled(),true);
+    assert.equal(await settingsDialog.getByRole("button",{name:"下移 第三份草稿",exact:true}).isDisabled(),true);
+    const beforeMoves = await read("ruleDrafts");
+    await p.evaluate(()=>{fixture.draftRevision++;});
+    await upBackup.click();
+    await settingsIdle();
+    await settingsDialog.getByText("草稿列表已变化，请重新查看后再调整顺序。",{exact:true}).waitFor();
+    assert.deepEqual(await read("ruleDrafts"),beforeMoves);
+    await settingsDialog.getByRole("button",{name:"查看已存草稿"}).click();
+    await settingsIdle();
+    await settingsDialog.getByRole("button",{name:"假设启用全部草稿并预演"}).click();
+    await settingsIdle();
+    await settingsDialog.getByText(/优先采用「晚间游戏」/).waitFor();
+    await upBackup.click();
+    await settingsIdle();
+    await settingsDialog.getByText(/已将「备用游戏草稿」移到优先级 1/).waitFor();
+    assert.equal(await upBackup.isDisabled(),true);
+    assert.equal(await settingsDialog.getByText("本次快照 · 假设开启新一轮",{exact:true}).count(),0);
+    await settingsDialog.getByRole("button",{name:"假设启用全部草稿并预演"}).click();
+    await settingsIdle();
+    await settingsDialog.getByText(/优先采用「备用游戏草稿」/).waitFor();
+    await downBackup.click();
+    await settingsIdle();
+    await settingsDialog.getByText(/已将「备用游戏草稿」移到优先级 2/).waitFor();
+    assert.deepEqual(await read("ruleDrafts"),beforeMoves);
+    assert.deepEqual(await read("writes"),beforeTrial);
+    assert.deepEqual(await read("rules"),[]);
     dismissNext.add(p);
     await settingsDialog.getByRole("button",{name:"载入编辑 晚间游戏"}).click();
     assert.equal(await settingsDialog.getByRole("textbox",{name:"独立草稿名称"}).inputValue(),"");
@@ -634,7 +673,7 @@ function geometry(scale) {
     await click("#control-rule");
     await idle();
     assert.equal((await read("controls")).at(-1)[0],"resume");
-    report.checks.push("one-shot matching, disabled draft save, hypothetical ranked preview and guarded load, rule choices and resume");
+    report.checks.push("one-shot matching, disabled draft save, editable draft priority, hypothetical ranked preview and guarded load, rule choices and resume");
     await p.evaluate(()=>{fixture.partial=true;});
     await preview("performance");
     await click("#apply-preview");

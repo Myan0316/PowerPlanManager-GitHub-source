@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import support
-from core.rule_book import DraftRuleStore, _writer_lock, migrate_legacy, parse_book, to_object
+from core.rule_book import DraftRuleStore, _writer_lock, migrate_legacy, move_draft, parse_book, to_object
 
 
 ID = "4dddaf3f-8031-496f-bca5-d257c66efc60"
@@ -34,6 +34,20 @@ class RuleBookTests(unittest.TestCase):
             "restore": "plan", "restore_plan": support.PLAN_A, "cooldown": 13})
         self.assertEqual(parse_book(restored), self.book)
         self.assertEqual(self.legacy["Processes"], ["Game.exe"])
+
+    def test_move_swaps_sparse_adjacent_ranks_and_rejects_enabled_books(self):
+        original = to_object(self.book)
+        other = "ca10e75a-5df5-4d6d-aafe-e0d22f003290"
+        first = {**original["rules"][0], "order": 3, "enabled": False}
+        second = {**first, "id": other, "name": "第二份", "order": 11}
+        original["rules"] = [second, first]
+        before = parse_book(original)
+        after = move_draft(before, other, "up")
+        self.assertEqual(to_object(after)["rules"], [{**second, "order": 3}, {**first, "order": 11}])
+        self.assertEqual(to_object(before)["rules"], [first, second])
+        original["rules"][0]["enabled"] = True
+        with self.assertRaisesRegex(ValueError, "全部停用"):
+            move_draft(parse_book(original), other, "up")
 
     def test_rejects_unknown_flags_duplicates_and_unsupported_versions(self):
         real = to_object(self.book)

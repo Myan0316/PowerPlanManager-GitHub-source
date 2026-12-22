@@ -105,6 +105,58 @@ class PlanApiTests(unittest.TestCase):
             activate.assert_not_called()
             save.assert_not_called()
 
+    def test_move_rule_priority_keeps_disabled_contents_and_rejects_stale_or_invalid_moves(self):
+        game = {"Enabled": True, "Processes": ["game.exe"], "TargetPlan": es.PLAN_B,
+                "Restore": "plan", "RestorePlan": es.PLAN_C, "CooldownSeconds": 13}
+        render = {"Enabled": False, "Processes": ["render.exe"], "TargetPlan": es.PLAN_C}
+        first = self.api.save_auto_rule_draft("游戏", game)
+        before = self.api.save_auto_rule_draft("渲染", render)
+        high, low = before["rules"]
+        active_before = self.api._settings["AutoSwitch"].copy()
+        book = Path(self.temp.name) / "PowerPlanManager" / "auto-rule-drafts.json"
+        raw = book.read_bytes()
+        with patch.object(api_module.power_plans, "activate") as activate, \
+                patch.object(api_module.app_settings, "save_settings") as save, \
+                patch.object(self.api._switcher, "status") as live:
+            for ident, direction, revision in ((low["id"], "up", first["revision"]),
+                                               (low["id"], "up", None), (low["id"], "up", "x" * 64),
+                                               (low["id"], {}, before["revision"]),
+                                               (high["id"], "up", before["revision"]),
+                                               (low["id"], "down", before["revision"]),
+                                               (es.PLAN_A, "up", before["revision"])):
+                with self.subTest(ident=ident, direction=direction, revision=revision), self.assertRaises(ValueError):
+                    self.api.move_auto_rule_draft(ident, direction, revision)
+                self.assertEqual(book.read_bytes(), raw)
+            moved = self.api.move_auto_rule_draft(low["id"], "up", before["revision"])
+            self.assertEqual(moved["rules"], [{**low, "order": 1}, {**high, "order": 2}])
+            self.assertNotEqual(moved["revision"], before["revision"])
+            self.assertEqual(self.api.list_auto_rule_drafts(), moved)
+            with self.assertRaisesRegex(ValueError, "列表已变化"):
+                self.api.move_auto_rule_draft(low["id"], "down", before["revision"])
+            self.assertEqual(self.api.list_auto_rule_drafts(), moved)
+            restored = self.api.move_auto_rule_draft(low["id"], "down", moved["revision"])
+            self.assertEqual(restored["rules"], before["rules"])
+            live.assert_not_called()
+            activate.assert_not_called()
+            save.assert_not_called()
+        self.assertFalse(any(rule["enabled"] for rule in moved["rules"]))
+        self.assertEqual(self.api._settings["AutoSwitch"], active_before)
+
+    def test_saving_appends_after_sparse_priorities_even_at_last_numeric_slot(self):
+        from core.rule_book import DraftRuleStore, MAX_RULES, parse_book, to_object
+
+        draft = {"Enabled": False, "Processes": ["game.exe"], "TargetPlan": es.PLAN_B}
+        self.api.save_auto_rule_draft("第一份", draft)
+        self.api.save_auto_rule_draft("第二份", draft)
+        store = DraftRuleStore(Path(self.temp.name) / "PowerPlanManager" / "auto-rule-drafts.json")
+        previous, book = store.read()
+        sparse = to_object(book)
+        sparse["rules"][0]["order"], sparse["rules"][1]["order"] = 4, MAX_RULES
+        store.save(parse_book(sparse), expected=previous)
+        appended = self.api.save_auto_rule_draft("新增草稿", draft)
+        self.assertEqual([(row["order"], row["name"]) for row in appended["rules"]],
+                         [(1, "第一份"), (2, "第二份"), (3, "新增草稿")])
+
     def test_saved_drafts_preview_is_explicit_sorted_and_does_not_touch_live_rule(self):
         game = {"Enabled": True, "Processes": ["game.exe"], "TargetPlan": es.PLAN_B,
                 "Restore": "plan", "RestorePlan": es.PLAN_C, "CooldownSeconds": 13}

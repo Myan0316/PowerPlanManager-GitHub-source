@@ -1,7 +1,8 @@
 """Versioned rule drafts. Loading/migrating this document never enables automation."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from contextlib import contextmanager
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -91,6 +92,30 @@ def to_object(book):
                      else {"kind": "name", "value": match.name} for match in row.matches],
          "target": row.target, "restore": row.restore, "restore_plan": row.restore_plan,
          "cooldown": row.cooldown} for row in book.rules]}
+
+
+def draft_book_view(raw, book):
+    """An opaque revision for edits, based on the exact document just read."""
+    return {**to_object(book), "revision": None if raw is None else sha256(raw).hexdigest()}
+
+
+def move_draft(book, rule_id, direction):
+    """Swap adjacent ranks without changing either draft's meaning."""
+    if type(direction) is not str or direction not in ("up", "down"):
+        raise ValueError("只支持将草稿上移或下移一位。")
+    rule_id = _guid(rule_id, "规则")
+    if any(rule.enabled for rule in book.rules):
+        raise ValueError("只能调整全部停用的规则草稿。")
+    ordered = sorted(book.rules, key=lambda rule: rule.order)
+    index = next((i for i, rule in enumerate(ordered) if rule.id == rule_id), None)
+    if index is None:
+        raise ValueError("找不到这份规则草稿，请重新查看。")
+    neighbor = index + (-1 if direction == "up" else 1)
+    if not 0 <= neighbor < len(ordered):
+        raise ValueError("草稿已在列表边界，不能再移动。")
+    selected, adjacent = ordered[index], ordered[neighbor]
+    ordered[index], ordered[neighbor] = replace(adjacent, order=selected.order), replace(selected, order=adjacent.order)
+    return RuleBook(book.interval_seconds, tuple(ordered))
 
 
 def migrate_legacy(legacy, identifier):
