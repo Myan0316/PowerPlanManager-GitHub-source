@@ -4,6 +4,7 @@ This is a diagnostic, never a replacement for desktop_acceptance.py.
 """
 import argparse
 import hashlib
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -135,6 +136,29 @@ def probe_snap(ui):
     ui.window.set_focus()
 
 
+def open_settings_for_probe(ui, environment, draft_close):
+    """Use only the isolated profile's general settings; do not touch plans or rules."""
+    ui.click("常规")
+    control = ui.control("关闭窗口时", "ComboBox")
+    if draft_close:
+        choice = "收入托盘" if draft_close == "tray" else "退出程序"
+        if control.selected_text() != choice:
+            ui.select("关闭窗口时", choice)
+            desktop.wait_for(lambda: ui.text_present("已保存。"), "saved close action", child=ui.child)
+    path = Path(environment["LOCALAPPDATA"]) / "PowerPlanManager" / "settings.json"
+    if path.is_file():
+        config = json.loads(path.read_text(encoding="utf-8"))
+        if (config["AutoSwitch"]["Enabled"] is not False or
+                (draft_close and config["CloseAction"] != draft_close)):
+            raise native.Blocked("The disposable profile did not retain the verified close-only configuration.")
+    elif draft_close == "tray":
+        raise native.Blocked("Tray close action was not saved to the disposable profile.")
+    ui.control("完成", "Button")
+    ui.record["settings_opened_from_tray"] = True
+    ui.click("完成")
+    ui.control("高级设置", "Button")
+
+
 def observe(archive, expected, output, draft_close, capture_home=False, check_snap=False):
     report = {"diagnostic_only": True, "acceptance_pass": False, "status": "BLOCKED",
               "draft_close": draft_close}
@@ -159,8 +183,8 @@ def observe(archive, expected, output, draft_close, capture_home=False, check_sn
         if build["version"] != VERSION:
             raise native.Blocked("Use the probe for the same product version.")
         before = native.power_state()
-        child = native.Child(win, None, user, [str(exe)],
-                             native.isolated_environment(run / "profile"), run, inherit_token=True)
+        environment = native.isolated_environment(run / "profile")
+        child = native.Child(win, None, user, [str(exe)], environment, run, inherit_token=True)
         report["instance"] = child.record
         ui = desktop.DesktopUI(win, child, exe, TITLE, report, run)
         ui.ready()
@@ -178,23 +202,12 @@ def observe(archive, expected, output, draft_close, capture_home=False, check_sn
         desktop.wait_for(lambda: win.user.IsWindowVisible(ui.hwnd)
                          and all(w.element_info.handle == ui.hwnd for w in ui.owned_windows()),
                          "main window restored without a tray popup", child=child)
-        ui.control("保存设置", "Button")
-        report["settings_opened_from_tray"] = True
+        open_settings_for_probe(ui, environment, draft_close)
         if draft_close:
-            # Only change the isolated profile. Never select a plan or save an edit.
-            ui.select("点击主窗口关闭按钮时", "最小化到系统托盘" if draft_close == "tray" else "直接退出程序")
-            ui.checkbox("启用进程自动切换", False)
-            ui.set_text("触发进程名（用逗号分隔）", "ppm_probe_disabled.exe")
-            ui.click("保存设置")
-            desktop.wait_for(lambda: ui.text_present("设置已保存。"), "saved preferences", child=child)
-            ui.close_panel()
-            ui.control("高级设置", "Button")
             ui.exercise_workspace_tools()
             ui.exercise_close({"close": draft_close}, 1)
             start = ui.exit_started
         else:
-            ui.close_panel()
-            ui.control("高级设置", "Button")
             start = time.monotonic()
             ui.close_request()
             if child.wait(10) != 0 or not child.clean_naturally(start):

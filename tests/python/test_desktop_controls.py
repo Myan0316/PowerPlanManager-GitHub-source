@@ -9,6 +9,7 @@ from unittest.mock import Mock, call, patch
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "windows"), *sys.path]):
     import desktop_acceptance as desktop
     import distribution_acceptance as distribution
+    import packaged_tray_probe as probe
 
 
 class DistributionHostTests(unittest.TestCase):
@@ -30,6 +31,36 @@ class DistributionHostTests(unittest.TestCase):
             command = run.call_args.args[0]
             self.assertEqual(command[:-1], [str(path.resolve()), "-NoProfile", "-NonInteractive", "-STA", "-File"])
             self.assertEqual(Path(command[-1]).read_text(encoding="utf-8-sig"), "Write-Output ok")
+
+
+class PackagedTrayProbeTests(unittest.TestCase):
+    def test_read_only_probe_uses_current_general_controls_and_writes_no_rule(self):
+        for draft_close in (None, "exit", "tray"):
+            with self.subTest(draft_close=draft_close), tempfile.TemporaryDirectory() as folder:
+                ui = Mock(child=None, record={})
+                ui.control.return_value.selected_text.return_value = "退出程序"
+                config = Path(folder) / "PowerPlanManager" / "settings.json"
+                if draft_close == "tray":
+                    config.parent.mkdir()
+                    config.write_text('{"AutoSwitch":{"Enabled":false},"CloseAction":"tray"}', encoding="utf-8")
+                probe.open_settings_for_probe(ui, {"LOCALAPPDATA": folder}, draft_close)
+                self.assertEqual(ui.click.mock_calls, [call("常规"), call("完成")])
+                if draft_close == "tray":
+                    ui.select.assert_called_once_with("关闭窗口时", "收入托盘")
+                else:
+                    ui.select.assert_not_called()
+                ui.checkbox.assert_not_called()
+                ui.set_text.assert_not_called()
+                self.assertTrue(ui.record["settings_opened_from_tray"])
+
+    def test_diagnostic_blocks_if_requested_tray_setting_is_not_saved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ui = Mock(child=None, record={})
+            ui.control.return_value.selected_text.return_value = "收入托盘"
+            with self.assertRaisesRegex(desktop.native.Blocked, "not saved"):
+                probe.open_settings_for_probe(ui, {"LOCALAPPDATA": folder}, "tray")
+            self.assertFalse(ui.record)
+            ui.select.assert_not_called()
 
 
 class DesktopControlTests(unittest.TestCase):
