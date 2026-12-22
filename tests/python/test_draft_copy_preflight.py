@@ -1,0 +1,94 @@
+from threading import Event, Thread
+import unittest
+from unittest.mock import Mock
+
+from core.draft_copy_review import CopyReviewError, MAX_REVIEW_AGE_MS
+from desktop.draft_copy_preflight import CopyPreflight
+from test_draft_copy_review import BASE, MAXIMUM, evidence, raw
+
+
+class CopyPreflightTests(unittest.TestCase):
+    def setUp(self):
+        self.proposal = raw((MAXIMUM, "%", 90))
+        self.clock = Mock(return_value=502)
+        self.observe = Mock(return_value=evidence())
+        self.review = CopyPreflight(observe=self.observe, clock=self.clock)
+
+    def test_public_result_has_no_internal_snapshot_and_recheck_reads_again(self):
+        result = self.review.preview(self.proposal, "待建副本")
+        self.assertEqual(set(result), {"status", "review_id", "base_name", "base_id", "copy_name",
+                                       "supply", "changes"})
+        self.assertEqual(result["status"], "review_only")
+        self.assertEqual(result["changes"], [{"name": "最大处理器状态", "before": 100, "after": 90, "unit": "%"}])
+        self.observe.assert_called_once_with(BASE)
+        self.observe.return_value = evidence(600)
+        self.clock.return_value = 601
+        self.assertEqual(self.review.recheck(result["review_id"]).target_name, "待建副本")
+        self.assertEqual(self.observe.call_count, 2)
+
+    def test_drift_disposes_ticket_and_does_not_fall_back_to_obsolete_evidence(self):
+        result = self.review.preview(self.proposal, "待建副本")
+        self.observe.return_value = evidence(600)
+        self.observe.return_value.snapshot["Settings"][-1]["AcValue"] = 129
+        self.clock.return_value = 601
+        with self.assertRaisesRegex(CopyReviewError, "已变化"):
+            self.review.recheck(result["review_id"])
+        self.observe.return_value = evidence(600)
+        with self.assertRaisesRegex(CopyReviewError, "不再有效"):
+            self.review.recheck(result["review_id"])
+        self.assertEqual(self.observe.call_count, 2)
+
+    def test_unknown_replaced_and_expired_ticket_cannot_use_native_reader(self):
+        first = self.review.preview(self.proposal, "待建副本")["review_id"]
+        second = self.review.preview(self.proposal, "下一副本")["review_id"]
+        for invalid in (None, {"confirmed": True}, "f" * 32, first):
+            with self.subTest(invalid=invalid), self.assertRaises(CopyReviewError):
+                self.review.recheck(invalid)
+        self.clock.return_value = 501 + MAX_REVIEW_AGE_MS
+        with self.assertRaisesRegex(CopyReviewError, "过期"):
+            self.review.recheck(second)
+        self.assertEqual(self.observe.call_count, 2)
+
+    def test_invalid_new_draft_does_not_silently_reuse_previous_review(self):
+        old = self.review.preview(self.proposal, "待建副本")["review_id"]
+        with self.assertRaises(CopyReviewError):
+            self.review.preview(raw((MAXIMUM, "%", 80), confirmed=True), "下一副本")
+        self.observe.assert_called_once_with(BASE)
+        with self.assertRaises(CopyReviewError):
+            self.review.recheck(old)
+
+    def test_in_flight_preview_cannot_overwrite_later_review(self):
+        first_read, unblock = Event(), Event()
+        old_error = []
+
+        def observe(_base):
+            if not first_read.is_set():
+                first_read.set()
+                if not unblock.wait(3):
+                    raise RuntimeError("test barrier")
+            return evidence()
+
+        subject = CopyPreflight(observe=observe, clock=self.clock)
+
+        def old():
+            try:
+                subject.preview(self.proposal, "第一副本")
+            except CopyReviewError as exc:
+                old_error.append(str(exc))
+
+        worker = Thread(target=old)
+        worker.start()
+        try:
+            self.assertTrue(first_read.wait(3))
+            second = subject.preview(self.proposal, "下一副本")
+        finally:
+            unblock.set()
+            worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(len(old_error), 1)
+        self.assertIn("已变化", old_error[0])
+        self.assertEqual(second["copy_name"], "下一副本")
+
+
+if __name__ == "__main__":
+    unittest.main()

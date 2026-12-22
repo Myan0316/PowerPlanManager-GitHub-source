@@ -1,0 +1,65 @@
+"""Hold one short-lived local copy review. A ticket does not authorize writes."""
+
+from secrets import token_hex
+from threading import Lock
+
+from core.draft_copy_review import MAX_REVIEW_AGE_MS, CopyReviewError, prepare_copy_review, verify_copy_review
+from core.preset_draft import parse_draft
+from core.validation import validate_plan_name
+from desktop.draft_copy_evidence import capture, monotonic_ms
+
+
+class CopyPreflight:
+    def __init__(self, *, observe=capture, clock=monotonic_ms):
+        self._observe = observe
+        self._clock = clock
+        self._lock = Lock()
+        self._ticket = None
+        self._review = None
+        self._revision = 0
+
+    def preview(self, raw, name):
+        with self._lock:
+            self._revision += 1
+            revision = self._revision
+            self._ticket = self._review = None
+        try:
+            base_id, _, _ = parse_draft(raw)
+            name = validate_plan_name(name)
+        except ValueError as exc:
+            raise CopyReviewError(str(exc)) from None
+        review = prepare_copy_review(raw, name, self._observe(base_id), now_ms=self._clock())
+        with self._lock:
+            if self._revision != revision:
+                raise CopyReviewError("草案已变化，请重新核对。")
+            token = token_hex(16)
+            self._ticket, self._review = token, review
+        return {
+            "status": "review_only", "review_id": token,
+            "base_name": review.base_name, "base_id": review.base_id,
+            "copy_name": review.target_name, "supply": review.supply,
+            "changes": [{"name": row.name, "before": row.before, "after": row.after, "unit": row.unit}
+                        for row in review.changes],
+        }
+
+    def _current(self, token):
+        if type(token) is not str or len(token) != 32 or token != self._ticket or self._review is None:
+            raise CopyReviewError("草案预览已被替代或不再有效，请重新预览。")
+        if not 0 <= self._clock() - self._review.observed_at_ms <= MAX_REVIEW_AGE_MS:
+            self._ticket = self._review = None
+            raise CopyReviewError("草案预览已过期，请重新预览。")
+        return self._review
+
+    def recheck(self, token):
+        """Internal only: prove the same review is still current after a fresh read."""
+        with self._lock:
+            review = self._current(token)
+        try:
+            verify_copy_review(review, self._observe(review.base_id), now_ms=self._clock())
+        except CopyReviewError:
+            with self._lock:
+                if token == self._ticket:
+                    self._ticket = self._review = None
+            raise
+        with self._lock:
+            return self._current(token)

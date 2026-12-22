@@ -30,7 +30,7 @@ fs.mkdirSync(out,{recursive:true});
       const hidden=new Set(settings.map(s=>s.GroupId+'/'+s.SettingId));
       const firstKey=settings[0].GroupId+'/'+settings[0].SettingId;
       const preferences={CloseAction:'exit',StartInTray:false,ExternalReadOnly:false};
-      window.testState={fail:true,saves:[],preferenceWrites:[],previewReads:[],draftReads:[],reportSaves:[],visibilityWrites,
+      window.testState={fail:true,saves:[],preferenceWrites:[],previewReads:[],draftReads:[],copyPreflightReads:[],reportSaves:[],visibilityWrites,
         explanation:{state:'cooling',basis:'all_matches_exited',restore:'recheck_after_cooldown',remaining_seconds:3}};
       window.pywebview={api:{list_plans:async()=>plans,system_accent:async()=>'#16805d',mark_draft:()=>{},
         home_status:async()=>({status:{enabled:false,matchedProcesses:window.testState.matchedProcesses || []},unknown:false,
@@ -48,6 +48,13 @@ fs.mkdirSync(out,{recursive:true});
             allowed_values:{kind:'enum',choices:[{value:0,label:'禁用'},{value:1,label:'启用'}]}},
           {value_status:'unverified',name:'不可核对的参数'}
         ]}),
+        review_draft_copy_locally:async (raw,name)=>{
+          const input=JSON.parse(raw);
+          window.testState.copyPreflightReads.push([input,name]);
+          if (name==='目标已存在') throw Error('目标副本名称已被使用');
+          return {status:'review_only',base_name:'当前基底',copy_name:name,
+            changes:[{name:'最大处理器状态',before:80,after:input.changes[0].value,unit:'%'}]};
+        },
         preview_pasted_draft:async raw=>{
           const input=JSON.parse(raw);
           window.testState.draftReads.push(input);
@@ -396,6 +403,19 @@ fs.mkdirSync(out,{recursive:true});
     const localRequest=await page.evaluate(()=>window.testState.draftReads.at(-1));
     assert.equal(localRequest.supply,'dc');
     assert.deepEqual(localRequest.changes.map(row=>[row.value,row.unit]),[[75,'%']]);
+    const copyReview=page.locator('.draft-assistant-result').getByText('核对副本条件',{exact:true});
+    await copyReview.click();
+    const copyName=page.getByRole('textbox',{name:'拟用的副本名称'});
+    const reviewOnly=page.getByRole('button',{name:'只核对，不创建'});
+    assert.equal(await reviewOnly.isDisabled(),true);
+    await copyName.fill('目标已存在');
+    await reviewOnly.click();
+    await page.getByText('目标副本名称已被使用',{exact:true}).waitFor();
+    await copyName.fill('安静编译');
+    await reviewOnly.click();
+    await page.getByText(/拟用名称「安静编译」。尚未创建副本/).waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.testState.copyPreflightReads.at(-1)), [localRequest,'安静编译']);
+
     await page.getByRole('combobox',{name:'供电方式'}).selectOption('ac');
     assert.equal(await localValue.inputValue(),'');
     assert.equal(await checkDraft.isDisabled(),true);

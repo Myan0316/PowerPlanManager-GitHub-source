@@ -16,6 +16,7 @@ from core.switch_explanation import TimelineReportPreview, explain, possible_pla
 from core.version import VERSION
 from desktop.authorization import ParameterGrant
 from desktop.autoswitch import AutoSwitcher
+from desktop.draft_copy_preflight import CopyPreflight
 from desktop.operations import SYSTEM32, execute
 from desktop import login, recovery
 
@@ -42,6 +43,7 @@ class PlanApi:
         self._timeline_report = TimelineReportPreview()
         self._draft_summary = []
         self._draft_revision = -1
+        self._copy_preflight = CopyPreflight()
         self._allow_background = False
         self._desktop_visible = True
         self._monitor = None
@@ -201,6 +203,11 @@ class PlanApi:
         from core.validation import resolve_guid
 
         return ReadOnlyQueries().list_power_settings(resolve_guid(plan_id))
+
+    def review_draft_copy_locally(self, payload, copy_name):
+        # This endpoint discloses only an on-screen review. There is no
+        # renderer, CLI or MCP operation that can use its ticket to write.
+        return self._copy_preflight.preview(payload, copy_name)
 
     def preview_pasted_draft(self, payload):
         from core.preset_draft import preview_draft

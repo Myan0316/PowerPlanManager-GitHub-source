@@ -224,6 +224,36 @@ function describeDraftResult(output, result) {
   return list;
 }
 
+function appendCopyPreflight(output, raw) {
+  if (!api.review_draft_copy_locally) return;
+  const details = element("details");
+  details.append(element("summary", "核对副本条件"));
+  const name = field(details, "拟用的副本名称", element("input"));
+  name.type = "text";
+  name.maxLength = 128;
+  const answer = element("section");
+  answer.setAttribute("aria-live", "polite");
+  const check = actionButton("只核对，不创建", async () => {
+    answer.replaceChildren();
+    const result = await api.review_draft_copy_locally(raw, name.value);
+    if (!details.isConnected) return "";
+    answer.append(element("p", `已核对「${result.base_name}」作为基底，拟用名称「${result.copy_name}」。尚未创建副本。`));
+    const list = element("ul");
+    for (const row of result.changes) {
+      list.append(element("li", row.name + "：" + row.before + " → " + row.after + (row.unit || "")));
+    }
+    answer.append(list);
+    return "";
+  });
+  name.oninput = () => {
+    check.disabled = !name.value.trim();
+    answer.replaceChildren();
+  };
+  check.disabled = true;
+  details.append(check, answer);
+  output.append(details);
+}
+
 function draftAdjustPanel(plan) {
   const body = openPanel("辅助定制 · 只预览草案");
   body.append(element("p", "只预览差异，不会保存或启用计划，也不会上传。"));
@@ -280,6 +310,7 @@ async function guidedDraftPanel(plan, content) {
       list.append(element("li", row.name + "：" + label(row.before) + " → " + label(row.after) + (row.unit || "")));
     }
     for (const issue of checked.issues) list.append(element("li", issue));
+    if (checked.status === "preview_only") appendCopyPreflight(output, JSON.stringify(proposal));
     return "没有创建或启用电源计划。";
   });
   function validValue(control) {
@@ -364,6 +395,7 @@ function pastedDraftPanel(plan, body) {
       list.append(item);
     }
     for (const issue of result.issues) list.append(element("li", issue));
+    if (result.status === "preview_only") appendCopyPreflight(output, submitted);
     return "没有创建或启用电源计划。";
   };
   const preview = actionButton("核对并预览", refreshPreview);

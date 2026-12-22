@@ -15,6 +15,38 @@ def check(condition, step):
         raise RuntimeError(step)
 
 
+def draft_copy_readback(active_id, metadata):
+    # Use production readers only; this path has no way to create or alter
+    # a power plan. Both observations include all settings, including hidden.
+    sys.path.insert(0, str(CLI.parent))
+    from desktop.draft_copy_preflight import CopyPreflight
+    from core.power_plans import list_plans
+    from uuid import uuid4
+
+    before = {(p["id"], p["name"], p["active"]) for p in list_plans()}
+    display = next((row for row in metadata["settings"] if row["setting_id"] ==
+                    "3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e" and row["value_status"] == "available"), None)
+    check(display is not None and display["allowed_values"]["kind"] == "range",
+          "No verified display timeout to exercise local copy preflight")
+    domain = display["allowed_values"]
+    before_value = display["ac_value"]
+    target = domain["minimum"] if before_value != domain["minimum"] else domain["minimum"] + domain["step"]
+    check(0 <= target <= domain["maximum"] and target != before_value, "No display timeout alternative")
+    raw = json.dumps({"schema_version": 1, "plan_id": active_id, "supply": "ac", "changes": [
+        {"group_id": display["group_id"], "setting_id": display["setting_id"], "value": target, "unit": "s"}
+    ]})
+    preflight = CopyPreflight()
+    proposed = preflight.preview(raw, "PPM-read-only-" + uuid4().hex)
+    reviewed = preflight.recheck(proposed["review_id"])
+    check(proposed["status"] == "review_only" and proposed["base_id"] == active_id
+          and proposed["changes"][0]["before"] == before_value
+          and proposed["changes"][0]["after"] == target and reviewed.active_id == active_id,
+          "Copy preflight did not re-read the same real Windows baseline")
+    after = {(p["id"], p["name"], p["active"]) for p in list_plans()}
+    check(before == after, "Read-only copy review changed the Windows inventory")
+    print("Windows copy preflight read-only: full baseline reverified, nothing created or enabled PASS")
+
+
 def main():
     if os.name != "nt":
         raise RuntimeError("This smoke check needs Windows.")
@@ -56,6 +88,7 @@ def main():
         check(review["plan_id"] == first["active_plan_id"] and review["status"] == selected["status"] and
               review["limitations"] and isinstance(review["conflicts"], list),
               "Read-only configuration review did not use the verified plan snapshot")
+        draft_copy_readback(first["active_plan_id"], selected)
         after = call("get_power_state")["result"]
         check(after["complete"] and first["active_plan_id"] == after["active_plan_id"],
               "Active plan differed after read-only queries")
