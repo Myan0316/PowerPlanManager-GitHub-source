@@ -32,12 +32,23 @@ fs.mkdirSync(out,{recursive:true});
         pause_hardware:async()=>{},
         operation:async(action,values)=>{
         if(action==='appearance')return {value:{Mode:'Light',Accent:'Forest'}};
-        if(action==='snapshot')return {value:{Settings:structuredClone(settings)}};
+        if(action==='snapshot')return {value:{PlanId:values.id,Settings:structuredClone(settings)}};
         if(action==='visibility')return {value:{entries:settings.map(s=>({...s,Key:s.GroupId+'/'+s.SettingId,Kind:'单项设置',Hidden:true,Attributes:1})),records:{}}};
-        if(action==='save'){
+        if(action==='saveBatch'){
           window.testState.saves.push(values);
-          if(window.testState.fail)throw Error('已取消 Windows 授权，草稿已保留');
-          const s=settings.find(s=>s.SettingId===values.setting.SettingId);s.AcValue=Number(values.ac);s.DcValue=Number(values.dc);return {value:{}};
+          const cancelled=window.testState.fail;
+          const items=values.items.map(({groupId,settingId,expected,target})=>{
+            const row=settings.find(s=>s.SettingId===settingId && s.GroupId===groupId);
+            const reply={groupId,settingId};
+            for(const [side,field] of [['ac','AcValue'],['dc','DcValue']]){
+              const before=expected[side], next=target[side] ?? before;
+              if (!cancelled) row[field]=next;
+              reply[side]={before,target:next,observed:row[field],
+                state:before===next?'unchanged':cancelled?'notAttempted':'verified'};
+            }
+            return reply;
+          });
+          return {value:{planId:values.id,requestId:values.requestId,status:cancelled?'cancelled':'verified',items}};
         }
         throw Error('Unexpected operation '+action);
       }}};
@@ -88,76 +99,94 @@ fs.mkdirSync(out,{recursive:true});
     await page.locator('#back-monitor').click();
     await page.locator('#monitor-view').waitFor({state:'hidden'});
     await page.getByRole('button',{name:'高级设置',exact:true}).click();
-    await page.waitForFunction(()=>document.querySelectorAll('.setting-choice').length===18 && !working);
+    const rows=page.locator('#setting-list .parameter-row');
+    const loadEditor=()=>page.waitForFunction(()=>document.querySelector('#setting-count').textContent==='18 项' &&
+      !document.querySelector('#setting-list').hasAttribute('aria-busy'));
+    const first=()=>rows.nth(0);
+    const second=()=>rows.nth(1);
+    const review=page.locator('#draft-review');
+    await loadEditor();
+    assert.equal(await rows.count(),10);
     for(const [width,height,name] of [[1000,700,'1000x700'],[940,620,'940x620'],[800,560,'125pct-css-equivalent'],[667,467,'150pct-css-equivalent'],[420,460,'minimum']]){
       await page.setViewportSize({width,height});
       const errors=await page.evaluate(()=>{
         const errors=[];
-        for(const item of document.querySelectorAll('.category-nav > *, .setting-list > *')){
-          const box=item.getBoundingClientRect();
-          for(const n of item.childNodes)if(n.nodeType===3 && n.textContent.trim()){
-            const range=document.createRange();range.selectNodeContents(n);const r=range.getBoundingClientRect();
-            if(r.top<box.top-1||r.bottom>box.bottom+1)errors.push(item.textContent);
-          }
+        for(const selector of ['#editor-view','#setting-list','#search','#refresh','#save-all']){
+          const box=document.querySelector(selector).getBoundingClientRect();
+          if(!box.width||!box.height||box.left<0||box.top<0||box.right>innerWidth+1||box.bottom>innerHeight+1)
+            errors.push(selector);
         }
+        const list=document.querySelector('#setting-list');
+        if(list.scrollWidth>list.clientWidth+1) errors.push('#setting-list horizontal overflow');
         return errors;
       });
-      assert.deepEqual(errors,[],name+' text overflows its control');
-      await page.locator('#save-setting').scrollIntoViewIfNeeded();
-      await page.locator('#refresh-settings').scrollIntoViewIfNeeded();
-      const refresh=await page.locator('#refresh-settings').evaluate(button=>{
-        const box=button.getBoundingClientRect(),panel=document.querySelector('#panel').getBoundingClientRect();
-        return {text:button.textContent,reachable:box.top>=0&&box.bottom<=innerHeight&&
-          box.left>=panel.left&&box.right<=panel.right};
-      });
-      assert.match(refresh.text,/刷新并核对.*保留草稿/);
-      assert.equal(refresh.reachable,true,name+' in-panel recovery control is reachable');
+      assert.deepEqual(errors,[],name);
       await page.screenshot({path:path.join(out,name+'.png')});
       report.scenarios.push({width,height,name,passed:true});
     }
     await page.setViewportSize({width:1000,height:700});
-    await page.locator('.setting-choice').nth(0).click();await page.locator('#ac-field input').fill('11');
-    await page.locator('.setting-choice').nth(1).click();await page.locator('#dc-field input').fill('22');
-    assert.equal(await page.evaluate(()=>draftCount),2);
-    await page.locator('#search').fill('no-such-setting');assert.equal(await page.locator('#save-setting').isDisabled(),true);
-    await page.locator('#search').fill('');await page.locator('.setting-choice').nth(1).click();
-    await page.locator('#visibility').click();await page.waitForFunction(()=>document.querySelectorAll('#vis-list button').length===18&&!working);
-    await page.screenshot({path:path.join(out,'visibility.png')});await page.locator('#close-panel').click();
-    assert.equal(await page.locator('#dc-field input').inputValue(),'22');assert.equal(await page.evaluate(()=>draftCount),2);
-    page.on('dialog',d=>d.accept());await page.locator('#save-setting').click();
-    await page.waitForFunction(()=>!working&&document.querySelector('#panel-message').textContent.includes('已取消'));
-    assert.equal(await page.evaluate(()=>draftCount),2);
-    await page.evaluate(()=>window.testState.fail=false);await page.locator('#save-setting').click();
-    await page.waitForFunction(()=>!working&&draftCount===1);
-    const save=await page.evaluate(()=>window.testState.saves.at(-1));assert.equal(save.ac,'10');assert.equal(save.dc,'22');
-    await page.locator('#search').focus();await page.keyboard.press('Tab');assert.equal(await page.evaluate(()=>document.activeElement.id),'hidden-settings');
-    report.checks.push('AC/DC and two drafts','empty search disables save','visibility return preserves drafts','cancelled save retains drafts','single save keeps other draft','keyboard Tab navigation');
+    await page.locator('#setting-pages').getByRole('button',{name:'下一页'}).click();
+    assert.equal(await rows.count(),8);
+    assert.ok(await rows.last().locator('[data-side=ac]').isDisabled());
+    await page.locator('#setting-pages').getByRole('button',{name:'上一页'}).click();
+    await first().locator('[data-side=ac]').fill('11');
+    await second().locator('[data-side=dc]').fill('22');
+    await page.locator('#back-editor').click();
+    await page.locator('#more-tools').click();
+    await page.locator('[data-tool=visibility]').click();
+    await page.locator('#panel').waitFor({state:'visible'});
+    await page.locator('#vis-search').fill('验证列表');
+    await page.locator('#vis-list button').first().waitFor({state:'visible'});
+    await page.locator('#close-panel').click();
+    await page.locator('[data-tool=advanced]').click();
+    await loadEditor();
+    assert.equal(await first().locator('[data-side=ac]').inputValue(),'11');
+    assert.equal(await second().locator('[data-side=dc]').inputValue(),'22');
+    await page.locator('#search').fill('no-such-setting');
+    assert.equal(await rows.count(),0);
+    await page.locator('#save-all').click();
+    assert.equal(await page.locator('#draft-changes li').count(),2);
+    await page.keyboard.press('Escape');
+    await review.waitFor({state:'hidden'});
+    assert.equal(await page.evaluate(()=>window.testState.saves.length),0);
+    await page.locator('#search').fill('');
+    await second().locator('.parameter-name').click();
+    const saveOne=second().getByRole('button',{name:'仅保存此项'});
+    await saveOne.click();
+    await page.locator('#confirm-drafts').click();
+    await page.waitForFunction(()=>document.querySelector('#draft-title').textContent.includes('已取消授权'));
+    await page.locator('#cancel-drafts').click();
+    assert.equal(await first().locator('[data-side=ac]').inputValue(),'11');
+    assert.equal(await second().locator('[data-side=dc]').inputValue(),'22');
+    await page.evaluate(()=>window.testState.fail=false);
+    await saveOne.click();
+    await page.locator('#confirm-drafts').click();
+    await review.waitFor({state:'hidden'});
+    assert.equal(await first().locator('[data-side=ac]').inputValue(),'11');
+    const requests=await page.evaluate(()=>window.testState.saves);
+    assert.deepEqual(requests.map(req=>req.items.map(item=>item.target)),[[{dc:22}],[{dc:22}]]);
+    await page.locator('#search').focus();
+    await page.keyboard.press('Tab');
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'hidden-settings');
     await page.emulateMedia({forcedColors:'active'});
-    const selectedBorder = await page.locator('.category-choice[aria-pressed=true]').evaluate(el=>getComputedStyle(el).borderTopWidth);
-    assert.equal(selectedBorder,'2px');
-    await page.screenshot({path:path.join(out,'forced-colors.png')});
-    report.checks.push('forced colors selection remains outlined');
+    const selected=page.locator('#category-nav [aria-pressed=true]');
+    assert.equal(await selected.evaluate(el=>getComputedStyle(el).borderTopWidth),'2px');
     await page.emulateMedia({forcedColors:'none'});
-    await page.locator('#dc-field input').fill('23');
+    await second().locator('[data-side=dc]').fill('23');
     await page.locator('#search').fill('no-such-setting');
     await page.locator('#save-all').click();
     assert.equal(await page.locator('#draft-changes li').count(),2);
-    assert.equal(await page.locator('#discard-drafts').isVisible(),false);
-    await page.keyboard.press('Escape');
-    await page.locator('#draft-review').waitFor({state:'hidden'});
-    assert.equal(await page.evaluate(()=>draftCount),2);
-    await page.keyboard.press('Escape');
-    await page.locator('#draft-review').waitFor({state:'visible'});
-    assert.equal(await page.locator('#discard-drafts').isVisible(),true);
     for(const [width,height] of [[1000,700],[420,460]]){
       await page.setViewportSize({width,height});
-      assert.equal(await page.locator('#draft-review').evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+      assert.equal(await review.evaluate(el=>el.scrollWidth<=el.clientWidth+1),true);
       await page.screenshot({path:path.join(out,'drafts-'+width+'.png')});
     }
     await page.locator('#confirm-drafts').click();
-    await page.waitForFunction(()=>!working && !draftCount && !document.querySelector('#panel').open);
-    assert.deepEqual(await page.evaluate(()=>window.testState.saves.slice(-2).map(v=>[v.ac,v.dc])),[['11','20'],['10','23']]);
-    report.checks.push('review filtered drafts, Escape, and save all on close');
+    await review.waitFor({state:'hidden'});
+    const batch=await page.evaluate(()=>window.testState.saves.at(-1));
+    assert.deepEqual(batch.items.map(item=>item.target),[{ac:11},{dc:23}]);
+    assert.ok(await page.locator('#save-all').isDisabled());
+    report.checks.push('editor layout, pagination, read-only row, hidden-item navigation preserves drafts, filtered drafts, cancelled batch, single and batch save, forced colors and keyboard navigation');
     assert.deepEqual(report.errors,[]);report.passed=true;
   } catch(e){report.passed=false;report.failure=e.stack;process.exitCode=1;}
   finally{fs.writeFileSync(path.join(out,'results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));await browser.close();}
