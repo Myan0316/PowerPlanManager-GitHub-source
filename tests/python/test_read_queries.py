@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
-from core import read_queries
+from core import read_power_settings, read_queries
 from core.read_queries import PlanInventory, ReadOnlyQueries
 
 
@@ -30,7 +30,7 @@ class ReadQueryTests(unittest.TestCase):
     def test_capabilities_has_no_side_effects(self):
         caps = self.reader.get_capabilities()
         self.assertEqual(set(caps["queries"]), {
-            "get_capabilities", "get_power_state", "get_sensor_snapshot"})
+            "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings"})
         self.assertEqual(caps["permission"], "read_only")
         self.assertEqual(caps["external_access"], "not_enabled")
         self.inventory.assert_not_called()
@@ -61,6 +61,79 @@ class ReadQueryTests(unittest.TestCase):
                 self.assertEqual(data["status"], "partial")
                 self.assertIsNone(data["active_plan_id"])
                 self.assertFalse(data["complete"])
+
+    def settings_reader(self, rows):
+        snapshot = Mock(return_value={"PlanId": ACTIVE, "Settings": rows, "SettingsError": "",
+                                       "RawOutput": "private raw text"})
+        return (ReadOnlyQueries(read_inventory=self.inventory, read_power_settings=snapshot,
+                                clock=lambda: 10100, supported=True), snapshot)
+
+    def test_settings_redact_dynamic_names_and_preserve_verified_zero(self):
+        group, setting = next(iter(read_power_settings.CATALOG))
+        verified = {"GroupId": group, "SettingId": setting, "AcValue": 100, "DcValue": 0,
+                    "Choices": [], "Min": 0, "Max": 100, "Increment": 1, "Name": "private name"}
+        unknown = {**verified, "SettingId": INACTIVE}
+        reader, snapshot = self.settings_reader([verified, unknown])
+        data = reader.list_power_settings()
+        snapshot.assert_called_once_with(ACTIVE)
+        self.assertEqual(self.inventory.call_count, 2)
+        self.assertEqual((data["status"], data["plan_id"], data["observed_at_ms"], data["omitted_count"]),
+                         ("available", ACTIVE, 10100, 1))
+        row, = data["settings"]
+        self.assertEqual((row["ac_value"], row["dc_value"], row["unit"]), (100, 0, "%"))
+        self.assertEqual(row["allowed_values"], {"kind": "range", "minimum": 0, "maximum": 100, "step": 1})
+        self.assertFalse(row["writable"])
+        self.assertNotIn("private", json.dumps(data))
+        self.assertNotIn(INACTIVE, json.dumps(data))
+
+    def test_settings_expose_only_verified_enum_and_local_labels(self):
+        group, setting = list(read_power_settings.CATALOG)[-1]
+        base = {"GroupId": group, "SettingId": setting, "AcValue": 1, "DcValue": 0,
+                "Choices": [{"Value": 0, "Name": "external"}, {"Value": 1, "Name": "external"}]}
+        reader, snapshot = self.settings_reader([base])
+        row, = reader.list_power_settings()["settings"]
+        self.assertEqual(row["allowed_values"], {"kind": "enum", "choices":
+                         [{"value": 0, "label": "禁用"}, {"value": 1, "label": "启用"}]})
+        for choices in ([{"Value": True}, {"Value": 0}], [{"Value": 3}, {"Value": 0}], []):
+            with self.subTest(choices=choices):
+                snapshot.return_value["Settings"] = [{**base, "Choices": choices}]
+                row, = reader.list_power_settings()["settings"]
+                self.assertIsNone(row["allowed_values"])
+                self.assertIsNone(row["ac_value"])
+                self.assertFalse(row["writable"])
+
+    def test_settings_partial_metadata_stays_unverified(self):
+        one, two = list(read_power_settings.CATALOG)[:2]
+        base = {"GroupId": one[0], "SettingId": one[1], "AcValue": 100, "DcValue": 0,
+                "Choices": [], "Min": 0, "Max": 100, "Increment": 1}
+        reader, _ = self.settings_reader([base, {**base, "SettingId": two[1],
+                                                  "MetadataError": "private detail"}])
+        data = reader.list_power_settings()
+        self.assertEqual(data["reason"], "some_values_unverified")
+        invalid = next(row for row in data["settings"] if row["setting_id"] == two[1])
+        self.assertIsNone(invalid["dc_value"])
+        self.assertIsNone(invalid["allowed_values"])
+        self.assertNotIn("private", json.dumps(data))
+
+    def test_settings_reject_ambiguous_inventory_and_plan_change(self):
+        reader, snapshot = self.settings_reader([])
+        previous = self.inventory.return_value
+        self.inventory.return_value = PlanInventory(previous.rows, False)
+        self.assertEqual(reader.list_power_settings()["reason"], "incomplete_inventory")
+        snapshot.assert_not_called()
+        self.inventory.side_effect = [previous, PlanInventory(({"id": INACTIVE, "active": True},), True)]
+        data = reader.list_power_settings()
+        self.assertEqual(data["reason"], "active_plan_changed_or_unverified")
+        self.assertEqual(data["settings"], [])
+        self.assertIsNone(data["plan_id"])
+
+    def test_settings_reject_wrong_plan_or_duplicate_rows(self):
+        group, setting = next(iter(read_power_settings.CATALOG))
+        row = {"GroupId": group, "SettingId": setting}
+        reader, snapshot = self.settings_reader([row, row])
+        self.assertEqual(reader.list_power_settings()["reason"], "unverified_settings")
+        snapshot.return_value.update(PlanId=INACTIVE, Settings=[row])
+        self.assertEqual(reader.list_power_settings()["reason"], "unverified_settings")
 
     def test_preserves_zero_and_separates_thermal_zone_from_cpu(self):
         snapshot = self.reader.get_sensor_snapshot()

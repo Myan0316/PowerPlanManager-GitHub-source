@@ -221,7 +221,7 @@ fs.mkdirSync(out,{recursive:true});
     await previewShared.click();
     await page.locator('.shared-query-preview').waitFor({state:'visible'});
     const shared=JSON.parse(await page.locator('.shared-query-preview').textContent());
-    assert.deepEqual(shared.map(row=>row.query),['get_capabilities','get_power_state','get_sensor_snapshot']);
+    assert.deepEqual(shared.map(row=>row.query),['get_capabilities','get_power_state','get_sensor_snapshot','list_power_settings']);
     await external.click();
     await page.waitForFunction(()=>window.testState.preferenceWrites.length===2 &&
       !document.querySelector('#settings').hasAttribute('aria-busy'));

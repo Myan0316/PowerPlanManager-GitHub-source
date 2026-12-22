@@ -44,6 +44,11 @@ def main():
                    if row["metric"] in ("temperature", "utilization")}
         check(sensors["cpu.package"]["value"] is None and sensors["cpu.total"]["value"] is None,
               "Source query fabricated CPU package temperature or utilization")
+        metadata = call("list_power_settings")["result"]
+        check(metadata["status"] in ("available", "partial") and metadata["settings"] and
+              metadata["plan_id"] == first["active_plan_id"] and
+              all(row["writable"] is False for row in metadata["settings"]),
+              "No verified Windows settings for the active plan")
         after = call("get_power_state")["result"]
         check(after["complete"] and first["active_plan_id"] == after["active_plan_id"],
               "Active plan differed after read-only queries")

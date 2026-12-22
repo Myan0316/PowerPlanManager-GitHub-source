@@ -35,7 +35,7 @@ class QueryMcpTests(unittest.IsolatedAsyncioTestCase):
                 async with Client(child) as client:
                     listed = await client.list_tools()
                     self.assertEqual({tool.name for tool in listed.tools}, {
-                        "get_capabilities", "get_power_state", "get_sensor_snapshot"})
+                        "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings"})
                     for tool in listed.tools:
                         self.assertTrue(tool.annotations.read_only_hint)
                     self.assertEqual(text_payload(await client.call_tool("get_power_state", {})),
@@ -66,7 +66,8 @@ class QueryMcpTests(unittest.IsolatedAsyncioTestCase):
 
         async with Client(build_server(call)) as client:
             for name, params in (("get_power_state", {"unexpected": True}),
-                                 ("activate", {})):
+                                 ("activate", {}),
+                                 ("list_power_settings", {"plan_id": "unknown"})):
                 with self.subTest(name=name):
                     try:
                         response = await client.call_tool(name, params)
@@ -77,7 +78,8 @@ class QueryMcpTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(dispatched, [])
             response = await client.call_tool("get_power_state", {})
             self.assertFalse(response.is_error)
-            self.assertEqual(dispatched, [["get_power_state"]])
+            self.assertFalse((await client.call_tool("list_power_settings", {})).is_error)
+            self.assertEqual(dispatched, [["get_power_state"], ["list_power_settings"]])
 
 
 if __name__ == "__main__":

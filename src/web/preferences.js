@@ -182,12 +182,12 @@ const preferences = (() => {
     const external = toggle(data.settings.ExternalReadOnly === true);
     external.disabled = !!data.issue;
     row("允许本机工具只读查询", external,
-      "默认关闭。开启后，本机查询命令可读取活动计划标识和基础监控数据，不可改计划。调用工具可能将这些数据发送给其使用的模型。");
+      "默认关闭。开启后，本机查询命令可读取活动计划标识、部分电源参数和基础监控数据，不可改计划。调用工具可能将这些数据发送给其使用的模型。");
     const sample = element("pre", "", "shared-query-preview");
     sample.hidden = true;
     const preview = button("预览可共享数据", () => work(async () => {
       const responses = [];
-      for (const name of ["get_capabilities", "get_power_state", "get_sensor_snapshot"]) {
+      for (const name of ["get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings"]) {
         const value = await api.read_agent_preview(name);
         if (!value?.result) {
           sample.hidden = true;
@@ -212,7 +212,7 @@ const preferences = (() => {
     saveField(external, "ExternalReadOnly", syncPreview);
     const change = external.onchange;
     external.onchange = () => {
-      if (external.checked && !confirm("允许本机工具读取活动计划标识和基础监控数据？")) {
+      if (external.checked && !confirm("允许本机工具读取活动计划标识、部分电源参数和基础监控数据？")) {
         external.checked = false;
         return;
       }

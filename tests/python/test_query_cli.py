@@ -76,7 +76,8 @@ class QueryCliTests(unittest.TestCase):
         out = StringIO()
         self.assertEqual(query_cli.main(["--help"], out), 0)
         self.assertEqual(len(out.getvalue().splitlines()), 1)
-        self.assertEqual(len(json.loads(out.getvalue())["queries"]), 3)
+        self.assertEqual(set(json.loads(out.getvalue())["queries"]), {
+            "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings"})
 
 
 if __name__ == "__main__":

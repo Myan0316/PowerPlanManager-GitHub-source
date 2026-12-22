@@ -6,10 +6,11 @@ import math
 import os
 import time
 
+from core.read_power_settings import project
 from core.validation import resolve_guid
 
 
-QUERY_NAMES = ("get_capabilities", "get_power_state", "get_sensor_snapshot")
+QUERY_NAMES = ("get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings")
 _MAX_SAMPLE_AGE_MS = 5000
 
 # These outputs are deliberately allowlisted. Do not add plan names, process
@@ -39,6 +40,12 @@ def _local_inventory():
         return PlanInventory(tuple(error.plans), False)
 
 
+def _local_power_settings(plan_id):
+    from core.settings import snapshot
+
+    return snapshot(plan_id)
+
+
 def _local_sample():
     from core.hardware import Monitor
 
@@ -61,9 +68,10 @@ class ReadOnlyQueries:
     """Project OS evidence without reconciling writes or starting a poller."""
 
     def __init__(self, *, read_inventory=_local_inventory, read_sample=_local_sample,
-                 clock=_clock_ms, supported=None):
+                 read_power_settings=_local_power_settings, clock=_clock_ms, supported=None):
         self._read_inventory = read_inventory
         self._read_sample = read_sample
+        self._read_power_settings = read_power_settings
         self._clock = clock
         self._supported = os.name == "nt" if supported is None else supported
 
@@ -116,6 +124,40 @@ class ReadOnlyQueries:
             return result("unavailable", "permission_denied")
         except (KeyError, OSError, RuntimeError, TypeError, ValueError):
             return result("unavailable", "read_failed")
+
+    def list_power_settings(self):
+        def result(status, reason, plan_id=None, observed_at=None, rows=(), omitted=0):
+            return {"status": status, "reason": reason, "source": "windows.powercfg.query",
+                    "scope": "active_plan_allowlist", "plan_id": plan_id,
+                    "observed_at_ms": observed_at, "settings": list(rows), "omitted_count": omitted}
+
+        before = self.get_power_state()
+        if not before["complete"]:
+            return result("unavailable", before["reason"])
+        plan_id = before["active_plan_id"]
+        try:
+            evidence = self._read_power_settings(plan_id)
+            observed_at = self._clock()
+            if not _timestamp(observed_at):
+                return result("unavailable", "invalid_observation_time")
+            if (not isinstance(evidence, Mapping) or evidence.get("PlanId") != plan_id
+                    or evidence.get("SettingsError") != "" or not isinstance(evidence.get("Settings"), list)):
+                return result("unavailable", "unverified_settings")
+            projected = project(evidence["Settings"])
+            if projected is None:
+                return result("unavailable", "unverified_settings")
+        except PermissionError:
+            return result("unavailable", "permission_denied")
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return result("unavailable", "read_failed")
+        after = self.get_power_state()
+        if not after["complete"] or after["active_plan_id"] != plan_id:
+            return result("unavailable", "active_plan_changed_or_unverified")
+        rows, omitted = projected
+        verified = sum(row["value_status"] == "available" for row in rows)
+        status = "available" if verified and verified == len(rows) else "partial" if verified else "unavailable"
+        reason = {"available": None, "partial": "some_values_unverified", "unavailable": "no_verified_values"}[status]
+        return result(status, reason, plan_id, observed_at, rows, omitted)
 
     def get_sensor_snapshot(self):
         def result(status, reason, observed_at=None, metrics=()):

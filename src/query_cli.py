@@ -30,7 +30,8 @@ def execute(arguments, *, allowed=_allowed, make_queries=ReadOnlyQueries):
     # Use a closed dispatch table rather than exposing attributes by input.
     handlers = {"get_capabilities": reader.get_capabilities,
                 "get_power_state": reader.get_power_state,
-                "get_sensor_snapshot": reader.get_sensor_snapshot}
+                "get_sensor_snapshot": reader.get_sensor_snapshot,
+                "list_power_settings": reader.list_power_settings}
     result = handlers[query]()
     if not allowed():
         return 3, {"status": "denied", "reason": "external_read_not_enabled"}
