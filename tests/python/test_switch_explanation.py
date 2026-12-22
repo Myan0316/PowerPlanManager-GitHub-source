@@ -2,7 +2,7 @@ import json
 import unittest
 
 import support
-from core.switch_explanation import explain
+from core.switch_explanation import explain, timeline_preview
 
 
 class SwitchExplanationTests(unittest.TestCase):
@@ -44,3 +44,33 @@ class SwitchExplanationTests(unittest.TestCase):
         self.assertEqual(self.explain(paused=True)["state"], "paused")
         self.assertEqual(self.explain(enabled=False)["state"], "disabled")
         self.assertEqual(self.explain(engaged=False)["state"], "waiting")
+
+    def test_timeline_masks_identifiers_and_separates_unknown_origin_from_verified_changes(self):
+        events = [
+            {"type": "engaged", "observed_at_ms": 5000, "previous": support.PLAN_A,
+             "plan": support.PLAN_B, "switched": True, "message": r"C:\private\game.exe"},
+            {"type": "override", "observed_at_ms": 6000, "expected": support.PLAN_B,
+             "plan": support.PLAN_A, "origin": "unconfirmed_external", "device": "private"},
+            {"type": "override", "observed_at_ms": 7000, "expected": support.PLAN_A,
+             "plan": support.PLAN_B, "origin": "application_action"},
+            {"type": "paused", "observed_at_ms": 8000, "plan": support.PLAN_A, "unconfirmed": True},
+        ]
+        report = timeline_preview(events, version="0.5.1")
+        encoded = json.dumps(report)
+        self.assertFalse(any(protected in encoded for protected in ("private", support.PLAN_A, support.PLAN_B)))
+        switched, external, own_action, paused = report["events"]
+        self.assertEqual((switched["previous_plan"], switched["observed_plan"]), ("计划 1", "计划 2"))
+        self.assertEqual((external["expected_plan"], external["observed_plan"]), ("计划 2", "计划 1"))
+        self.assertIsNone(external["previous_plan"])
+        self.assertIn("来源未确认", external["evidence"])
+        self.assertEqual(own_action["evidence"], "本应用内操作已确认")
+        self.assertIsNone(paused["observed_plan"])
+
+    def test_timeline_bounded_and_noop_does_not_claim_switch(self):
+        idle = {"type": "engaged", "plan": support.PLAN_A, "switched": False}
+        history = [{**idle, "observed_at_ms": n} for n in range(30)]
+        events = timeline_preview(history, version="0.5.1")["events"]
+        self.assertEqual((len(events), events[0]["observed_at_ms"]), (20, 10))
+        self.assertEqual(events[-1]["evidence"], "未切换，计划已符合目标")
+        self.assertEqual(timeline_preview([{"type": "private", "observed_at_ms": 0}, None],
+                                          version="0.5.1")["events"], [])

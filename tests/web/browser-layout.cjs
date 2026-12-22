@@ -31,6 +31,8 @@ fs.mkdirSync(out,{recursive:true});
       window.pywebview={api:{list_plans:async()=>plans,system_accent:async()=>'#16805d',mark_draft:()=>{},
         home_status:async()=>({status:{enabled:false},unknown:false,
           explanation:structuredClone(window.testState.explanation)}),
+        preview_switch_timeline:async()=>({app_version:'fixture',events:[
+          {event:'本轮让位',evidence:'来源未确认',observed_plan:'计划 1'}]}),
         begin_hardware:async()=>1,
         hardware_status:async()=>structuredClone(telemetry),
         pause_hardware:async()=>{},
@@ -216,6 +218,11 @@ fs.mkdirSync(out,{recursive:true});
     });
     await page.locator('#live-plan').click();
     assert.match(await explanation.textContent(),/无法确认是谁或哪个程序.*保留当前计划/);
+    await explanation.getByRole('button',{name:'预览脱敏记录'}).click();
+    const redacted=explanation.locator('.switch-timeline-preview');
+    await redacted.waitFor({state:'visible'});
+    assert.match(await redacted.textContent(),/来源未确认/);
+    assert.doesNotMatch(await redacted.textContent(),/测试计划|00000000/);
     await page.locator('#close-panel').click();
     report.checks.push('switch explanation displays cooldown and preserves uncertainty about the actor');
     await page.locator('#settings-button').click();

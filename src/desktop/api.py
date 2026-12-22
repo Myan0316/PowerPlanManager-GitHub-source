@@ -2,7 +2,7 @@ import os
 from contextlib import contextmanager
 from copy import deepcopy
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
 import threading
@@ -12,7 +12,7 @@ import webview
 
 from core import (app_list, app_settings, appearance, batch_protocol, elevation, hardware, home_presets,
                   power_plans, processes, presets)
-from core.switch_explanation import explain
+from core.switch_explanation import explain, timeline_preview
 from core.version import VERSION
 from desktop.authorization import ParameterGrant
 from desktop.autoswitch import AutoSwitcher
@@ -88,9 +88,13 @@ class PlanApi:
         summary = event.get("message", "")
         if event["type"] == "paused":
             summary = "切换结果未确认，已暂停。" if event.get("unconfirmed") else "自动切换已暂停。"
-        self._history.append({"time": datetime.now().strftime("%H:%M:%S"),
+        now = datetime.now(timezone.utc)
+        self._history.append({"time": now.astimezone().strftime("%H:%M:%S"),
+                              "observed_at_ms": int(now.timestamp() * 1000),
                               "type": event["type"], "message": summary,
-                              "plan": event.get("plan")})
+                              "plan": event.get("plan"), "previous": event.get("previous"),
+                              "expected": event.get("expected"), "origin": event.get("origin"),
+                              "switched": event.get("switched"), "unconfirmed": event.get("unconfirmed")})
         if self._tray and not self._closing:
             self._tray.post(event)
 
@@ -211,7 +215,11 @@ class PlanApi:
                 "summary": self._summary(status), "unknown": self._unknown_state,
                 "explanation": explain(status, unknown=self._unknown_state, config_issue=self._config_issue),
                 "previous": self._previous, "copies": self._copies,
-                "history": list(reversed(self._history))}
+                "history": list(reversed(self._history.copy()))}
+
+    def preview_switch_timeline(self):
+        history = list(self._history.copy())
+        return timeline_preview(history, version=VERSION)
 
     def clear_history(self):
         with self._exclusive():

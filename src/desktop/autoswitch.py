@@ -217,7 +217,7 @@ class AutoSwitcher:
                     self._pause(error)
                     return
             if switched:
-                self._emit({"type": "restored", "plan": restore_plan, "switched": True,
+                self._emit({"type": "restored", "plan": restore_plan, "previous": current, "switched": True,
                             "message": "自动切换已关闭，已恢复原电源计划。"})
             else:
                 self._emit({"type": "released", "reason": reason,
@@ -277,7 +277,7 @@ class AutoSwitcher:
                 else:
                     self._reset_round()
             if restore and not overridden:
-                event = {"type": "restored", "plan": target, "switched": switched,
+                event = {"type": "restored", "plan": target, "previous": current, "switched": switched,
                          "message": "已按规则恢复。" + ("本轮不再自动切换。" if skip else "")}
             else:
                 event = {"type": "released", "reason": "override" if overridden else "keep",
@@ -302,7 +302,9 @@ class AutoSwitcher:
                 return
             self._overridden = True
             process = self._process
-        self._emit({"type": "override", "plan": plan, "process": process,
+            expected = self._set_plan
+        self._emit({"type": "override", "plan": plan, "expected": expected,
+                    "origin": "application_action", "process": process,
                     "message": "检测到手动切换计划，本轮自动切换将尊重你的选择，结束后不再回切。"})
 
     def status(self):
@@ -420,7 +422,8 @@ class AutoSwitcher:
                 with self._lock:
                     self._overridden = True
                     process = self._process
-                self._emit({"type": "override", "plan": current, "process": process,
+                self._emit({"type": "override", "plan": current, "expected": set_plan,
+                            "origin": "unconfirmed_external", "process": process,
                             "message": "检测到当前计划与规则目标不同，来源未确认。本轮保留当前计划，不再自动回切。"})
 
         if matched:
@@ -497,6 +500,7 @@ class AutoSwitcher:
                 with self._lock:
                     self._reset_round()
                 self._emit({"type": "released", "reason": "override", "process": process,
+                            "plan": current, "expected": set_plan, "origin": "unconfirmed_external",
                             "message": "触发进程已退出；当前计划与规则目标不同，来源未确认，未自动回切。"})
                 return
             if restore_plan != current:
@@ -510,7 +514,7 @@ class AutoSwitcher:
         with self._lock:
             self._reset_round()
         self._emit({"type": "restored", "plan": restore_plan, "process": process,
-                    "switched": switched,
+                    "previous": set_plan if restore_plan else None, "switched": switched,
                     "message": "触发进程已全部退出，已恢复电源计划。"})
 
     # ---------------------------------------------------------------- thread

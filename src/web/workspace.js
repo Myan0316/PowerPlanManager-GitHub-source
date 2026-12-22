@@ -495,6 +495,21 @@ window.workspace = (() => {
       });
       body.append(list, pager, clear);
     }
+    if (api?.preview_switch_timeline) {
+      const preview = element("pre", "", "switch-timeline-preview");
+      preview.hidden = true;
+      const button = actionButton("预览脱敏记录", async () => {
+        preview.hidden = true;
+        preview.textContent = "";
+        const result = await api.preview_switch_timeline();
+        if (!result?.events?.length) return "本次运行尚无可预览的记录。";
+        if (!body.isConnected || !el("panel").open) return "";
+        preview.textContent = JSON.stringify(result, null, 2);
+        preview.hidden = false;
+        return "只预览本次运行记录。计划以代号表示，没有发送数据。";
+      });
+      body.append(button, preview);
+    }
   }
 
   // Coalesce native notifications that arrive during a confirmed operation.

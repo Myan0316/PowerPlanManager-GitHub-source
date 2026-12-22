@@ -466,3 +466,10 @@ footer::before { content: ""; position: absolute; inset: 0 calc(50% - 50vw); z-i
     outline: 3px dashed Highlight; outline-offset: 1px;
   }
 }
+
+.switch-timeline-preview {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 35vh;
+  overflow: auto;
+}
