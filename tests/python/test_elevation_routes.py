@@ -52,6 +52,17 @@ class PlanApiTests(unittest.TestCase):
         self.window.confirm = True
         self.api = api_module.PlanApi()
 
+    def test_guided_draft_uses_only_the_explicit_plan_and_never_dispatches_writes(self):
+        with patch("core.read_queries.ReadOnlyQueries") as reader, patch.object(api_module, "execute") as execute:
+            report = {"status": "available", "plan_id": es.PLAN_A, "settings": []}
+            reader.return_value.list_power_settings.return_value = report
+            with self.assertRaises(ValueError):
+                self.api.list_draft_parameters_locally(None)
+            reader.return_value.list_power_settings.assert_not_called()
+            self.assertIs(self.api.list_draft_parameters_locally(es.PLAN_A.upper()), report)
+            reader.return_value.list_power_settings.assert_called_once_with(es.PLAN_A)
+            execute.assert_not_called()
+
     def test_single_operation_lock_rejects_instead_of_queueing(self):
         self.assertTrue(self.api._lock.acquire(blocking=False))
         try:

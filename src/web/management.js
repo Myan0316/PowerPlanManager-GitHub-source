@@ -215,9 +215,113 @@ async function planFile(action) {
   return "已创建新计划：" + result.value.Name;
 }
 
-function pastedDraftPanel(plan) {
+function describeDraftResult(output, result) {
+  const base = plans.find(item => item.id === result.plan_id);
+  output.append(element("h3", result.status === "preview_only" ? "草案可预览，未应用" : "草案需要修改"));
+  output.append(element("p", "基底：" + (base?.name || "待核对") + " · " + (result.supply === "ac" ? "仅接通电源" : "仅使用电池")));
+  const list = element("ul");
+  output.append(list);
+  return list;
+}
+
+function draftAdjustPanel(plan) {
   const body = openPanel("辅助定制 · 只预览草案");
-  body.append(element("p", "粘贴外部助手生成的 JSON 草案。本机会重新核对基底和参数，只预览差异，不保存、不启用计划，也不会上传。"));
+  body.append(element("p", "只预览差异，不会保存或启用计划，也不会上传。"));
+  const mode = element("div", "", "actions");
+  const content = element("section");
+  body.append(mode, content);
+  if (!api.list_draft_parameters_locally) return pastedDraftPanel(plan, content);
+  const local = element("button", "在本机填写");
+  const paste = element("button", "粘贴助手草案");
+  for (const button of [local, paste]) button.type = "button";
+  mode.append(local, paste);
+  function choose(view) {
+    local.setAttribute("aria-pressed", String(view === "local"));
+    paste.setAttribute("aria-pressed", String(view === "paste"));
+    content.replaceChildren();
+    el("panel-message").textContent = "";
+    if (view === "paste") return pastedDraftPanel(plan, content);
+    return runAction(() => guidedDraftPanel(plan, content));
+  }
+  local.onclick = () => choose("local");
+  paste.onclick = () => choose("paste");
+  return choose("local");
+}
+
+async function guidedDraftPanel(plan, content) {
+  content.append(element("p", "基底：" + plan.name + "。每次可预览一个参数，不需要外部助手。"));
+  const result = await api.list_draft_parameters_locally(plan.id);
+  if (!content.isConnected || !el("panel").open) return "";
+  const rows = result?.plan_id === plan.id && ["available", "partial"].includes(result.status) ?
+    result.settings.filter(row => row.value_status === "available" && row.allowed_values) : [];
+  if (!rows.length) {
+    content.append(element("p", "没有可以核对的参数。请先刷新电源计划；也可返回使用四种本地预设。"));
+    return "";
+  }
+  const side = selector(content, "供电方式", [["", "请选择"], ["ac", "接通电源"], ["dc", "使用电池"]]);
+  const parameter = selector(content, "要调整的参数",
+    [["", "请选择"], ...rows.map((row, index) => [String(index), row.name])]);
+  const targetArea = element("section");
+  const output = element("section", "", "draft-assistant-result");
+  output.setAttribute("aria-live", "polite");
+  let target, shownRow;
+  const preview = actionButton("核对并预览", async () => {
+    if (!shownRow || !side.value || !target || !validValue(target)) return "";
+    output.replaceChildren();
+    const proposal = {schema_version: 1, plan_id: plan.id, supply: side.value, changes: [{
+      group_id: shownRow.group_id, setting_id: shownRow.setting_id, value: Number(target.value), unit: shownRow.unit
+    }]};
+    const checked = await api.preview_pasted_draft(JSON.stringify(proposal));
+    const list = describeDraftResult(output, checked);
+    const domain = shownRow.allowed_values;
+    for (const row of checked.changes) {
+      const label = value => domain.kind === "enum" ?
+        (domain.choices.find(choice => choice.value === value)?.label ?? value) : value;
+      list.append(element("li", row.name + "：" + label(row.before) + " → " + label(row.after) + (row.unit || "")));
+    }
+    for (const issue of checked.issues) list.append(element("li", issue));
+    return "没有创建或启用电源计划。";
+  });
+  function validValue(control) {
+    return /^[0-9]{1,10}$/.test(control.value) && Number(control.value) <= 4294967295 && control.checkValidity();
+  }
+  function refresh() {
+    output.replaceChildren();
+    preview.disabled = !side.value || !target || !validValue(target);
+  }
+  function sync() {
+    targetArea.replaceChildren();
+    shownRow = parameter.value === "" ? null : rows[Number(parameter.value)];
+    target = null;
+    if (side.value && shownRow) {
+      const current = shownRow[side.value + "_value"];
+      const domain = shownRow.allowed_values;
+      const unit = shownRow.unit || "";
+      if (domain.kind === "enum") {
+        targetArea.append(element("p", "当前值：" + (domain.choices.find(item => item.value === current)?.label ?? current)));
+        target = selector(targetArea, "目标值", [["", "请选择"],
+          ...domain.choices.map(item => [String(item.value), item.label])]);
+      } else {
+        targetArea.append(element("p", `当前值：${current}${unit}。本机范围：${domain.minimum} 至 ${domain.maximum}${unit}，步长 ${domain.step}。`));
+        target = field(targetArea, "目标值（" + unit + "）", element("input"));
+        target.type = "number";
+        target.min = domain.minimum;
+        target.max = domain.maximum;
+        target.step = domain.step;
+      }
+      target.oninput = refresh;
+      target.onchange = refresh;
+    }
+    refresh();
+  }
+  side.onchange = parameter.onchange = sync;
+  content.append(targetArea, preview, output);
+  sync();
+  return "";
+}
+
+function pastedDraftPanel(plan, body) {
+  body.append(element("p", "粘贴外部助手生成的 JSON 草案。本机会重新核对基底和参数。"));
   const example = element("details");
   const snippet = element("pre", JSON.stringify({schema_version: 1, plan_id: plan.id, supply: "ac", changes: [{
     group_id: "54533251-82be-4824-96c1-47b60b740d00", setting_id: "bc5038f7-23e0-4960-96da-33abaf5935ec",
@@ -236,10 +340,7 @@ function pastedDraftPanel(plan) {
     const submitted = input.value;
     const result = await api.preview_pasted_draft(submitted);
     if (input.value !== submitted) return "";
-    const base = plans.find(item => item.id === result.plan_id);
-    output.append(element("h3", result.status === "preview_only" ? "草案可预览，未应用" : "草案需要修改"));
-    output.append(element("p", "基底：" + (base?.name || "待核对") + " · " + (result.supply === "ac" ? "仅接通电源" : "仅使用电池")));
-    const list = element("ul");
+    const list = describeDraftResult(output, result);
     for (const row of result.changes) {
       const item = element("li", row.name + "：" + row.before + " → " + row.after + (row.unit || ""));
       if (result.status === "preview_only" && Number.isInteger(row.input_index)) {
@@ -263,7 +364,6 @@ function pastedDraftPanel(plan) {
       list.append(item);
     }
     for (const issue of result.issues) list.append(element("li", issue));
-    output.append(list);
     return "没有创建或启用电源计划。";
   };
   const preview = actionButton("核对并预览", refreshPreview);
@@ -346,7 +446,7 @@ async function tool(action) {
       return "";
     });
   }
-  if (action === "draft-assistant" && api?.preview_pasted_draft) return pastedDraftPanel(plan);
+  if (action === "draft-assistant" && api?.preview_pasted_draft) return draftAdjustPanel(plan);
   if (action === "technical") {
     const body = openPanel(plan.name + " · 技术详情");
     const pre = document.createElement("pre");

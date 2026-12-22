@@ -196,6 +196,12 @@ class PlanApi:
 
         return list_setting_explanations()
 
+    def list_draft_parameters_locally(self, plan_id):
+        from core.read_queries import ReadOnlyQueries
+        from core.validation import resolve_guid
+
+        return ReadOnlyQueries().list_power_settings(resolve_guid(plan_id))
+
     def preview_pasted_draft(self, payload):
         from core.preset_draft import preview_draft
         from core.read_queries import ReadOnlyQueries

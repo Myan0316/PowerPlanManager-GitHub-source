@@ -39,12 +39,21 @@ fs.mkdirSync(out,{recursive:true});
         preview_switch_timeline:async()=>({app_version:'fixture',preview_id:'test-only-token',events:[
           {event:'本轮让位',evidence:'来源未确认',observed_plan:'计划 1'}]}),
         save_switch_timeline:async id=>{window.testState.reportSaves.push(id);return true;},
+        list_draft_parameters_locally:async id=>({status:'partial',plan_id:id,settings:[
+          {group_id:'54533251-82be-4824-96c1-47b60b740d00',setting_id:'bc5038f7-23e0-4960-96da-33abaf5935ec',
+            value_status:'available',name:'最大处理器状态',unit:'%',ac_value:90,dc_value:80,
+            allowed_values:{kind:'range',minimum:0,maximum:100,step:5}},
+          {group_id:'2a737441-1930-4402-8d77-b2bebba308a3',setting_id:'48e6b7a6-50f5-4782-a5d4-53bb8f07e226',
+            value_status:'available',name:'USB 选择性暂停',unit:null,ac_value:0,dc_value:1,
+            allowed_values:{kind:'enum',choices:[{value:0,label:'禁用'},{value:1,label:'启用'}]}},
+          {value_status:'unverified',name:'不可核对的参数'}
+        ]}),
         preview_pasted_draft:async raw=>{
           const input=JSON.parse(raw);
           window.testState.draftReads.push(input);
           const changes=input.changes.map((row,input_index)=>({
-            input_index, name:row.unit==='%'?'最大处理器状态':'关闭显示器',
-            before:row.unit==='%'?90:120,after:row.value,unit:row.unit
+            input_index, name:row.unit==='%'?'最大处理器状态':(row.unit==='s'?'关闭显示器':'USB 选择性暂停'),
+            before:row.unit==='%'?(input.supply==='ac'?90:80):(row.unit==='s'?120:0),after:row.value,unit:row.unit
           }));
           return {status:'preview_only',plan_id:input.plan_id,supply:input.supply,changes,issues:[]};
         },
@@ -369,8 +378,39 @@ fs.mkdirSync(out,{recursive:true});
     report.checks.push('tools remain reachable from the single-pane plan list');
     await page.locator('#mode-normal').click();
     await page.getByRole('button',{name:'辅助定制'}).click();
-    const paste=page.getByRole('textbox',{name:'草案 JSON'});
     const checkDraft=page.getByRole('button',{name:'核对并预览'});
+    const localParameter=page.getByRole('combobox',{name:'要调整的参数'});
+    await localParameter.waitFor();
+    assert.deepEqual(await localParameter.locator('option').allTextContents(),['请选择','最大处理器状态','USB 选择性暂停']);
+    await localParameter.selectOption('0');
+    assert.equal(await checkDraft.isDisabled(),true);
+    await page.getByRole('combobox',{name:'供电方式'}).selectOption('dc');
+    const localValue=page.getByRole('spinbutton',{name:/目标值/});
+    await page.getByText(/当前值：80%/).waitFor();
+    await localValue.fill('73');
+    assert.equal(await checkDraft.isDisabled(),true);
+    await localValue.fill('75');
+    await checkDraft.click();
+    await page.getByText(/最大处理器状态：80 → 75%/).waitFor();
+    assert.equal(await page.getByRole('textbox',{name:'草案 JSON'}).count(),0);
+    const localRequest=await page.evaluate(()=>window.testState.draftReads.at(-1));
+    assert.equal(localRequest.supply,'dc');
+    assert.deepEqual(localRequest.changes.map(row=>[row.value,row.unit]),[[75,'%']]);
+    await page.getByRole('combobox',{name:'供电方式'}).selectOption('ac');
+    assert.equal(await localValue.inputValue(),'');
+    assert.equal(await checkDraft.isDisabled(),true);
+    assert.equal(await page.locator('.draft-assistant-result').textContent(),'');
+    await localParameter.selectOption('1');
+    const enumValue=page.getByRole('combobox',{name:'目标值'});
+    assert.deepEqual(await enumValue.locator('option').allTextContents(),['请选择','禁用','启用']);
+    assert.equal(await checkDraft.isDisabled(),true);
+    await enumValue.selectOption('1');
+    await checkDraft.click();
+    await page.getByText('USB 选择性暂停：禁用 → 启用').waitFor();
+
+    await page.getByRole('button',{name:'粘贴助手草案'}).click();
+    const paste=page.getByRole('textbox',{name:'草案 JSON'});
+    report.checks.push('no-assistant draft flow uses verified local domain, requires explicit AC/DC, and clears old preview on supply change');
     assert.equal(await checkDraft.isDisabled(),true);
     const sample=await page.locator('#panel-body details pre').textContent();
     await paste.fill(" ".repeat(8193) + sample);
