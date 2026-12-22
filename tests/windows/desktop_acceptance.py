@@ -40,10 +40,9 @@ SAFE_CONTROL_NAMES = {
     "退出程序", "收入托盘", "自动切换", "启用自动切换", "添加应用", "输入进程名",
     "输入进程名，用逗号分隔", "添加", "应用运行时启用", "全部退出后",
     "保存规则", "已保存。", "完成", "‹ 返回", "关闭", "Close", "彻底退出",
-    "从预设创建", "从预设创建电源计划", "睡眠问题诊断", "重新诊断",
-    "关闭屏幕", "使用精确秒数", "接通电源值", "使用电池值", "保存当前项",
-    "管理 Windows 隐藏项", "刷新并核对（保留草稿）", "1 项待保存",
-    "启用此计划", "当前已启用", "有未保存的设置，确认关闭窗口？",
+    "计划与工具", "返回详情", "工具", "从预设创建", "从预设创建电源计划", "创建独立计划",
+    "睡眠问题诊断", "重新诊断", "关闭屏幕", "使用精确秒数", "恢复原值", "仅保存此项",
+    "1 项参数 · 1 个值", "启用此计划", "当前已启用", "未保存的修改",
     "Yes", "No", "OK", "Cancel", "确定", "确认", "是", "取消", "否",
 }
 
@@ -353,16 +352,19 @@ class DesktopUI:
             return None  # Let the caller's bounded wait observe an in-flight edit.
         return value
 
-    def numeric_value(self, label):
+    def numeric_value(self, label, *, prefix=False):
         # Chromium maps input[type=number] to UIA Spinner. Older providers can
-        # expose an Edit instead; both still require the exact accessible name.
-        control = self.control(label, ("Spinner", "Edit"))
+        # expose an Edit instead. A parameter-pair prefix must still be unique.
+        control = self.control(label, ("Spinner", "Edit"), prefix=prefix)
         return wait_for(lambda: self.input_value(control, numeric=True),
                         "numeric value through UIA: " + label, child=self.child)
 
-    def set_text(self, label, value, numeric=False):
+    def set_text(self, label, value, numeric=False, *, prefix=False):
         kind = ("Spinner", "Edit") if numeric else "Edit"
-        control = self.control(label, kind)
+        def unique_control():
+            return self.control(label, kind, prefix=True) if prefix else self.control(label, kind)
+
+        control = unique_control()
         control.set_focus()
         wait_for(control.has_keyboard_focus, "keyboard focus: " + label, child=self.child)
 
@@ -384,12 +386,13 @@ class DesktopUI:
             if not control.has_keyboard_focus():
                 raise native.Blocked("Lost keyboard focus: " + label)
             if time.monotonic() >= deadline:
-                control = self.control(label, kind)
+                control = unique_control()
                 if self.input_value(control, numeric) != str(value):
                     if not control.has_keyboard_focus():
                         raise native.Blocked("Lost keyboard focus: " + label)
                     from pywinauto.uia_defines import NoPatternInterfaceError
-                    self.record.setdefault("uia_edit_replacements", []).append(label)
+                    self.record.setdefault("uia_edit_replacements", []).append(
+                        "display-timeout-ac" if prefix else label)
                     try:
                         control.iface_value.SetValue(str(value))
                     except NoPatternInterfaceError:
@@ -1101,21 +1104,46 @@ class DesktopUI:
     def exercise_workspace_tools(self):
         for command, title, ready in (("从预设创建", "从预设创建电源计划", "创建独立计划"),
                                       ("睡眠问题诊断", "排查无法睡眠或自动唤醒", "重新诊断")):
-            self.click(command)
+            # On narrow windows the plan/tool sidebar is a separate pane.
+            entry = "工具" if command == "睡眠问题诊断" else command
+            if not self.matches(entry, "Button"):
+                self.click("计划与工具")
+            self.click(entry)
+            if entry != command:
+                self.click(command)
             wait_for(lambda: self.text_present(title), "panel opened from workspace: " + command,
                      child=self.child)
             self.control(ready, "Button", timeout=45)
             self.close_panel()
+            if self.matches("返回详情", "Button"):
+                self.click("返回详情")
             self.control("高级设置", "Button")
             self.record.setdefault("workspace_tools_verified", []).append(command)
 
+    def focused_display_labels(self):
+        # The public “关闭屏幕” route opens the specific powercfg setting by
+        # GUID and focuses its AC input. Use its actual, localized UIA name;
+        # never choose the first numeric input in the settings list.
+        def find():
+            controls = [control for control in self.window.descendants()
+                        if control.element_info.control_type in ("ComboBox", "Spinner", "Edit")
+                        and control.is_visible() and control.is_enabled() and control.has_keyboard_focus()]
+            if len(controls) != 1:
+                return None
+            match = re.fullmatch(r"(.+)，接通电源(?:，.*)?", self.name(controls[0]))
+            if match:
+                return (match[1] + "，接通电源", match[1] + "，使用电池")
+            return None
+        return wait_for(find, "focused AC field of the display-timeout row", child=self.child)
+
     def draft(self):
         self.click("关闭屏幕")
+        self.display_ac, self.display_dc = self.focused_display_labels()
         self.checkbox("使用精确秒数", True)
-        original = self.numeric_value("接通电源值")
+        original = self.numeric_value(self.display_ac, prefix=True)
         wanted = str(int(original) + 60 if int(original) < 3600 else 600)
-        self.set_text("接通电源值", wanted, numeric=True)
-        wait_for(lambda: self.text_present("1 项待保存"), "one real unsaved draft", child=self.child)
+        self.set_text(self.display_ac, wanted, numeric=True, prefix=True)
+        wait_for(lambda: self.text_present("1 项参数 · 1 个值"), "one real unsaved draft", child=self.child)
         self.record.update(draft_original=str(original), draft_edited=wanted)
         return wanted
 
@@ -1125,23 +1153,30 @@ class DesktopUI:
         self.win.check(self.win.user.PostMessageW(self.hwnd, 0x0112, 0xF060, 0),
                        "WM_SYSCOMMAND / SC_CLOSE")
 
-    def answer_confirmation(self, accept, fragment="有未保存的设置"):
+    def answer_confirmation(self, accept, *, hide_to_tray=False):
+        # Refuse the opposite operation's confirmation or an arbitrary OK
+        # dialog. Both title and intent must be in the same owned native dialog.
+        expected = ("收入托盘后，这些修改会保留。" if hide_to_tray else
+                    "退出后这些修改将丢失。")
         def find():
+            buttons = []
             for window in self.owned_windows():
+                if (window.element_info.handle == self.hwnd
+                        or self.name(window) != "未保存的修改"):
+                    continue
                 nodes = [window, *window.descendants()]
-                if any(fragment in self.name(item) for item in nodes if item.is_visible()):
-                    buttons = [item for item in nodes if item.is_visible()
-                               and item.element_info.control_type == "Button"]
-                    patterns = ((r"^(?:Yes|OK|确定|确认|是)(?:\s*\([&]?[A-Z]\))?$",)
-                                if accept else
-                                (r"^(?:No|Cancel|取消|否)(?:\s*\([&]?[A-Z]\))?$",))
-                    options = [button for button in buttons
-                               if any(re.match(pattern, self.name(button).replace("&", ""), re.I)
-                                      for pattern in patterns)]
-                    if len(options) == 1:
-                        return options[0]
-            return None
-        button = wait_for(find, "owned unsaved-change confirmation", 12, self.child)
+                if not any(expected in self.name(item) for item in nodes if item.is_visible()):
+                    continue
+                patterns = ((r"^(?:Yes|OK|确定|确认|是)(?:\s*\([&]?[A-Z]\))?$",)
+                            if accept else
+                            (r"^(?:No|Cancel|取消|否)(?:\s*\([&]?[A-Z]\))?$",))
+                buttons.extend(item for item in nodes if item.is_visible() and item.is_enabled()
+                               and item.element_info.control_type == "Button"
+                               and any(re.match(pattern, self.name(item).replace("&", ""), re.I)
+                                       for pattern in patterns))
+            return buttons[0] if len(buttons) == 1 else None
+        button = wait_for(find, "owned unsaved-change confirmation for " + (
+            "hiding to tray" if hide_to_tray else "exiting"), 12, self.child)
         self.invoke(button)
 
     def screenshot(self, name):
@@ -1162,15 +1197,16 @@ class DesktopUI:
         # Capture only the fixed editor controls and numeric draft values.
         # A full window could disclose the machine owner's other plan names,
         # so neither full-app nor desktop screenshots are collected here.
+        labels = [(getattr(self, field, None), ("Spinner", "Edit"), True)
+                  for field in ("display_ac", "display_dc")]
+        labels += [("使用精确秒数", "CheckBox", False), ("恢复原值", "Button", False),
+                   ("仅保存此项", "Button", False)]
         controls = []
-        for label, kind in (("接通电源值", ("Spinner", "Edit")),
-                            ("使用电池值", ("Spinner", "Edit")),
-                            ("使用精确秒数", "CheckBox"), ("保存当前项", "Button"),
-                            ("管理 Windows 隐藏项", "Button"),
-                            ("刷新并核对（保留草稿）", "Button")):
-            controls.extend(self.matches(label, kind))
-        if len(controls) < 5:
-            raise native.Blocked("No privacy-safe editor region is available for a screenshot.")
+        for label, kind, prefix in labels:
+            matches = self.matches(label, kind, prefix=prefix) if label else []
+            if len(matches) != 1:
+                raise native.Blocked("No privacy-safe editor region is available for a screenshot.")
+            controls.append(matches[0])
         boxes = [control.rectangle() for control in controls]
         box = RECT()
         box.left, box.top = min(item.left for item in boxes), min(item.top for item in boxes)
@@ -1186,23 +1222,24 @@ class DesktopUI:
     def exercise_close(self, mode, round_number):
         wanted = self.draft()
         self.screenshot(f"round-{round_number:02d}-draft.png")
+        hide_to_tray = mode["close"] == "tray"
         self.close_request()
-        self.answer_confirmation(False)
+        self.answer_confirmation(False, hide_to_tray=hide_to_tray)
         wait_for(lambda: self.win.user.IsWindowVisible(self.hwnd),
                  "window remaining visible after cancellation", child=self.child)
-        if self.numeric_value("接通电源值") != wanted:
+        if self.numeric_value(self.display_ac, prefix=True) != wanted:
             raise AssertionError("Canceling close lost the unsaved draft.")
         self.record["cancel_close_preserved_draft"] = True
         start = time.monotonic()
         self.close_request()
-        self.answer_confirmation(True)
-        if mode["close"] == "tray":
+        self.answer_confirmation(True, hide_to_tray=hide_to_tray)
+        if hide_to_tray:
             wait_for(lambda: not self.win.user.IsWindowVisible(self.hwnd),
                      "close-to-tray hide", child=self.child)
             self.restore_from_tray()
             wait_for(lambda: self.win.user.IsWindowVisible(self.hwnd),
                      "tray restore", child=self.child)
-            if self.numeric_value("接通电源值") != wanted:
+            if self.numeric_value(self.display_ac, prefix=True) != wanted:
                 raise AssertionError("Hiding and restoring lost the unsaved draft.")
             self.record["accepted_close_hid_to_tray"] = True
             self.record["tray_restore_preserved_draft"] = True

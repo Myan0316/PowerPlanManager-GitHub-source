@@ -218,6 +218,108 @@ class DesktopControlTests(unittest.TestCase):
         self.ui.close_panel.assert_not_called()
         self.ui.invoke.assert_not_called()
 
+    def test_tools_use_workspace_route_and_wait_before_closing(self):
+        self.ui.record = {}
+        self.ui.text_present.return_value = True
+        self.ui.matches.side_effect = [[], [Mock()], [], [Mock()]]
+        desktop.DesktopUI.exercise_workspace_tools(self.ui)
+        self.assertEqual(self.ui.click.call_args_list, [
+            call("计划与工具"), call("从预设创建"), call("返回详情"),
+            call("计划与工具"), call("工具"), call("睡眠问题诊断"), call("返回详情")])
+        self.assertEqual(self.ui.control.call_args_list, [
+            call("创建独立计划", "Button", timeout=45), call("高级设置", "Button"),
+            call("重新诊断", "Button", timeout=45), call("高级设置", "Button")])
+        self.assertEqual(self.ui.close_panel.call_count, 2)
+        self.assertEqual(self.ui.record["workspace_tools_verified"], ["从预设创建", "睡眠问题诊断"])
+
+    def test_display_draft_is_bound_to_focused_target_and_verified_as_unsaved(self):
+        self.ui.record = {}
+        self.ui.focused_display_labels.return_value = ("Turn off display after，接通电源",
+                                                       "Turn off display after，使用电池")
+        self.ui.numeric_value.return_value = "600"
+        self.ui.text_present.return_value = True
+        self.assertEqual(desktop.DesktopUI.draft(self.ui), "660")
+        self.ui.click.assert_called_once_with("关闭屏幕")
+        self.ui.checkbox.assert_called_once_with("使用精确秒数", True)
+        self.ui.numeric_value.assert_called_once_with("Turn off display after，接通电源", prefix=True)
+        self.ui.set_text.assert_called_once_with("Turn off display after，接通电源", "660",
+                                                numeric=True, prefix=True)
+        self.ui.text_present.assert_called_once_with("1 项参数 · 1 个值")
+
+    def test_focused_display_labels_choose_the_ac_field_not_nearby_dc(self):
+        self.ui.name.side_effect = lambda item: item.label
+        ac = Mock(label="Turn off display after，接通电源", **{
+            "element_info.control_type": "ComboBox", "has_keyboard_focus.return_value": True})
+        dc = Mock(label="Different parameter，使用电池", **{
+            "element_info.control_type": "Spinner", "has_keyboard_focus.return_value": False})
+        self.ui.window.descendants.return_value = [dc, ac]
+        self.assertEqual(desktop.DesktopUI.focused_display_labels(self.ui),
+                         ("Turn off display after，接通电源", "Turn off display after，使用电池"))
+
+    def test_confirmation_requires_owned_window_title_and_expected_disposition(self):
+        self.ui.hwnd = 1
+        self.ui.name.side_effect = lambda item: item.label
+        def dialog(handle, title, text):
+            window = Mock(label=title, **{"element_info.handle": handle})
+            message = Mock(label=text, **{"element_info.control_type": "Text"})
+            cancel = Mock(label="Cancel", **{"element_info.control_type": "Button"})
+            ok = Mock(label="OK", **{"element_info.control_type": "Button"})
+            window.descendants.return_value = [message, cancel, ok]
+            return window, cancel, ok
+
+        exit_text = "退出后这些修改将丢失。"
+        hide_text = "收入托盘后，这些修改会保留。"
+        first, exit_cancel, _ = dialog(2, "未保存的修改", exit_text)
+        other, _, _ = dialog(3, "另一种对话框", hide_text)
+        main, _, _ = dialog(1, "未保存的修改", hide_text)
+        last, _, hide_ok = dialog(4, "未保存的修改", hide_text)
+        self.ui.owned_windows.return_value = [first, other, main, last]
+        desktop.DesktopUI.answer_confirmation(self.ui, True, hide_to_tray=True)
+        desktop.DesktopUI.answer_confirmation(self.ui, False)
+        self.assertEqual(self.ui.invoke.call_args_list, [call(hide_ok), call(exit_cancel)])
+
+    def test_exit_confirmation_is_not_accepted_for_hiding(self):
+        self.ui.hwnd = 1
+        self.ui.name.side_effect = lambda item: item.label
+        modal = Mock(label="未保存的修改", **{"element_info.handle": 2})
+        modal.descendants.return_value = [
+            Mock(label="退出后这些修改将丢失。", **{"element_info.control_type": "Text"}),
+            Mock(label="OK", **{"element_info.control_type": "Button"})]
+        self.ui.owned_windows.return_value = [modal]
+        with patch.object(desktop.time, "monotonic", side_effect=[0, 1, 14]), \
+                patch.object(desktop.time, "sleep"), self.assertRaisesRegex(desktop.native.Blocked, "hiding to tray"):
+            desktop.DesktopUI.answer_confirmation(self.ui, True, hide_to_tray=True)
+        self.ui.invoke.assert_not_called()
+
+    def test_close_keeps_original_cancellation_restore_and_exit_checks(self):
+        for close in ("exit", "tray"):
+            with self.subTest(close=close):
+                ui = Mock()
+                ui.record = {}
+                ui.display_ac = "Turn off display after，接通电源"
+                ui.draft.return_value = ui.numeric_value.return_value = "660"
+                ui.win.user.IsWindowVisible.side_effect = [True, False, True] if close == "tray" else [True]
+                ui.child.exited.return_value = False
+                ui.child.wait.return_value = 0
+                ui.child.clean_naturally.return_value = True
+                desktop.DesktopUI.exercise_close(ui, {"close": close}, 1)
+                hide = close == "tray"
+                expected = [call(False, hide_to_tray=hide), call(True, hide_to_tray=hide)]
+                if hide:
+                    expected += [call(False), call(True)]
+                self.assertEqual(ui.answer_confirmation.call_args_list, expected)
+                self.assertEqual(ui.numeric_value.call_args_list, [
+                    call(ui.display_ac, prefix=True)] * (2 if hide else 1))
+                self.assertTrue(ui.record["cancel_close_preserved_draft"])
+                if hide:
+                    ui.restore_from_tray.assert_called_once_with()
+                    self.assertTrue(ui.record["tray_restore_preserved_draft"])
+                    self.assertTrue(ui.record["cancel_tray_exit_preserved_instance"])
+                else:
+                    ui.restore_from_tray.assert_not_called()
+                ui.child.clean_naturally.assert_called_once()
+                ui.verify_tray_icon_removed.assert_called_once()
+
     def test_tray_marker_and_targets_must_be_unique_in_one_owned_popup(self):
         self.ui.record = {}
         self.ui.name.side_effect = lambda item: item.label
