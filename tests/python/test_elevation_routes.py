@@ -157,6 +157,67 @@ class PlanApiTests(unittest.TestCase):
         self.assertEqual([(row["order"], row["name"]) for row in appended["rules"]],
                          [(1, "第一份"), (2, "第二份"), (3, "新增草稿")])
 
+    def test_saved_configuration_review_orders_target_recovery_and_path_findings_without_writes(self):
+        from core.rule_book import DraftRuleStore, parse_book, to_object
+
+        self.api.save_auto_rule_draft("游戏", {"Enabled": True, "Processes": ["game.exe"],
+                                      "TargetPlan": es.PLAN_B, "Restore": "previous"})
+        self.api.save_auto_rule_draft("渲染", {"Enabled": False, "Processes": ["render.exe"],
+                                      "TargetPlan": es.PLAN_C, "Restore": "plan", "RestorePlan": es.PLAN_C,
+                                      "CooldownSeconds": 19})
+        store = DraftRuleStore(Path(self.temp.name) / "PowerPlanManager" / "auto-rule-drafts.json")
+        raw, book = store.read()
+        edited = to_object(book)
+        edited["rules"][1]["matches"] = [{"kind": "path", "value": r"C:\Tools\render.exe"}]
+        reviewed, _ = store.save(parse_book(edited), expected=raw)
+        plans = [{"id": ident, "name": name, "active": ident == es.PLAN_A}
+                 for ident, name in ((es.PLAN_A, "日常"), (es.PLAN_B, "游戏计划"))]
+        runtime = {"engaged": True, "round": 2, "overridden": False}
+        with patch.object(api_module.power_plans, "list_plans", return_value=plans) as inventory, \
+                patch.object(self.api._switcher, "status", return_value=runtime), \
+                patch.object(self.api._switcher, "configure") as configure, \
+                patch.object(api_module.processes, "process_names") as scan, \
+                patch.object(api_module.power_plans, "activate") as activate, \
+                patch.object(api_module.app_settings, "save_settings") as save:
+            for no in (False, 1, None, "true", {"confirmed": True}):
+                with self.subTest(no=no), self.assertRaises(ValueError):
+                    self.api.review_saved_auto_rule_configuration(no)
+            inventory.assert_not_called()
+            review = self.api.review_saved_auto_rule_configuration(True)
+            self.assertTrue(review["read_only"])
+            self.assertIs(review["activation_available"], False)
+            self.assertTrue(review["legacy_round_active"])
+            self.assertEqual((review["status"], review["reason"]), ("blocked", "rule_blocked"))
+            first, second = review["rules"]
+            self.assertEqual((first["name"], first["target_name"], first["restore"]),
+                             ("游戏", "游戏计划", "previous"))
+            self.assertEqual((first["order"], second["order"], second["cooldown"]), (1, 2, 19))
+            self.assertEqual(set(second["findings"]), {"missing_target", "missing_restore", "path_matching_unavailable"})
+            self.assertFalse(any(row["enabled"] for row in review["rules"]))
+            inventory.assert_called_once_with()
+            configure.assert_not_called()
+            scan.assert_not_called()
+            activate.assert_not_called()
+            save.assert_not_called()
+        self.assertEqual(store.read()[0], reviewed)
+
+    def test_saved_configuration_review_reports_missing_inventory_and_changing_drafts(self):
+        from core.rule_book import DraftRuleStore
+
+        self.api.save_auto_rule_draft("游戏", {"Enabled": False, "Processes": ["game.exe"], "TargetPlan": es.PLAN_B})
+        with patch.object(api_module.power_plans, "list_plans", side_effect=OSError("read failed")):
+            result = self.api.review_saved_auto_rule_configuration(True)
+        self.assertEqual(result["reason"], "inventory_unverified")
+        self.assertIs(result["activation_available"], False)
+        self.assertNotIn("missing_target", result["rules"][0]["findings"])
+        with patch.object(DraftRuleStore, "read", side_effect=OSError("do not return raw error text")):
+            self.assertEqual(self.api.review_saved_auto_rule_configuration(True)["reason"], "drafts_unverified")
+        source = DraftRuleStore(Path(self.temp.name) / "PowerPlanManager" / "auto-rule-drafts.json")
+        raw, book = source.read()
+        with patch.object(DraftRuleStore, "read", side_effect=[(raw, book), (raw + b" ", book)]), \
+             patch.object(api_module.power_plans, "list_plans", return_value=[]):
+            self.assertEqual(self.api.review_saved_auto_rule_configuration(True)["reason"], "drafts_changed")
+
     def test_saved_drafts_preview_is_explicit_sorted_and_does_not_touch_live_rule(self):
         game = {"Enabled": True, "Processes": ["game.exe"], "TargetPlan": es.PLAN_B,
                 "Restore": "plan", "RestorePlan": es.PLAN_C, "CooldownSeconds": 13}

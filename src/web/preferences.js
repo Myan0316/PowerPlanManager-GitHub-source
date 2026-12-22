@@ -578,8 +578,11 @@ const preferences = (() => {
       drafts.setAttribute("aria-label", "已保存的独立规则草稿");
       const simulation = element("section");
       simulation.setAttribute("role", "status");
+      const configuration = element("section");
+      configuration.setAttribute("aria-live", "polite");
       function renderDrafts(book, movedId, direction) {
         simulation.replaceChildren();
+        configuration.replaceChildren();
         let refocus;
         drafts.replaceChildren(...book.rules.map((rule, index) => {
           const targetName = plans.find(plan => plan.id === rule.target)?.name || "目标待核对";
@@ -606,6 +609,7 @@ const preferences = (() => {
             function move(action, label, disabled) {
               const control = button(label, () => work(async () => {
                 simulation.replaceChildren();
+                configuration.replaceChildren();
                 const updated = await api.move_auto_rule_draft(rule.id, action, book.revision);
                 renderDrafts(updated, rule.id, action);
                 const rank = updated.rules.find(candidate => candidate.id === rule.id).order;
@@ -671,6 +675,57 @@ const preferences = (() => {
             }
             simulation.append(element("p", "这是假设预演，未保存或启用规则，也未切换计划。"));
           })), simulation);
+      }
+      if (api.review_saved_auto_rule_configuration) {
+        library.append(button("审查已存多规则配置", () => work(async () => {
+          configuration.replaceChildren();
+          const result = await api.review_saved_auto_rule_configuration(true);
+          configuration.append(element("h4", "已存配置的只读审查"));
+          // Do not reuse or replace the independent running-process simulation above.
+          if (result.legacy_round_active) configuration.append(element("p",
+            "现有单规则仍有一轮在运行或尚未结束。本次审查不会接管、结束或覆盖它。"));
+          if (result.legacy_round_changed) configuration.append(element("p", "审查期间现有轮次状态发生变化。"));
+          if (result.write_unconfirmed) configuration.append(element("p", "上次写入结果未确认；请回到首页刷新核对。"));
+          const reasons = {
+            drafts_unverified: "无法读取可信的草稿配置；格式或完整路径不合法，或文件无法读取。原文件未修改。",
+            drafts_changed: "审查期间草稿已变化，请重新审查。",
+            empty_book: "没有已保存的规则草稿。",
+            invalid_book: "草稿内容无法核对。",
+            inventory_unverified: "计划清单不完整，无法确认草稿引用的计划。",
+            rule_blocked: "部分草稿还有不能核对的项目。",
+          };
+          if (result.interval_seconds) configuration.append(element("p",
+            "共用扫描间隔 " + result.interval_seconds + " 秒。首个生效草稿决定本轮恢复目标和冷却时间。"));
+          configuration.append(element("p", result.status === "review_ready" ?
+            "按本次计划清单核对，未发现这些草稿的配置缺项。" :
+            reasons[result.reason] || "配置仍有不能核对的项目，请查看下方说明。"));
+          const rows = result.rules || [];
+          if (rows.length) {
+            const rules = element("ol");
+            rules.setAttribute("aria-label", "配置审查优先顺序");
+            const findings = {
+              missing_target: "目标计划缺失或未选。",
+              missing_restore: "指定恢复计划缺失或未选。",
+              missing_match: "未配置匹配应用。",
+              path_matching_unavailable: "当前只读取进程文件名，不能核对完整路径，不会降级为同名匹配。",
+            };
+            for (const row of rows) {
+              const item = element("li");
+              item.append(element("strong", `优先级 ${row.order} · ${row.name}`));
+              item.append(element("p", "目标：" + (row.target_name || "待核对") + "；恢复：" +
+                (row.restore === "previous" ? "本轮开始前的计划" : row.restore_name || "指定计划待核对") +
+                "；冷却 " + row.cooldown + " 秒。"));
+              if (row.matches?.length) item.append(element("p", "匹配：" +
+                row.matches.map(match => (match.kind === "path" ? "完整路径 " : "文件名 ") + match.value).join("、")));
+              for (const finding of row.findings || []) {
+                item.append(element("p", findings[finding] || "此草稿存在待核对项目。"));
+              }
+              rules.append(item);
+            }
+            configuration.append(rules);
+          }
+          configuration.append(element("p", "此处仅审查，不能启用或应用多规则配置；没有写入或切换计划。"));
+        })), configuration);
       }
       root.append(library);
     }

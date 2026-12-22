@@ -29,7 +29,7 @@ function fixture() {
       Restore: "previous", RestorePlan: null, CooldownSeconds: 8, IntervalSeconds: 4}},
     copies: {}, writes: [], scans: [], samples: 0, pauses: 0, controls: [], reads: [],
     active: 1, overview: "ready", history: [], mark: false, previewDelay: 0,
-    rules: [], ruleDrafts: [], draftSimulations: [], draftMoves: [], draftRevision: 0, snapshots: Array.from({length: 26}, (_, i) => ({
+    rules: [], ruleDrafts: [], draftSimulations: [], configReviews: [], draftMoves: [], draftRevision: 0, snapshots: Array.from({length: 26}, (_, i) => ({
       Name: ["关闭显示器时间", "睡眠时间", "最大处理器状态"][i] || "设置选项 " + (i + 1),
       GroupName: ["显示", "睡眠", "处理器"][i] || "其他设置", GroupId: key(15 + Math.min(i, 3)),
       SettingId: key(100 + i), AcValue: 20, DcValue: 10, Min: 0, Max: 100,
@@ -179,6 +179,15 @@ function fixture() {
         restore_basis:"previous",cooldown_seconds:first.cooldown,waiting:rest.map(row=>row.id),
         plan_names:Object.fromEntries(test.plans.map(p=>[p.id,p.name])),
         states:test.ruleDrafts.map(row=>({id:row.id,name:row.name,order:row.order,state:"matched",matched_names:["game.exe"]}))};
+    },
+    review_saved_auto_rule_configuration:async confirmed=>{
+      test.configReviews.push(confirmed);
+      if(confirmed!==true) throw Error("Missing explicit read-only review");
+      return {status:"blocked",reason:"rule_blocked",read_only:true,legacy_round_active:true,interval_seconds:4,
+        rules:test.ruleDrafts.map((row,i)=>({...row,
+          target_name:test.plans.find(p=>p.id===row.target)?.name,
+          restore_name:null,
+          findings:i===1?["path_matching_unavailable","missing_restore"]:[]}))};
     },
     preview_processes: async (existing, incoming) => {
       const names = [...new Set([...existing,...incoming.map(name=>name.toLowerCase())])];
@@ -588,6 +597,23 @@ function geometry(scale) {
     assert.deepEqual(await read("writes"),beforeTrial);
     assert.deepEqual(await read("rules"),[]);
     await settingsDialog.getByText("本次快照 · 假设开启新一轮",{exact:true}).waitFor();
+    assert.deepEqual(await read("configReviews"),[]);
+    await settingsDialog.getByRole("button",{name:"审查已存多规则配置"}).click();
+    await settingsIdle();
+    await settingsDialog.getByRole("heading",{name:"已存配置的只读审查"}).waitFor();
+    await settingsDialog.getByText(/现有单规则仍有一轮在运行或尚未结束/).waitFor();
+    await settingsDialog.getByText(/此处仅审查，不能启用或应用多规则配置/).waitFor();
+    const configOrder = settingsDialog.getByRole("list",{name:"配置审查优先顺序"});
+    await configOrder.getByText(/优先级 1 · 晚间游戏/).waitFor();
+    await configOrder.getByText(/优先级 2 · 备用游戏草稿/).waitFor();
+    await configOrder.getByText(/当前只读取进程文件名，不能核对完整路径/).waitFor();
+    await configOrder.getByText("指定恢复计划缺失或未选。",{exact:true}).waitFor();
+    assert.equal(await settingsDialog.getByText("本次快照 · 假设开启新一轮",{exact:true}).count(),1);
+    assert.deepEqual(await read("configReviews"),[true]);
+    assert.deepEqual(await read("draftSimulations"),[true]);
+    assert.deepEqual(await read("ruleDrafts"),draftsBeforeSimulation);
+    assert.deepEqual(await read("writes"),beforeTrial);
+    assert.deepEqual(await read("rules"),[]);
     await settingsDialog.getByRole("button",{name:"查看已存草稿"}).click();
     await settingsIdle();
     assert.equal(await settingsDialog.getByText("本次快照 · 假设开启新一轮",{exact:true}).count(),0);
@@ -673,7 +699,7 @@ function geometry(scale) {
     await click("#control-rule");
     await idle();
     assert.equal((await read("controls")).at(-1)[0],"resume");
-    report.checks.push("one-shot matching, disabled draft save, editable draft priority, hypothetical ranked preview and guarded load, rule choices and resume");
+    report.checks.push("one-shot matching, disabled draft save, editable draft priority, independent configuration review and hypothetical ranked preview, rule choices and resume");
     await p.evaluate(()=>{fixture.partial=true;});
     await preview("performance");
     await click("#apply-preview");

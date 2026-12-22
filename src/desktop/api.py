@@ -422,6 +422,38 @@ class PlanApi:
         result = preview_rules(rules, plans, observed)
         return {**result, **scenario, "plan_names": {row["id"]: row["name"] for row in plans}}
 
+    def review_saved_auto_rule_configuration(self, requested):
+        """Review one saved priority snapshot locally; never enable or write."""
+        from core.paths import data_directory
+        from core.rule_activation_review import review_activation
+        from core.rule_book import DraftRuleStore
+
+        if requested is not True:
+            raise ValueError("请先明确选择审查已存配置。")
+        scope = {"read_only": True, "activation_available": False}
+        try:
+            store = DraftRuleStore(data_directory() / "auto-rule-drafts.json")
+            revision, book = store.read()
+        except (OSError, RuntimeError, ValueError):
+            return {**scope, "status": "blocked", "reason": "drafts_unverified"}
+        before = self._switcher.status()
+        try:
+            plans = power_plans.list_plans() if book.rules else []
+        except (OSError, RuntimeError, ValueError):
+            plans = []
+        after = self._switcher.status()
+        try:
+            current, _ = store.read()
+        except (OSError, ValueError):
+            return {**scope, "status": "blocked", "reason": "drafts_unverified"}
+        if revision != current:
+            return {**scope, "status": "blocked", "reason": "drafts_changed"}
+        result = review_activation(book, plans)
+        return {**result, **scope, "write_unconfirmed": self._unknown_state,
+                "legacy_round_active": bool(before["engaged"] or after["engaged"]),
+                "legacy_round_changed": (before["engaged"], before["round"], before["overridden"])
+                != (after["engaged"], after["round"], after["overridden"])}
+
     def save_auto_rule_draft(self, name, draft):
         """Append a disabled, independent draft; never update live AutoSwitch state."""
         from core.rule_book import DraftRuleStore, MAX_RULES, draft_book_view, migrate_legacy, parse_book, to_object
