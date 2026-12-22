@@ -1,8 +1,10 @@
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 import support
-from core.switch_explanation import explain, timeline_preview
+from core.switch_explanation import TimelineReportPreview, explain, timeline_preview
 
 
 class SwitchExplanationTests(unittest.TestCase):
@@ -74,3 +76,36 @@ class SwitchExplanationTests(unittest.TestCase):
         self.assertEqual(events[-1]["evidence"], "未切换，计划已符合目标")
         self.assertEqual(timeline_preview([{"type": "private", "observed_at_ms": 0}, None],
                                           version="0.5.1")["events"], [])
+
+    def test_only_exact_preview_written_and_not_overwritten(self):
+        model = TimelineReportPreview()
+        observed = [{"type": "available", "observed_at_ms": 1}]
+        preview = model.preview(lambda: observed, version="test")
+        token = preview.pop("preview_id")
+        observed.append({"type": "unavailable", "observed_at_ms": 2})
+        self.assertFalse(model.save(token, lambda: None))
+        with TemporaryDirectory() as temp:
+            target = Path(temp) / "preview.json"
+            target.write_text("keep", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "未覆盖"):
+                model.save(token, lambda: target)
+            self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+            new_file = Path(temp) / "new.json"
+            self.assertTrue(model.save(token, lambda: new_file))
+            self.assertEqual(json.loads(new_file.read_text(encoding="utf-8")), preview)
+            with self.assertRaisesRegex(ValueError, "重新预览"):
+                model.save(token, lambda: self.fail("stale token opened picker"))
+
+    def test_clear_while_save_dialog_open_never_writes(self):
+        model = TimelineReportPreview()
+        observed = [{"type": "available", "observed_at_ms": 1}]
+        token = model.preview(lambda: observed, version="test")["preview_id"]
+        with TemporaryDirectory() as temp:
+            target = Path(temp) / "preview.json"
+            def pick():
+                model.clear(observed.clear)
+                return target
+            with self.assertRaisesRegex(ValueError, "没有保存"):
+                model.save(token, pick)
+            self.assertFalse(target.exists())
+            self.assertIsNone(model.preview(lambda: observed, version="test")["preview_id"])

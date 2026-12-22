@@ -26,13 +26,14 @@ fs.mkdirSync(out,{recursive:true});
         {name:'GPU 1 · Windows 读数',usage:25,note:'身份未关联，可能与 NVIDIA 读数重复'}
       ]};
       const preferences={CloseAction:'exit',StartInTray:false,ExternalReadOnly:false};
-      window.testState={fail:true,saves:[],preferenceWrites:[],previewReads:[],
+      window.testState={fail:true,saves:[],preferenceWrites:[],previewReads:[],reportSaves:[],
         explanation:{state:'cooling',basis:'all_matches_exited',restore:'recheck_after_cooldown',remaining_seconds:3}};
       window.pywebview={api:{list_plans:async()=>plans,system_accent:async()=>'#16805d',mark_draft:()=>{},
         home_status:async()=>({status:{enabled:false},unknown:false,
           explanation:structuredClone(window.testState.explanation)}),
-        preview_switch_timeline:async()=>({app_version:'fixture',events:[
+        preview_switch_timeline:async()=>({app_version:'fixture',preview_id:'test-only-token',events:[
           {event:'本轮让位',evidence:'来源未确认',observed_plan:'计划 1'}]}),
+        save_switch_timeline:async id=>{window.testState.reportSaves.push(id);return true;},
         begin_hardware:async()=>1,
         hardware_status:async()=>structuredClone(telemetry),
         pause_hardware:async()=>{},
@@ -218,11 +219,18 @@ fs.mkdirSync(out,{recursive:true});
     });
     await page.locator('#live-plan').click();
     assert.match(await explanation.textContent(),/无法确认是谁或哪个程序.*保留当前计划/);
+    const saveReport=explanation.getByRole('button',{name:'保存为本机 JSON'});
+    assert.equal(await saveReport.isVisible(),false);
     await explanation.getByRole('button',{name:'预览脱敏记录'}).click();
     const redacted=explanation.locator('.switch-timeline-preview');
     await redacted.waitFor({state:'visible'});
     assert.match(await redacted.textContent(),/来源未确认/);
-    assert.doesNotMatch(await redacted.textContent(),/测试计划|00000000/);
+    assert.doesNotMatch(await redacted.textContent(),/测试计划|00000000|test-only-token/);
+    assert.deepEqual(await page.evaluate(()=>testState.reportSaves),[]);
+    await saveReport.click();
+    await page.getByText('已保存脱敏记录，没有上传。',{exact:true}).waitFor();
+    assert.deepEqual(await page.evaluate(()=>testState.reportSaves),['test-only-token']);
+    assert.equal(await saveReport.isDisabled(),true);
     await page.locator('#close-panel').click();
     report.checks.push('switch explanation displays cooldown and preserves uncertainty about the actor');
     await page.locator('#settings-button').click();

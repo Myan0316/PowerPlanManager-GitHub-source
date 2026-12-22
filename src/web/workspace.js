@@ -498,18 +498,35 @@ window.workspace = (() => {
     if (api?.preview_switch_timeline) {
       const preview = element("pre", "", "switch-timeline-preview");
       preview.hidden = true;
+      let previewID;
+      const save = actionButton("保存为本机 JSON", async () => {
+        const saved = await api.save_switch_timeline(previewID);
+        if (saved) {
+          previewID = null;
+          save.disabled = true;
+        }
+        return saved ? "已保存脱敏记录，没有上传。" : "未保存记录。";
+      });
+      save.hidden = true;
       const button = actionButton("预览脱敏记录", async () => {
+        previewID = null;
+        save.hidden = true;
         preview.hidden = true;
         preview.textContent = "";
         const result = await api.preview_switch_timeline();
         if (!result?.events?.length) return "本次运行尚无可预览的记录。";
         if (!body.isConnected || !el("panel").open) return "";
-        preview.textContent = JSON.stringify(result, null, 2);
+        const {preview_id, ...report} = result;
+        previewID = preview_id;
+        preview.textContent = JSON.stringify(report, null, 2);
         preview.hidden = false;
+        save.hidden = !previewID || !api?.save_switch_timeline;
+        save.disabled = false;
         return "只预览本次运行记录。计划以代号表示，没有发送数据。";
       });
-      body.append(button, preview);
+      body.append(button, save, preview);
     }
+
   }
 
   // Coalesce native notifications that arrive during a confirmed operation.

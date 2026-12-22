@@ -12,7 +12,7 @@ import webview
 
 from core import (app_list, app_settings, appearance, batch_protocol, elevation, hardware, home_presets,
                   power_plans, processes, presets)
-from core.switch_explanation import explain, timeline_preview
+from core.switch_explanation import TimelineReportPreview, explain
 from core.version import VERSION
 from desktop.authorization import ParameterGrant
 from desktop.autoswitch import AutoSwitcher
@@ -39,6 +39,7 @@ class PlanApi:
         self._reconciled_batch = None
         self._copies = {}
         self._history = deque(maxlen=20)
+        self._timeline_report = TimelineReportPreview()
         self._draft_summary = []
         self._draft_revision = -1
         self._allow_background = False
@@ -218,12 +219,16 @@ class PlanApi:
                 "history": list(reversed(self._history.copy()))}
 
     def preview_switch_timeline(self):
-        history = list(self._history.copy())
-        return timeline_preview(history, version=VERSION)
+        return self._timeline_report.preview(lambda: list(self._history.copy()), version=VERSION)
+
+    def save_switch_timeline(self, preview_id):
+        from desktop.app_files import select_local_diagnostic_path
+
+        return self._timeline_report.save(preview_id, select_local_diagnostic_path)
 
     def clear_history(self):
         with self._exclusive():
-            self._history.clear()
+            self._timeline_report.clear(self._history.clear)
 
     def _summary(self, status):
         rule = self._settings["AutoSwitch"]

@@ -1,7 +1,10 @@
 """Explain a recorded desktop state without scanning, writing or inferring actors."""
 
 from collections.abc import Mapping
+import json
 import math
+import secrets
+import threading
 
 from core.validation import resolve_guid
 
@@ -95,3 +98,48 @@ def timeline_preview(history, *, version):
         rows.append({"observed_at_ms": timestamp, "event": _EVENTS[kind], "evidence": _EVIDENCE[evidence],
                      "previous_plan": before, "expected_plan": expected, "observed_plan": observed})
     return {"app_version": version, "scope": "仅本次运行中观察到的最近 20 条；时间相邻不代表因果。", "events": rows}
+
+
+class TimelineReportPreview:
+    """One local preview. A newer preview or clear invalidates a pending save."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._current = None
+
+    def preview(self, collect, *, version):
+        with self._lock:
+            report = timeline_preview(collect(), version=version)
+            if not report["events"]:
+                self._current = None
+                return {**report, "preview_id": None}
+            preview_id = secrets.token_hex(16)
+            payload = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+            self._current = (preview_id, payload)
+            return {**report, "preview_id": preview_id}
+
+    def clear(self, purge):
+        with self._lock:
+            purge()
+            self._current = None
+
+    def save(self, preview_id, pick):
+        with self._lock:
+            preview = self._current
+            if type(preview_id) is not str or preview is None or preview[0] != preview_id:
+                raise ValueError("预览已更新或清空，请重新预览后再保存。")
+        path = pick()
+        if path is None:
+            return False
+        with self._lock:
+            if self._current is not preview:
+                raise ValueError("预览已更新或清空，没有保存文件。")
+            try:
+                with path.open("x", encoding="utf-8", newline="\n") as handle:
+                    handle.write(preview[1])
+            except FileExistsError:
+                raise ValueError("未覆盖现有文件。请另选一个文件名。") from None
+            except OSError:
+                raise ValueError("未能保存诊断记录，请另选本机文件夹。") from None
+            self._current = None
+        return True

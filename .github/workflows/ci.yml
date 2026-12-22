@@ -29,6 +29,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -X utf8 -m unittest discover -s tests/python -p test_query_mcp.py -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify local automation explanation and redacted export
+        run: python -X utf8 -m unittest discover -s tests/python -p test_switch_explanation.py -v
       - name: Read real Windows plan and sensor state without writes
         run: python -X utf8 tests/windows/read_query_smoke.py
   test-and-build:
