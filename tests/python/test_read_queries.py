@@ -127,6 +127,32 @@ class ReadQueryTests(unittest.TestCase):
         self.assertEqual(data["settings"], [])
         self.assertIsNone(data["plan_id"])
 
+    def test_explicit_settings_scope_can_read_an_inactive_plan_without_using_live_active_id(self):
+        group, setting = next(iter(read_power_settings.CATALOG))
+        row = {"GroupId": group, "SettingId": setting, "AcValue": 100, "DcValue": 0,
+               "Choices": [], "Min": 0, "Max": 100, "Increment": 1}
+        reader, snapshot = self.settings_reader([row])
+        snapshot.return_value["PlanId"] = INACTIVE
+        data = reader.list_power_settings(INACTIVE)
+        snapshot.assert_called_once_with(INACTIVE)
+        self.assertEqual((data["status"], data["scope"], data["plan_id"]),
+                         ("available", "selected_plan_allowlist", INACTIVE))
+        self.assertEqual(data["settings"][0]["dc_value"], 0)
+
+    def test_explicit_settings_scope_blocks_unknown_malformed_and_removed_plan(self):
+        reader, snapshot = self.settings_reader([])
+        self.assertEqual(reader.list_power_settings("/setactive")["reason"], "invalid_plan_id")
+        self.inventory.assert_not_called()
+        absent = "33333333-3333-4333-8333-333333333333"
+        self.assertEqual(reader.list_power_settings(absent)["reason"], "plan_not_found")
+        snapshot.assert_not_called()
+        original = self.inventory.return_value
+        self.inventory.side_effect = [original, PlanInventory((original.rows[0],), True)]
+        snapshot.return_value["PlanId"] = INACTIVE
+        result = reader.list_power_settings(INACTIVE)
+        self.assertEqual(result["reason"], "selected_plan_disappeared_or_unverified")
+        self.assertEqual(result["settings"], [])
+
     def test_settings_reject_wrong_plan_or_duplicate_rows(self):
         group, setting = next(iter(read_power_settings.CATALOG))
         row = {"GroupId": group, "SettingId": setting}

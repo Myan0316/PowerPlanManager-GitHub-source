@@ -72,6 +72,21 @@ class QueryCliTests(unittest.TestCase):
         provider.return_value.get_power_state.assert_called_once_with()
         provider.return_value.get_sensor_snapshot.assert_not_called()
 
+    def test_explicit_base_never_bypasses_permission_or_dispatches_invalid_input(self):
+        base = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
+        provider = Mock()
+        provider.return_value.list_power_settings.return_value = {"scope": "selected_plan_allowlist"}
+        code, _ = query_cli.execute(["list_power_settings", base], allowed=lambda: False, make_queries=provider)
+        self.assertEqual(code, 3)
+        code, result = query_cli.execute(["list_power_settings", "/setactive"],
+                                         allowed=lambda: True, make_queries=provider)
+        self.assertEqual((code, result["reason"]), (2, "invalid_plan_id"))
+        provider.assert_not_called()
+        code, result = query_cli.execute(["list_power_settings", base],
+                                         allowed=lambda: True, make_queries=provider)
+        self.assertEqual((code, result["result"]["scope"]), (0, "selected_plan_allowlist"))
+        provider.return_value.list_power_settings.assert_called_once_with(base.lower())
+
     def test_help_has_machine_readable_output(self):
         out = StringIO()
         self.assertEqual(query_cli.main(["--help"], out), 0)

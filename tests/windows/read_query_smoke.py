@@ -22,8 +22,8 @@ def main():
         folder = Path(profile) / "PowerPlanManager"
         env = dict(os.environ, LOCALAPPDATA=profile)
 
-        def call(tool, status=0):
-            proc = subprocess.run([sys.executable, str(CLI), tool], env=env,
+        def call(tool, *args, status=0):
+            proc = subprocess.run([sys.executable, str(CLI), tool, *args], env=env,
                                   capture_output=True, text=True, timeout=40)
             check(proc.returncode == status and not proc.stderr, "Unexpected CLI process result: " + tool)
             return json.loads(proc.stdout)
@@ -49,6 +49,9 @@ def main():
               metadata["plan_id"] == first["active_plan_id"] and
               all(row["writable"] is False for row in metadata["settings"]),
               "No verified Windows settings for the active plan")
+        selected = call("list_power_settings", first["active_plan_id"])["result"]
+        check(selected["scope"] == "selected_plan_allowlist" and selected["settings"] == metadata["settings"],
+              "Explicit plan read did not match the same active plan")
         after = call("get_power_state")["result"]
         check(after["complete"] and first["active_plan_id"] == after["active_plan_id"],
               "Active plan differed after read-only queries")

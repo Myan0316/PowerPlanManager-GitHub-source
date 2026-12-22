@@ -125,17 +125,39 @@ class ReadOnlyQueries:
         except (KeyError, OSError, RuntimeError, TypeError, ValueError):
             return result("unavailable", "read_failed")
 
-    def list_power_settings(self):
+    def _verify_base(self, plan_id):
+        data = self._read_inventory()
+        if not isinstance(data, PlanInventory) or data.complete is not True:
+            return "incomplete_inventory"
+        ids = [resolve_guid(row["id"]) for row in data.rows]
+        if len(set(ids)) != len(ids):
+            return "ambiguous_inventory"
+        return None if plan_id in ids else "plan_not_found"
+
+    def list_power_settings(self, base_plan_id=None):
+        scope = "active_plan_allowlist" if base_plan_id is None else "selected_plan_allowlist"
+
         def result(status, reason, plan_id=None, observed_at=None, rows=(), omitted=0):
             return {"status": status, "reason": reason, "source": "windows.powercfg.query",
-                    "scope": "active_plan_allowlist", "plan_id": plan_id,
+                    "scope": scope, "plan_id": plan_id,
                     "observed_at_ms": observed_at, "settings": list(rows), "omitted_count": omitted}
 
-        before = self.get_power_state()
-        if not before["complete"]:
-            return result("unavailable", before["reason"])
-        plan_id = before["active_plan_id"]
         try:
+            plan_id = resolve_guid(base_plan_id) if base_plan_id is not None else None
+        except ValueError:
+            return result("unavailable", "invalid_plan_id")
+        if not self._supported:
+            return result("unavailable", "unsupported_platform")
+        try:
+            if base_plan_id is None:
+                before = self.get_power_state()
+                if not before["complete"]:
+                    return result("unavailable", before["reason"])
+                plan_id = before["active_plan_id"]
+            else:
+                problem = self._verify_base(plan_id)
+                if problem:
+                    return result("unavailable", problem)
             evidence = self._read_power_settings(plan_id)
             observed_at = self._clock()
             if not _timestamp(observed_at):
@@ -146,13 +168,16 @@ class ReadOnlyQueries:
             projected = project(evidence["Settings"])
             if projected is None:
                 return result("unavailable", "unverified_settings")
+            if base_plan_id is None:
+                after = self.get_power_state()
+                if not after["complete"] or after["active_plan_id"] != plan_id:
+                    return result("unavailable", "active_plan_changed_or_unverified")
+            elif self._verify_base(plan_id):
+                return result("unavailable", "selected_plan_disappeared_or_unverified")
         except PermissionError:
             return result("unavailable", "permission_denied")
-        except (OSError, RuntimeError, TypeError, ValueError):
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
             return result("unavailable", "read_failed")
-        after = self.get_power_state()
-        if not after["complete"] or after["active_plan_id"] != plan_id:
-            return result("unavailable", "active_plan_changed_or_unverified")
         rows, omitted = projected
         verified = sum(row["value_status"] == "available" for row in rows)
         status = "available" if verified and verified == len(rows) else "partial" if verified else "unavailable"

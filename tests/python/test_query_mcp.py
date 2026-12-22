@@ -79,7 +79,10 @@ class QueryMcpTests(unittest.IsolatedAsyncioTestCase):
             response = await client.call_tool("get_power_state", {})
             self.assertFalse(response.is_error)
             self.assertFalse((await client.call_tool("list_power_settings", {})).is_error)
-            self.assertEqual(dispatched, [["get_power_state"], ["list_power_settings"]])
+            base = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
+            self.assertFalse((await client.call_tool("list_power_settings", {"plan_id": base})).is_error)
+            self.assertEqual(dispatched, [["get_power_state"], ["list_power_settings"],
+                                          ["list_power_settings", base.lower()]])
 
 
 if __name__ == "__main__":
