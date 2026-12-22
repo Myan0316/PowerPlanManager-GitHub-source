@@ -385,6 +385,34 @@ const preferences = (() => {
       slot.append(button("导出全部 " + names.length + " 项", () => save(names)), button("取消", clearSource));
     });
     const trialButton = button("试匹配", () => work(async () => {
+      trial.textContent = "";
+      if (api.preview_auto_rule) {
+        const result = await api.preview_auto_rule(current());
+        if (result.simulated_enable) trial.append(element("p", "规则草稿未启用；以下只预演启用后的结果。"));
+        if (result.paused) trial.append(element("p", "正在运行的规则已暂停；预演不会恢复它。"));
+        const labels = {
+          write_unconfirmed: "上次写入结果未确认，请先回首页刷新核对。",
+          snapshot_changed: "读取时计划或本轮规则已变化，请重新预演。",
+          inventory_unverified: "未能核对完整计划和当前启用项。",
+          higher_priority_unverified: "无法核对应用是否匹配，不能预测切换。",
+          restore_missing: "未找到恢复计划，请先选择可用的恢复目标。",
+          target_missing: "未找到目标计划，请先选择可用的电源计划。",
+          manual_override: "本轮已手动接管，规则不会覆盖当前选择。",
+          active_round_conflicts_with_draft: "当前轮次仍由已保存的规则控制。草稿不会在本轮直接生效；保存时须先选择恢复、保留或取消。",
+          no_match: "尚未发现匹配的进程，请核对应用的主程序名称。",
+        };
+        const names = result.states?.flatMap(row => row.matched_names) || [];
+        if (names.length) trial.append(element("p", "命中 " + names.length + " 个应用 · " + names.join("、")));
+        const planName = id => plans.find(plan => plan.id === id)?.name || "待核对";
+        if (result.status === "switch") trial.append(element("p", "将切换到「" + planName(result.target) + "」。"));
+        else if (result.status === "keep") trial.append(element("p", "目标已经启用，不会重复切换。"));
+        else if (result.status === "cooldown") trial.append(element("p", "匹配应用均已退出；冷却后核对并恢复。"));
+        else trial.append(element("p", labels[result.reason] || "无法核对规则。"));
+        if (result.restore_target) trial.append(element("p", "最终恢复到「" + planName(result.restore_target) +
+          "」；冷却 " + result.cooldown_seconds + " 秒。" + (result.restore_basis === "first_winner" ? "沿用本轮开始时的策略。" : "")));
+        trial.append(element("p", "本次未保存规则，也未切换计划。"));
+        return;
+      }
       const matches = await api.check_processes(names);
       trial.textContent = matches.length ? "命中 " + matches.length + " 个应用 · " + matches.join("、") :
         "尚未发现匹配的进程，请核对游戏或应用的主程序名称。";
@@ -562,6 +590,7 @@ const preferences = (() => {
     save.id = "rule-save";
     actions().append(button("取消", close), save);
     function describe() {
+      trial.textContent = "";
       const config = current();
       const fixed = restore.value === "plan";
       fallback.parentElement.hidden = !fixed;

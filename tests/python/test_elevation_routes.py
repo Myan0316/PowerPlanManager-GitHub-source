@@ -63,6 +63,60 @@ class PlanApiTests(unittest.TestCase):
             reader.return_value.list_power_settings.assert_called_once_with(es.PLAN_A)
             execute.assert_not_called()
 
+    def test_auto_rule_preview_proves_one_local_snapshot_without_writes_or_config_changes(self):
+        first = [{"id": es.PLAN_A, "name": "基底", "active": True},
+                 {"id": es.PLAN_B, "name": "游戏", "active": False}]
+        valid = {"Enabled": False, "Processes": ["game.exe"], "TargetPlan": es.PLAN_B, "Restore": "previous"}
+        with patch.object(api_module.power_plans, "list_plans", return_value=first), \
+                patch.object(api_module.processes, "process_names", return_value={"game.exe"}) as names, \
+                patch.object(api_module.power_plans, "activate") as activate, \
+                patch.object(api_module.app_settings, "save_settings") as save:
+            result = self.api.preview_auto_rule(valid)
+            self.assertEqual((result["status"], result["target"], result["restore_target"]),
+                             ("switch", es.PLAN_B, es.PLAN_A))
+            self.assertTrue(result["simulated_enable"])
+            self.assertTrue(result["read_only"])
+            names.assert_called_once_with()
+            activate.assert_not_called()
+            save.assert_not_called()
+            self.assertFalse(self.api._settings["AutoSwitch"]["Enabled"])
+
+    def test_auto_rule_preview_stops_on_inventory_drift_and_failed_process_snapshot(self):
+        first = [{"id": es.PLAN_A, "name": "基底", "active": True},
+                 {"id": es.PLAN_B, "name": "游戏", "active": False}]
+        second = [{**row, "active": not row["active"]} for row in first]
+        valid = {"Enabled": True, "Processes": ["game.exe"], "TargetPlan": es.PLAN_B}
+        with patch.object(api_module.power_plans, "list_plans", side_effect=[first, second]), \
+                patch.object(api_module.processes, "process_names", return_value={"game.exe"}):
+            self.assertEqual(self.api.preview_auto_rule(valid)["reason"], "snapshot_changed")
+        with patch.object(api_module.power_plans, "list_plans", return_value=first), \
+                patch.object(api_module.processes, "process_names", side_effect=OSError("不可用")):
+            self.assertEqual(self.api.preview_auto_rule(valid)["reason"], "higher_priority_unverified")
+        self.api._unknown_state = True
+        with patch.object(api_module.power_plans, "list_plans") as read:
+            self.assertEqual(self.api.preview_auto_rule(valid)["reason"], "write_unconfirmed")
+            read.assert_not_called()
+
+    def test_auto_rule_preview_does_not_predict_covering_external_plan_or_inherit_old_round(self):
+        active_round = {"engaged": True, "round": 1, "target": es.PLAN_B, "restore": es.PLAN_A,
+                        "overridden": False, "paused": False}
+        saved = api_module.app_settings.validate_autoswitch({
+            "Enabled": True, "Processes": ["game.exe"], "TargetPlan": es.PLAN_B})
+        self.api._settings["AutoSwitch"] = saved
+        inventory = [{"id": es.PLAN_A, "name": "日常", "active": False},
+                     {"id": es.PLAN_B, "name": "游戏", "active": False},
+                     {"id": es.PLAN_C, "name": "外部切到此计划", "active": True}]
+        with patch.object(self.api._switcher, "status", return_value=active_round), \
+                patch.object(api_module.power_plans, "list_plans", return_value=inventory), \
+                patch.object(api_module.processes, "process_names", return_value=set()):
+            result = self.api.preview_auto_rule(saved)
+            self.assertEqual((result["status"], result["reason"], result["target"]),
+                             ("held", "manual_override", None))
+            inventory[1]["active"], inventory[2]["active"] = True, False
+            proposed = {**saved, "TargetPlan": es.PLAN_C}
+            self.assertEqual(self.api.preview_auto_rule(proposed)["reason"], "active_round_conflicts_with_draft")
+            self.assertEqual(self.api.preview_auto_rule(saved)["status"], "cooldown")
+
     def install_copy_preview(self):
         from desktop.draft_copy_preflight import CopyPreflight
         from test_draft_copy_review import MAXIMUM, evidence, raw

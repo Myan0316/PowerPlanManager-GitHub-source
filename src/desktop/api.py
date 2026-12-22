@@ -311,6 +311,47 @@ class PlanApi:
     def preview_processes(self, names, incoming):
         return app_list.preview(names, incoming)
 
+    def preview_auto_rule(self, draft):
+        """Read one Windows snapshot; do not save, set active, or change round state."""
+        from dataclasses import replace
+        from core.rule_preview import Round, preview_rules, single_rule
+
+        rule = single_rule(draft)
+        if self._unknown_state:
+            return {"status": "blocked", "reason": "write_unconfirmed"}
+        runtime = self._switcher.status()
+        try:
+            before = power_plans.list_plans()
+            try:
+                observed = [{"name": name} for name in processes.process_names()]
+            except (OSError, RuntimeError, ValueError):
+                observed = None
+            after = power_plans.list_plans()
+        except (OSError, RuntimeError, ValueError):
+            after = before = []
+
+        def fingerprint(rows):
+            return {row["id"]: (row["name"], row["active"]) for row in rows}
+
+        def round_identity(value):
+            return tuple(value[key] for key in ("engaged", "round", "restore", "overridden", "paused"))
+
+        if (self._unknown_state or round_identity(runtime) != round_identity(self._switcher.status())
+                or fingerprint(before) != fingerprint(after)):
+            return {"status": "blocked", "reason": "snapshot_changed"}
+        context = None
+        if runtime["engaged"]:
+            saved = self._settings["AutoSwitch"]
+            active = [row["id"] for row in after if row["active"]]
+            # The background scan may not have observed an external switch
+            # yet. Independently seeing it must still hold the current plan.
+            overridden = runtime["overridden"] or len(active) == 1 and active[0] != runtime["target"]
+            if not overridden and app_settings.validate_autoswitch(draft) != saved:
+                return {"status": "blocked", "reason": "active_round_conflicts_with_draft"}
+            context = Round("current_rule", runtime["restore"], saved["CooldownSeconds"], overridden)
+        result = preview_rules([replace(rule, enabled=True)], after, observed, running_round=context)
+        return {**result, "simulated_enable": not rule.enabled, "paused": runtime["paused"]}
+
     def behavior(self):
         result = {"settings": self._settings, "status": self._switcher.status()}
         try:

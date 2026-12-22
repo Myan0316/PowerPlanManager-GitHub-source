@@ -48,6 +48,24 @@ def draft_copy_readback(active_id, metadata):
     return raw
 
 
+def rule_preview_readback(active_id):
+    from core.power_plans import list_plans
+    from core.processes import process_names
+    from core.rule_preview import preview_rules, single_rule
+
+    before = list_plans()
+    name = Path(sys.executable).name.lower()
+    running = [{"name": item} for item in process_names()]
+    draft = {"Enabled": True, "Processes": [name], "TargetPlan": active_id}
+    observed = preview_rules([single_rule(draft)], before, running)
+    check(observed["status"] == "keep" and observed["read_only"] and observed["target"] == active_id
+          and observed["restore_target"] == active_id and name in observed["states"][0]["matched_names"],
+          "Read-only rule preview could not match this running Python or explain the already active plan.")
+    check({(p["id"], p["name"], p["active"]) for p in before} ==
+          {(p["id"], p["name"], p["active"]) for p in list_plans()},
+          "One-shot rule preview changed the Windows inventory.")
+
+
 def main():
     if os.name != "nt":
         raise RuntimeError("This smoke check needs Windows.")
@@ -90,6 +108,7 @@ def main():
               review["limitations"] and isinstance(review["conflicts"], list),
               "Read-only configuration review did not use the verified plan snapshot")
         raw = draft_copy_readback(first["active_plan_id"], selected)
+        rule_preview_readback(first["active_plan_id"])
         preview = call("preview_preset", raw)["result"]
         proposed = call("propose_preset", json.dumps({
             "intent": "Windows read-only integration", "draft": json.loads(raw),

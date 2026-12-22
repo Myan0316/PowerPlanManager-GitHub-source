@@ -141,6 +141,16 @@ function fixture() {
       {name:"game.exe", title:"游戏"}, {name:"GAME.EXE", title:"另一个窗口"}
     ]}),
     check_processes: async names => { test.scans.push(names); return names.filter(n => n === "game.exe"); },
+    preview_auto_rule: async draft => {
+      test.scans.push(draft.Processes);
+      const matched=draft.Processes.filter(n=>n==="game.exe");
+      const base=test.plans.find(p=>p.active).id;
+      return {status: draft.TargetPlan ? "switch" : "blocked",
+        reason:draft.TargetPlan ? "highest_priority_match" : "target_missing",
+        target:draft.TargetPlan,restore_target:draft.Restore==="plan" ? draft.RestorePlan : base,
+        restore_basis:draft.Restore,cooldown_seconds:draft.CooldownSeconds,
+        states:[{matched_names:matched}],simulated_enable:!draft.Enabled};
+    },
     preview_processes: async (existing, incoming) => {
       const names = [...new Set([...existing,...incoming.map(name=>name.toLowerCase())])];
       const added = names.filter(name=>!existing.includes(name));
@@ -417,6 +427,7 @@ function geometry(scale) {
     const activationY = () => p.locator("#activate").evaluate(n=>n.getBoundingClientRect().y);
     const beforeLongSample = await activationY();
     await p.evaluate(() => showHardware(window.hardwareFixture([{name:"显卡".repeat(80),usage:100,clock:3500}],100)));
+    assert.ok((await p.locator("#monitor .hardware-gpu").first().textContent()).includes("显卡".repeat(80)));
     assert.equal(await activationY(),beforeLongSample);
     report.checks.push("battery unavailable, double commit blocked, apply and restore, reuse, explicit monitor sampling and pause");
     await click("[data-tool=advanced]");
@@ -495,6 +506,8 @@ function geometry(scale) {
     await settingsIdle();
     assert.deepEqual(await read("scans"),[["game.exe","test.exe"]]);
     assert.deepEqual(await read("rules"),[]);
+    await settingsDialog.getByText(/未启用；以下只预演启用后的结果/).waitFor();
+    await settingsDialog.getByText(/未找到目标计划/).waitFor();
     await click("#rule-create");
     await idle();
     await click("#close-panel");
@@ -512,6 +525,13 @@ function geometry(scale) {
     await idle();
     assert.deepEqual((await read("writes")).at(-1),["create",false]);
     assert.equal(await p.locator("#rule-target-plan").inputValue(),(await read("plans")).at(-1).id);
+    const beforeTrial = await read("writes");
+    await click("#check-processes");
+    await settingsIdle();
+    await settingsDialog.getByText(/将切换到「.+」/).waitFor();
+    await settingsDialog.getByText(/最终恢复到「.+」；冷却 8 秒/).waitFor();
+    assert.deepEqual(await read("writes"),beforeTrial);
+    assert.deepEqual(await read("rules"),[]);
     await click("#rule-enabled");
     assert.match(await p.locator("#rule-preview").textContent(),/全部退出 8 秒后恢复上一个计划/);
     await shot("rule-wizard");
