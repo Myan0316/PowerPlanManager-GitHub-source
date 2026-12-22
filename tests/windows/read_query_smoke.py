@@ -45,6 +45,7 @@ def draft_copy_readback(active_id, metadata):
     after = {(p["id"], p["name"], p["active"]) for p in list_plans()}
     check(before == after, "Read-only copy review changed the Windows inventory")
     print("Windows copy preflight read-only: full baseline reverified, nothing created or enabled PASS")
+    return raw
 
 
 def main():
@@ -88,14 +89,25 @@ def main():
         check(review["plan_id"] == first["active_plan_id"] and review["status"] == selected["status"] and
               review["limitations"] and isinstance(review["conflicts"], list),
               "Read-only configuration review did not use the verified plan snapshot")
-        draft_copy_readback(first["active_plan_id"], selected)
+        raw = draft_copy_readback(first["active_plan_id"], selected)
+        preview = call("preview_preset", raw)["result"]
+        proposed = call("propose_preset", json.dumps({
+            "intent": "Windows read-only integration", "draft": json.loads(raw),
+            "reasons": ["disposable draft only"],
+        }))["result"]
+        check(preview["status"] == "preview_only" and proposed["preview"] == preview
+              and proposed["draft"] == json.loads(raw) and not proposed["saved"] and not proposed["system_write"],
+              "Preview/proposal did not use the same verified Windows data")
         after = call("get_power_state")["result"]
         check(after["complete"] and first["active_plan_id"] == after["active_plan_id"],
               "Active plan differed after read-only queries")
+        check(call("list_power_settings")["result"]["settings"] == metadata["settings"],
+              "Draft queries changed a base setting")
         check(settings.read_text(encoding="utf-8") == granted and list(folder.iterdir()) == [settings],
               "Query wrote or created settings files")
         settings.write_text('{"ExternalReadOnly": false}', encoding="utf-8")
         check(call("get_sensor_snapshot", status=3)["status"] == "denied", "Revocation did not hold")
+        check(call("preview_preset", raw, status=3)["status"] == "denied", "Draft permission revocation did not hold")
         print("Windows read-only CLI: opt-out, verified state, single-sample semantics, unchanged plan, revocation PASS")
 
 

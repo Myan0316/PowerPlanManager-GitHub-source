@@ -3,7 +3,7 @@
 import json
 import sys
 
-from query_cli import PLAN_QUERIES, execute
+from query_cli import DRAFT_QUERIES, PLAN_QUERIES, execute
 from core.validation import GUID_TEXT, resolve_guid
 
 
@@ -19,18 +19,42 @@ def build_server(run_query=execute):
         "list_power_settings": "Read allowlisted settings and AC/DC values of a verified plan; default: active plan.",
         "review_plan": "Check verified plan settings for known conflicts, possible tradeoffs and missing evidence.",
         "explain_setting": "Explain one allowlisted power setting; general guidance only, no local values.",
+        "preview_preset": "Validate a single supply-side draft against current Windows values; does not apply or save.",
+        "propose_preset": "Prepare a pasteable, checked draft from explicit proposals; never applies, saves or grants permission.",
     }
     empty_schema = {"type": "object", "properties": {}, "additionalProperties": False}
     guid_schema = {"type": "string", "pattern": "^" + GUID_TEXT.replace("a-f", "a-fA-F") + "$"}
     plan_schema = {"type": "object", "properties": {"plan_id": guid_schema}, "additionalProperties": False}
     setting_schema = {"type": "object", "properties": {"group_id": guid_schema, "setting_id": guid_schema},
                       "required": ["group_id", "setting_id"], "additionalProperties": False}
+    change_properties = {"group_id": guid_schema, "setting_id": guid_schema,
+                         "value": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+                         "unit": {"enum": ["s", "%", None]}}
+    draft_properties = {
+        "schema_version": {"type": "integer", "const": 1}, "plan_id": guid_schema,
+        "supply": {"enum": ["ac", "dc"]},
+        "changes": {"type": "array", "minItems": 1, "maxItems": 5, "items": {
+            "type": "object", "properties": change_properties,
+            "required": list(change_properties), "additionalProperties": False}},
+    }
+    draft_schema = {"type": "object", "properties": draft_properties,
+                    "required": list(draft_properties), "additionalProperties": False}
+    proposal_schema = {"type": "object", "additionalProperties": False,
+                       "required": ["intent", "draft", "reasons"],
+                       "properties": {"intent": {"type": "string", "minLength": 1, "maxLength": 200},
+                                      "draft": draft_schema,
+                                      "reasons": {"type": "array", "minItems": 1, "maxItems": 5,
+                                                  "items": {"type": "string", "minLength": 1, "maxLength": 240}}}}
 
     def schema(name):
         if name in PLAN_QUERIES:
             return plan_schema
         if name == "explain_setting":
             return setting_schema
+        if name == "preview_preset":
+            return draft_schema
+        if name == "propose_preset":
+            return proposal_schema
         return empty_schema if name in descriptions else None
 
     annotations = ToolAnnotations(readOnlyHint=True, destructiveHint=False,
@@ -46,7 +70,14 @@ def build_server(run_query=execute):
     async def call_tool(context, params):
         args = [params.name]
         options = params.arguments
-        valid = params.name in descriptions and params.name != "explain_setting" and options in (None, {})
+        valid = params.name in descriptions and params.name not in {"explain_setting", *DRAFT_QUERIES} and options in (None, {})
+        if (params.name in DRAFT_QUERIES and type(options) is dict
+                and set(options) == set(schema(params.name)["required"])):
+            try:
+                args.append(json.dumps(options, allow_nan=False, ensure_ascii=False, separators=(",", ":")))
+                valid = True
+            except (ValueError, TypeError, RecursionError):
+                valid = False
         if (params.name == "explain_setting" and isinstance(options, dict)
                 and set(options) == {"group_id", "setting_id"}):
             try:

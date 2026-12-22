@@ -122,7 +122,27 @@ class QueryCliTests(unittest.TestCase):
         self.assertEqual(query_cli.main(["--help"], out), 0)
         self.assertEqual(len(out.getvalue().splitlines()), 1)
         self.assertEqual(set(json.loads(out.getvalue())["queries"]), {
-            "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings", "review_plan", "explain_setting"})
+            "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings", "review_plan",
+            "explain_setting", "preview_preset", "propose_preset"})
+
+    def test_draft_adapter_is_permission_gated_and_opening_no_writer(self):
+        plan_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        draft = {"plan_id": plan_id, "schema_version": 1, "supply": "dc", "changes": [{
+            "group_id": "7516b95f-f776-4464-8c53-06167f40cc99",
+            "setting_id": "3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e", "value": 110, "unit": "s",
+        }]}
+        raw = json.dumps(draft)
+        proposal = json.dumps({"draft": draft, "intent": "更早熄屏", "reasons": ["试用电池时调整熄屏"]})
+        provider = Mock()
+        for name, payload in (("preview_preset", raw), ("propose_preset", proposal)):
+            self.assertEqual(query_cli.execute([name, payload], allowed=lambda: False, make_queries=provider)[0], 3)
+            self.assertEqual(query_cli.execute([name, "{\"confirmed\":true}"], allowed=lambda: True,
+                                               make_queries=provider)[0], 2)
+        provider.assert_not_called()
+        provider.return_value.list_power_settings.return_value = {"status": "unavailable", "plan_id": plan_id}
+        self.assertEqual(query_cli.execute(["propose_preset", proposal], allowed=Mock(side_effect=[True, False]),
+                                           make_queries=provider)[0], 3)
+        provider.return_value.list_power_settings.assert_called_once_with(plan_id)
 
 
 if __name__ == "__main__":

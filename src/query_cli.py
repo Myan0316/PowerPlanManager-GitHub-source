@@ -7,12 +7,15 @@ import json
 import sys
 
 from core import app_settings
+from core.preset_draft import preview_draft, propose_preset
 from core.read_queries import QUERY_NAMES, ReadOnlyQueries
 from core.setting_explanation import UnsupportedSettingError, explain_setting
 from core.validation import resolve_guid
 
 
 PLAN_QUERIES = ("list_power_settings", "review_plan")
+DRAFT_QUERIES = {"preview_preset": preview_draft, "propose_preset": propose_preset}
+_BARE_QUERIES = set(QUERY_NAMES) - {"explain_setting", *DRAFT_QUERIES}
 
 
 def _allowed():
@@ -27,15 +30,26 @@ def execute(arguments, *, allowed=_allowed, make_queries=ReadOnlyQueries):
     if arguments == ["--help"]:
         return 0, {"command": "python src/query_cli.py <query>", "queries": list(QUERY_NAMES),
                    "optional_arguments": {name: ["plan_id"] for name in PLAN_QUERIES},
-                   "required_arguments": {"explain_setting": ["group_id", "setting_id"]}}
+                   "required_arguments": {"explain_setting": ["group_id", "setting_id"],
+                                          **{name: ["json"] for name in DRAFT_QUERIES}}}
     selected_base = len(arguments) == 2 and arguments[0] in PLAN_QUERIES
+    draft_query = len(arguments) == 2 and arguments[0] in DRAFT_QUERIES
     explaining = len(arguments) == 3 and arguments[0] == "explain_setting"
-    if not (selected_base or explaining or
-            (len(arguments) == 1 and arguments[0] in QUERY_NAMES and arguments[0] != "explain_setting")):
+    if not (selected_base or draft_query or explaining or
+            (len(arguments) == 1 and arguments[0] in _BARE_QUERIES)):
         return 2, {"status": "error", "reason": "unknown_query_or_arguments"}
     if not allowed():
         return 3, {"status": "denied", "reason": "external_read_not_enabled"}
     query = arguments[0]
+    if draft_query:
+        try:
+            # Defer even creating the provider until all inputs are validated.
+            result = DRAFT_QUERIES[query](arguments[1], lambda plan: make_queries().list_power_settings(plan))
+        except ValueError:
+            return 2, {"status": "error", "reason": "invalid_preset_draft"}
+        if not allowed():
+            return 3, {"status": "denied", "reason": "external_read_not_enabled"}
+        return 0, {"query": query, "result": result}
     if explaining:
         try:
             result = explain_setting(*arguments[1:])

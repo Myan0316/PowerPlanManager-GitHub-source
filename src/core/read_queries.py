@@ -11,7 +11,8 @@ from core.read_power_settings import project
 from core.validation import resolve_guid
 
 
-QUERY_NAMES = ("get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings", "review_plan", "explain_setting")
+QUERY_NAMES = ("get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings",
+               "review_plan", "explain_setting", "preview_preset", "propose_preset")
 _STATIC_QUERIES = ("get_capabilities", "explain_setting")
 _MAX_SAMPLE_AGE_MS = 5000
 

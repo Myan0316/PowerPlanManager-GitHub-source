@@ -1,6 +1,7 @@
 """Validate a pasted assistant draft and build a read-only preview from Windows evidence."""
 
 import json
+import unicodedata
 
 from core.plan_review import review_snapshot
 from core.read_power_settings import CATALOG, uint32
@@ -25,7 +26,7 @@ def _bad_number(_):
     raise DraftFormatError("草案只能使用有效整数。")
 
 
-def parse_draft(raw):
+def _object(raw):
     if type(raw) is not str or len(raw) > _LIMIT:
         raise DraftFormatError("只接受不超过 8192 字符的 JSON 草案。")
     try:
@@ -34,6 +35,11 @@ def parse_draft(raw):
         raise
     except (ValueError, RecursionError):
         raise DraftFormatError("草案不是有效 JSON，请只粘贴 JSON 对象。") from None
+    return payload
+
+
+def parse_draft(raw):
+    payload = _object(raw)
     if (type(payload) is not dict or set(payload) != {"schema_version", "plan_id", "supply", "changes"}
             or type(payload["schema_version"]) is not int or payload["schema_version"] != 1
             or payload["supply"] not in ("ac", "dc") or type(payload["changes"]) is not list
@@ -65,8 +71,10 @@ def preview_draft(raw, read_base):
     plan_id, side, changes = parse_draft(raw)
     snapshot = read_base(plan_id)
     rows = []
+    skipped = []
     issues = []
-    result = {"status": "blocked", "plan_id": plan_id, "supply": side, "changes": rows, "issues": issues}
+    result = {"status": "blocked", "plan_id": plan_id, "supply": side,
+              "changes": rows, "skipped": skipped, "issues": issues}
     if snapshot["status"] not in ("available", "partial") or snapshot["plan_id"] != plan_id:
         issues.append("无法核对所选基底。请刷新计划或重新提供现有计划的 GUID。")
         return result
@@ -76,14 +84,18 @@ def preview_draft(raw, read_base):
         name, _, unit, _ = CATALOG[key]
         if not row or row["value_status"] != "available" or not row["allowed_values"]:
             issues.append(f"{name}：本机参数或当前值无法核对。")
+            skipped.append({"input_index": index, "name": name, "reason": "unverified"})
             continue
         current = row[side + "_value"]
         if not _within(value, row["allowed_values"]):
             issues.append(f"{name}：目标值超出本机范围、枚举或步长，未进行换算或钳制。")
+            skipped.append({"input_index": index, "name": name, "reason": "out_of_domain"})
             continue
         row[side + "_value"] = value
         if value != current:
             rows.append({"input_index": index, "name": name, "before": current, "after": value, "unit": unit})
+        else:
+            skipped.append({"input_index": index, "name": name, "reason": "unchanged"})
     processor_keys = {key for key in CATALOG if CATALOG[key][2] == "%"}
     if processor_keys.intersection(changes) and not all(
             key in planned and planned[key]["value_status"] == "available" for key in processor_keys):
@@ -94,4 +106,39 @@ def preview_draft(raw, read_base):
         issues.append("没有实际变化，不会创建副本。")
     if rows and not issues:
         result["status"] = "preview_only"
+    return result
+
+
+def _advisory(text, limit):
+    if (type(text) is not str or not text.strip() or len(text) > limit
+            or any(unicodedata.category(char)[0] == "C" for char in text)):
+        raise DraftFormatError("意图和建议理由必须是有限长度的纯文本。")
+    return text.strip()
+
+
+def propose_preset(raw, read_base):
+    """Produce a pasteable local draft, never a saved draft or permission token."""
+    payload = _object(raw)
+    if type(payload) is not dict or set(payload) != {"intent", "draft", "reasons"}:
+        raise DraftFormatError("仅接受意图、草案和逐项理由。")
+    intent = _advisory(payload["intent"], 200)
+    draft = json.dumps(payload["draft"], allow_nan=False, ensure_ascii=False, separators=(",", ":"))
+    plan, side, targets = parse_draft(draft)
+    reasons = payload["reasons"]
+    if type(reasons) is not list or len(reasons) != len(targets):
+        raise DraftFormatError("每项参数须对应一条建议理由。")
+    reasons = [_advisory(item, 240) for item in reasons]
+    preview = preview_draft(draft, read_base)
+    result = {"status": preview["status"], "preview": preview, "local_confirmation": "required",
+              "system_write": False, "saved": False}
+    if preview["status"] == "preview_only":
+        # Drop no-ops. Keep only checked numeric data in the pasteable draft;
+        # user/model text is display-only and is not embedded in it.
+        accepted = {row["input_index"] for row in preview["changes"]}
+        indices = [i for i in range(len(targets)) if i in accepted]
+        canonical = [{"group_id": key[0], "setting_id": key[1], "value": value, "unit": CATALOG[key][2]}
+                     for i, (key, value) in enumerate(targets.items()) if i in accepted]
+        result.update(draft={"schema_version": 1, "plan_id": plan, "supply": side, "changes": canonical},
+                      intent=intent, reasons=[reasons[i] for i in indices],
+                      evidence_note="意图和理由为建议，不是实测结果。请在桌面重新预览并确认。")
     return result

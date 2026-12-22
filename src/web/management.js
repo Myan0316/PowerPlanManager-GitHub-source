@@ -466,6 +466,9 @@ function pastedDraftPanel(plan, body) {
       }
       list.append(item);
     }
+    for (const row of result.skipped || []) {
+      if (row.reason === "unchanged") list.append(element("li", row.name + "：与当前值相同，不修改。"));
+    }
     for (const issue of result.issues) list.append(element("li", issue));
     if (result.status === "preview_only") appendCopyPreflight(output, submitted);
     return "没有创建或启用电源计划。";

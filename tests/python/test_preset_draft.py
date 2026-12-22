@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import Mock
 
 import support
-from core.preset_draft import DraftFormatError, preview_draft
+from core.preset_draft import DraftFormatError, preview_draft, propose_preset
 from core.read_power_settings import CATALOG, project
 
 
@@ -47,6 +47,7 @@ class PastedDraftTests(unittest.TestCase):
         draft["changes"].extend(self.draft(self.display, 180)["changes"])
         result = self.preview(draft)
         self.assertEqual([item["input_index"] for item in result["changes"]], [1, 2])
+        self.assertEqual(result["skipped"], [{"input_index": 0, "name": "最小处理器状态", "reason": "unchanged"}])
         del draft["changes"][1]
         display = next(row for row in self.read.return_value["settings"] if row["setting_id"] == self.display[1])
         display["ac_value"] = 125
@@ -90,3 +91,33 @@ class PastedDraftTests(unittest.TestCase):
             with self.subTest(raw=raw[:20]), self.assertRaises(DraftFormatError):
                 preview_draft(raw, self.read)
         self.read.assert_not_called()
+
+    def test_proposal_returns_only_checked_changes_and_indexed_reasons(self):
+        draft = self.draft(self.minimum, 20, plan_id=support.PLAN_A.upper())
+        draft["changes"].extend(self.draft(self.maximum, 75)["changes"])
+        before = json.dumps(self.read.return_value, sort_keys=True)
+        proposal = {"intent": "希望低负载时更安静", "draft": draft,
+                    "reasons": ["保持原值", "尝试降低性能上限，不是实测降温"]}
+        result = propose_preset(json.dumps(proposal), self.read)
+        self.assertFalse(result["system_write"])
+        self.assertFalse(result["saved"])
+        self.assertEqual(result["local_confirmation"], "required")
+        self.assertEqual(result["draft"], self.draft(self.maximum, 75))
+        self.assertEqual(result["reasons"], proposal["reasons"][1:])
+        self.assertEqual(result["preview"]["changes"][0]["input_index"], 1)
+        self.assertEqual(json.dumps(self.read.return_value, sort_keys=True), before)
+        self.assertEqual(self.preview(result["draft"])["status"], "preview_only")
+
+    def test_invalid_proposal_does_not_read_and_invalid_live_value_does_not_issue_draft(self):
+        draft = self.draft(self.maximum, 77)
+        candidate = {"intent": "测试", "draft": draft, "reasons": ["试试这一项"]}
+        for item in ({**candidate, "confirmed": True}, {**candidate, "reasons": []},
+                     {**candidate, "reasons": ["行\n命令"]}, {**candidate, "intent": "x" * 201},
+                     {**candidate, "draft": {**draft, "supply": "both"}}):
+            with self.subTest(item=item), self.assertRaises(ValueError):
+                propose_preset(json.dumps(item), self.read)
+        self.read.assert_not_called()
+        result = propose_preset(json.dumps(candidate), self.read)
+        self.assertEqual(result["status"], "blocked")
+        self.assertNotIn("draft", result)
+        self.assertEqual(result["preview"]["skipped"][0]["reason"], "out_of_domain")
