@@ -473,6 +473,10 @@ window.workspace = (() => {
     }[evidence?.restore];
     if (basis && follow) {
       body.append(element("h3", "本轮依据与恢复"), element("p", basis), element("p", follow));
+      const matched = home.status?.matchedProcesses;
+      if (evidence.state === "matched" && Array.isArray(matched) && matched.length) {
+        body.append(element("p", "仍在等待：" + matched.join("、")));
+      }
     }
     const rule = home.settings?.AutoSwitch;
     if (rule?.TargetPlan) {

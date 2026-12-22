@@ -119,6 +119,30 @@ class WorkspaceTests(unittest.TestCase):
         self.switch.tick()
         self.assertEqual([B, A], self.writes)
 
+    def test_detail_names_only_currently_verified_matches_and_reentry_cancels_restore(self):
+        self.begin()
+        self.assertEqual(["game.exe", "studio.exe"], self.api.home_status()["status"]["matchedProcesses"])
+        self.running.remove("studio.exe")
+        self.switch.tick()
+        self.assertEqual(["game.exe"], self.api.home_status()["status"]["matchedProcesses"])
+        with patch.object(self.switch, "_list_processes", side_effect=OSError("private source")):
+            self.switch.tick()
+            home = self.api.home_status()
+            self.assertEqual([], home["status"]["matchedProcesses"])
+            self.assertEqual("unavailable", home["explanation"]["state"])
+        self.running.clear()
+        self.switch.tick()
+        self.assertTrue(self.switch.status()["cooling"])
+        self.now = 4
+        self.running.add("studio.exe")
+        self.switch.tick()
+        self.assertFalse(self.switch.status()["cooling"])
+        home = self.api.home_status()
+        self.assertEqual(["studio.exe"], home["status"]["matchedProcesses"])
+        self.assertEqual("matched", home["explanation"]["state"])
+        self.assertEqual([B], self.writes)
+        self.assertNotIn("studio.exe", str(self.api.preview_switch_timeline()))
+
     def test_runtime_status_match_cooldown_and_preferences(self):
         self.begin()
         self.assertIn("2 个应用", self.api.home_status()["summary"])

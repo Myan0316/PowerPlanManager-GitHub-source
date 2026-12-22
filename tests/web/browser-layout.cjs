@@ -29,7 +29,7 @@ fs.mkdirSync(out,{recursive:true});
       window.testState={fail:true,saves:[],preferenceWrites:[],previewReads:[],reportSaves:[],
         explanation:{state:'cooling',basis:'all_matches_exited',restore:'recheck_after_cooldown',remaining_seconds:3}};
       window.pywebview={api:{list_plans:async()=>plans,system_accent:async()=>'#16805d',mark_draft:()=>{},
-        home_status:async()=>({status:{enabled:false},unknown:false,
+        home_status:async()=>({status:{enabled:false,matchedProcesses:window.testState.matchedProcesses || []},unknown:false,
           explanation:structuredClone(window.testState.explanation)}),
         preview_switch_timeline:async()=>({app_version:'fixture',preview_id:'test-only-token',events:[
           {event:'本轮让位',evidence:'来源未确认',observed_plan:'计划 1'}]}),
@@ -234,6 +234,14 @@ fs.mkdirSync(out,{recursive:true});
     await page.getByText('已保存脱敏记录，没有上传。',{exact:true}).waitFor();
     assert.deepEqual(await page.evaluate(()=>testState.reportSaves),['test-only-token']);
     assert.equal(await saveReport.isDisabled(),true);
+    await page.locator('#close-panel').click();
+    await page.evaluate(async()=>{
+      window.testState.explanation={state:'matched',basis:'app_switched_to_target',restore:'after_all_matches_exit'};
+      window.testState.matchedProcesses=['studio.exe'];
+      await workspace.sync();
+    });
+    await page.locator('#live-plan').click();
+    assert.match(await explanation.textContent(),/仍在等待：studio\.exe/);
     await page.locator('#close-panel').click();
     report.checks.push('switch explanation displays cooldown and preserves uncertainty about the actor');
     await page.locator('#settings-button').click();

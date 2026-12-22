@@ -126,7 +126,7 @@ class AutoSwitcher:
         self._set_plan = None
         self._overridden = False
         self._cooldown_until = None
-        self._count = 0
+        self._matched = ()
         self._skipped = False
         self._switched = False
 
@@ -320,7 +320,8 @@ class AutoSwitcher:
                 "round": self._round,
                 "engaged": self._engaged,
                 "switched": self._switched,
-                "count": self._count,
+                "count": len(self._matched),
+                "matchedProcesses": [] if self._issue or self._paused else list(self._matched),
                 "target": self._config["TargetPlan"],
                 "restore": self._restore_target(),
                 "cooling": self._cooldown_until is not None,
@@ -394,7 +395,7 @@ class AutoSwitcher:
                         with self._lock:
                             if self._engaged and matched:
                                 self._cooldown_until = None
-                                self._count = len(matched)
+                                self._matched = tuple(matched)
                                 self._process = matched[0]
                         self._report_read("无法读取当前计划，等待下次核对。")
                     else:
@@ -409,10 +410,10 @@ class AutoSwitcher:
             engaged = self._engaged
         if not engaged:
             if matched:
-                self._engage(matched[0], config["TargetPlan"], len(matched))
+                self._engage(matched, config["TargetPlan"])
             return
 
-        # Engaged: detect manual override (another plan became active).
+        # Another plan may become active without trustworthy evidence of who changed it.
         with self._lock:
             check = not self._overridden
             set_plan = self._set_plan
@@ -428,17 +429,16 @@ class AutoSwitcher:
 
         if matched:
             with self._lock:
-                changed = (self._cooldown_until is not None or self._process != matched[0]
-                           or self._count != len(matched))
+                changed = self._cooldown_until is not None or self._matched != tuple(matched)
                 self._cooldown_until = None
                 self._process = matched[0]
-                self._count = len(matched)
+                self._matched = tuple(matched)
             if changed:
                 self._emit({"type": "matched", "process": matched[0],
                             "message": f"本轮匹配 {len(matched)} 个应用，继续等待全部退出。"})
             return
         with self._lock:
-            self._count = 0
+            self._matched = ()
             if self._cooldown_until is None:
                 self._cooldown_until = now + config["CooldownSeconds"]
                 process = self._process
@@ -454,7 +454,8 @@ class AutoSwitcher:
         if due:
             self._finish()
 
-    def _engage(self, process, target, count):
+    def _engage(self, matched, target):
+        process = matched[0]
         previous = self._read_active()
         switched = False
         if previous != target:
@@ -469,7 +470,7 @@ class AutoSwitcher:
             self._engaged = True
             self._round += 1
             self._switched = switched
-            self._count = count
+            self._matched = tuple(matched)
             self._process = process
             self._previous = previous
             self._set_plan = target
