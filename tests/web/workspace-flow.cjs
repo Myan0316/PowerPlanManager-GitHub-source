@@ -13,6 +13,15 @@ function fixture() {
   const key = i => "00000000-0000-4000-8000-" + String(i).padStart(12,"0");
   const plan = (name, i) => ({name, id: key(i), active: i === 1,
     timeouts: {display: {ac: 600, dc: 180}, sleep: {ac: 1800, dc: 900}}});
+  window.hardwareFixture = (gpu, cpu = 2) => {
+    const time = Date.now();
+    const metrics = [
+      {target:"cpu.total", metric:"utilization", status:"available", value:cpu},
+      {target:"system.power", metric:"power_source", status:"available", value:"ac"},
+      {target:"cpu.package", metric:"temperature", status:"unavailable", value:null},
+    ];
+    return {base:3.2,gpu,expiresAt:time+5000,sensorSnapshot:{status:"available",observed_at_ms:time,metrics}};
+  };
   const test = window.fixture = {
     plans: [plan("日常办公", 1), plan("工作室", 2), plan("渲染", 3)],
     preferences: {Mode: "Light", Accent: "Ocean", Workspace: "normal"},
@@ -181,7 +190,7 @@ function fixture() {
     begin_hardware: async () => 1,
     hardware_status: async () => {
       test.samples++;
-      return {cpu:2,mean:2.33,base:3.2,peak:4.2,power:"接通电源",gpu:[{name:"GPU",usage:12,temperature:48}]};
+      return window.hardwareFixture([{name:"GPU",usage:12,temperature:48}]);
     },
     pause_hardware: async () => { test.pauses++; }
   }};
@@ -407,7 +416,7 @@ function geometry(scale) {
     assert.equal(await p.evaluate(()=>document.activeElement.id),"show-monitor");
     const activationY = () => p.locator("#activate").evaluate(n=>n.getBoundingClientRect().y);
     const beforeLongSample = await activationY();
-    await p.evaluate(() => showHardware({cpu:100,mean:4,peak:5.35,power:"接通电源",gpu:[{name:"显卡".repeat(80),usage:100,clock:3500}]}));
+    await p.evaluate(() => showHardware(window.hardwareFixture([{name:"显卡".repeat(80),usage:100,clock:3500}],100)));
     assert.equal(await activationY(),beforeLongSample);
     report.checks.push("battery unavailable, double commit blocked, apply and restore, reuse, explicit monitor sampling and pause");
     await click("[data-tool=advanced]");
