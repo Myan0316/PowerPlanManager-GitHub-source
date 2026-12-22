@@ -20,8 +20,17 @@ fs.mkdirSync(out,{recursive:true});
         SettingId:guid(i+100),Name:'多行设置名称与很长的说明文字用于验证列表不重叠 '+i,
         AcValue:10,DcValue:20,Min:0,Max:100,Increment:1,Choices:[],ReadOnlyReason:i===17?'无法可靠读取范围':''}));
       const plans=[{id:guid(999),name:'测试计划',active:true,timeouts:{display:{ac:600,dc:300},sleep:{ac:1800,dc:900}}}];
+      const telemetry={cpu:0,mean:4.1,peak:5.2,base:3.9,power:'接通电源',gpu:[
+        {name:'NVIDIA GeForce 测试显卡 '+ 'LongAdapterName'.repeat(8),usage:0,clock:2100,temperature:50,watts:100},
+        {name:'NVIDIA GPU · NVIDIA 读数',temperature:45,note:'身份未关联，可能与 Windows 读数重复'},
+        {name:'GPU 1 · Windows 读数',usage:25,note:'身份未关联，可能与 NVIDIA 读数重复'}
+      ]};
       window.testState={fail:true,saves:[]};
-      window.pywebview={api:{list_plans:async()=>plans,system_accent:async()=>'#16805d',mark_draft:()=>{},operation:async(action,values)=>{
+      window.pywebview={api:{list_plans:async()=>plans,system_accent:async()=>'#16805d',mark_draft:()=>{},
+        begin_hardware:async()=>1,
+        hardware_status:async()=>structuredClone(telemetry),
+        pause_hardware:async()=>{},
+        operation:async(action,values)=>{
         if(action==='appearance')return {value:{Mode:'Light',Accent:'Forest'}};
         if(action==='snapshot')return {value:{Settings:structuredClone(settings)}};
         if(action==='visibility')return {value:{entries:settings.map(s=>({...s,Key:s.GroupId+'/'+s.SettingId,Kind:'单项设置',Hidden:true,Attributes:1})),records:{}}};
@@ -36,11 +45,9 @@ fs.mkdirSync(out,{recursive:true});
     await page.goto(pathToFileURL(path.join(root,'src/web/index.html')).href);
     await page.waitForFunction(()=>typeof showHardware==='function'&&!busy);
     await page.locator('#mode-pro').click();
-    await page.evaluate(()=>showHardware({cpu:0,mean:4.1,peak:5.2,base:3.9,power:'接通电源',gpu:[
-      {name:'NVIDIA GeForce 测试显卡 '+ 'LongAdapterName'.repeat(8),usage:0,clock:2100,temperature:50,watts:100},
-      {name:'NVIDIA GPU · NVIDIA 读数',temperature:45,note:'身份未关联，可能与 Windows 读数重复'},
-      {name:'GPU 1 · Windows 读数',usage:25,note:'身份未关联，可能与 NVIDIA 读数重复'}
-    ]}));
+    await page.locator('#show-monitor').click();
+    await page.locator('#monitor-view').waitFor({state:'visible'});
+    await page.locator('#monitor .hardware-gpu').first().waitFor({state:'visible'});
     assert.equal(await page.locator('#monitor .hardware-gpu').count(),3);
     assert.equal(await page.locator('#monitor .hardware-note').count(),2);
     assert.match(await page.locator('#monitor .hardware-gpu').first().textContent(),/占用 0%/);
@@ -48,14 +55,13 @@ fs.mkdirSync(out,{recursive:true});
       await page.evaluate(value=>document.documentElement.dataset.dark=String(value),dark);
       for(const [width,height] of [[1000,700],[667,467],[420,460]]){
         await page.setViewportSize({width,height});
-        if (await page.locator('#show-monitor').isVisible() &&
-          await page.locator('#show-monitor').getAttribute('aria-pressed') !== 'true') {
-          await page.locator('#show-monitor').click();
-        }
         const errors=await page.evaluate(()=>{
           const errors=[];
-          for(const row of document.querySelectorAll('#monitor .hardware-gpu')){
+          const rows=document.querySelectorAll('#monitor .hardware-gpu');
+          if(rows.length!==3) errors.push('Expected three GPU rows, found '+rows.length);
+          for(const row of rows){
             const box=row.getBoundingClientRect();
+            if (!box.width || !box.height) errors.push('GPU row is not visible: '+row.textContent);
             const children=[...row.children].map(node=>({text:node.textContent,box:node.getBoundingClientRect()}));
             for(const {text,box:child} of children){
               if(child.left<box.left-1||child.right>box.right+1||child.top<box.top-1||child.bottom>box.bottom+1)
@@ -79,6 +85,8 @@ fs.mkdirSync(out,{recursive:true});
     report.checks.push('GPU long names, separate-source notes and zero readings fit light/dark narrow layouts');
     await page.evaluate(()=>document.documentElement.dataset.dark='false');
     await page.setViewportSize({width:1000,height:700});
+    await page.locator('#back-monitor').click();
+    await page.locator('#monitor-view').waitFor({state:'hidden'});
     await page.getByRole('button',{name:'高级设置',exact:true}).click();
     await page.waitForFunction(()=>document.querySelectorAll('.setting-choice').length===18 && !working);
     for(const [width,height,name] of [[1000,700,'1000x700'],[940,620,'940x620'],[800,560,'125pct-css-equivalent'],[667,467,'150pct-css-equivalent'],[420,460,'minimum']]){
