@@ -30,7 +30,7 @@ fs.mkdirSync(out,{recursive:true});
       const hidden=new Set(settings.map(s=>s.GroupId+'/'+s.SettingId));
       const firstKey=settings[0].GroupId+'/'+settings[0].SettingId;
       const preferences={CloseAction:'exit',StartInTray:false,ExternalReadOnly:false};
-      window.testState={fail:true,saves:[],preferenceWrites:[],previewReads:[],reportSaves:[],visibilityWrites,
+      window.testState={fail:true,saves:[],preferenceWrites:[],previewReads:[],draftReads:[],reportSaves:[],visibilityWrites,
         explanation:{state:'cooling',basis:'all_matches_exited',restore:'recheck_after_cooldown',remaining_seconds:3}};
       window.pywebview={api:{list_plans:async()=>plans,system_accent:async()=>'#16805d',mark_draft:()=>{},
         home_status:async()=>({status:{enabled:false,matchedProcesses:window.testState.matchedProcesses || []},unknown:false,
@@ -41,8 +41,12 @@ fs.mkdirSync(out,{recursive:true});
         save_switch_timeline:async id=>{window.testState.reportSaves.push(id);return true;},
         preview_pasted_draft:async raw=>{
           const input=JSON.parse(raw);
-          return {status:'preview_only',plan_id:input.plan_id,supply:input.supply,
-            changes:[{name:'最大处理器状态',before:90,after:input.changes[0].value,unit:'%'}],issues:[]};
+          window.testState.draftReads.push(input);
+          const changes=input.changes.map((row,input_index)=>({
+            input_index, name:row.unit==='%'?'最大处理器状态':'关闭显示器',
+            before:row.unit==='%'?90:120,after:row.value,unit:row.unit
+          }));
+          return {status:'preview_only',plan_id:input.plan_id,supply:input.supply,changes,issues:[]};
         },
         review_plan_locally:async id=>({status:'available',plan_id:id,
           conflicts:[{message:'接通电源：处理器最低值高于最高值。',values:{minimum:90,maximum:85,unit:'%'}}],
@@ -365,11 +369,26 @@ fs.mkdirSync(out,{recursive:true});
     await page.getByRole('heading',{name:'草案可预览，未应用'}).waitFor();
     const diff=page.locator('.draft-assistant-result');
     assert.match(await diff.textContent(),/仅接通电源.*90 → 99%/);
-    assert.equal(await diff.getByRole('button').count(),0);
+    assert.deepEqual(await diff.getByRole('button').allTextContents(), ['移除：最大处理器状态']);
     await paste.fill(sample.replace('99','95'));
     assert.equal(await diff.textContent(),'');
+    const twoChanges=JSON.parse(sample);
+    twoChanges.changes.push({group_id:'7516b95f-f776-4464-8c53-06167f40cc99',
+      setting_id:'3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e',value:180,unit:'s'});
+    await paste.fill(JSON.stringify(twoChanges));
+    await checkDraft.click();
+    await diff.getByRole('button',{name:'移除：最大处理器状态'}).click();
+    await diff.getByText(/关闭显示器：120 → 180s/).waitFor();
+    assert.deepEqual(await diff.getByRole('button').allTextContents(), ['移除：关闭显示器']);
+    const draftReads=await page.evaluate(()=>window.testState.draftReads);
+    assert.deepEqual(draftReads[draftReads.length-1],{...twoChanges,changes:twoChanges.changes.slice(1)});
+    await diff.getByRole('button',{name:'移除：关闭显示器'}).click();
+    await diff.getByText(/已移除最后一项/).waitFor();
+    assert.equal(await paste.inputValue(),'');
+    assert.equal(await checkDraft.isDisabled(),true);
+    assert.equal(await page.evaluate(()=>window.testState.draftReads.length), draftReads.length);
     await page.locator('#close-panel').click();
-    report.checks.push('assistant draft gives a local AC-only preview without an apply control');
+    report.checks.push('assistant draft gives a local AC-only preview and revalidates single-item removals without applying');
     assert.deepEqual(report.errors,[]);report.passed=true;
   } catch(e){report.passed=false;report.failure=e.stack;process.exitCode=1;}
   finally{fs.writeFileSync(path.join(out,'results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));await browser.close();}

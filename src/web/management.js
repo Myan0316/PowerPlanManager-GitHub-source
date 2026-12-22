@@ -231,20 +231,42 @@ function pastedDraftPanel(plan) {
   input.placeholder = "粘贴以 { 开头的 JSON 对象";
   const output = element("section", "", "draft-assistant-result");
   output.setAttribute("aria-live", "polite");
-  const preview = actionButton("核对并预览", async () => {
+  const refreshPreview = async () => {
     output.replaceChildren();
-    const result = await api.preview_pasted_draft(input.value);
+    const submitted = input.value;
+    const result = await api.preview_pasted_draft(submitted);
+    if (input.value !== submitted) return "";
     const base = plans.find(item => item.id === result.plan_id);
     output.append(element("h3", result.status === "preview_only" ? "草案可预览，未应用" : "草案需要修改"));
     output.append(element("p", "基底：" + (base?.name || "待核对") + " · " + (result.supply === "ac" ? "仅接通电源" : "仅使用电池")));
     const list = element("ul");
     for (const row of result.changes) {
-      list.append(element("li", row.name + "：" + row.before + " → " + row.after + (row.unit || "")));
+      const item = element("li", row.name + "：" + row.before + " → " + row.after + (row.unit || ""));
+      if (result.status === "preview_only" && Number.isInteger(row.input_index)) {
+        const remove = actionButton("移除：" + row.name, async () => {
+          if (input.value !== submitted) return "";
+          const revision = JSON.parse(submitted);
+          if (row.input_index < 0 || row.input_index >= revision.changes.length) return "";
+          revision.changes.splice(row.input_index, 1);
+          input.value = revision.changes.length ? JSON.stringify(revision) : "";
+          input.oninput();
+          try {
+            if (revision.changes.length) return await refreshPreview();
+            output.append(element("p", "已移除最后一项。没有创建或启用电源计划。"));
+            return "";
+          } finally {
+            requestAnimationFrame(() => { if (input.isConnected) input.focus(); });
+          }
+        });
+        item.append(" ", remove);
+      }
+      list.append(item);
     }
     for (const issue of result.issues) list.append(element("li", issue));
     output.append(list);
     return "没有创建或启用电源计划。";
-  });
+  };
+  const preview = actionButton("核对并预览", refreshPreview);
   preview.disabled = true;
   input.oninput = () => {
     output.replaceChildren();

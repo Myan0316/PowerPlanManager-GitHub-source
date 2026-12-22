@@ -71,7 +71,7 @@ def preview_draft(raw, read_base):
         issues.append("无法核对所选基底。请刷新计划或重新提供现有计划的 GUID。")
         return result
     planned = {(row["group_id"], row["setting_id"]): dict(row) for row in snapshot["settings"]}
-    for key, value in changes.items():
+    for index, (key, value) in enumerate(changes.items()):
         row = planned.get(key)
         name, _, unit, _ = CATALOG[key]
         if not row or row["value_status"] != "available" or not row["allowed_values"]:
@@ -83,7 +83,7 @@ def preview_draft(raw, read_base):
             continue
         row[side + "_value"] = value
         if value != current:
-            rows.append({"name": name, "before": current, "after": value, "unit": unit})
+            rows.append({"input_index": index, "name": name, "before": current, "after": value, "unit": unit})
     processor_keys = {key for key in CATALOG if CATALOG[key][2] == "%"}
     if processor_keys.intersection(changes) and not all(
             key in planned and planned[key]["value_status"] == "available" for key in processor_keys):

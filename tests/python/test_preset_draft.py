@@ -38,8 +38,24 @@ class PastedDraftTests(unittest.TestCase):
         self.read.assert_called_once_with(support.PLAN_A)
         self.assertEqual(result["status"], "preview_only")
         self.assertEqual(result["supply"], "ac")
-        self.assertEqual(result["changes"], [{"name": "最大处理器状态", "before": 90, "after": 75, "unit": "%"}])
+        self.assertEqual(result["changes"], [{"input_index": 0, "name": "最大处理器状态", "before": 90, "after": 75, "unit": "%"}])
         self.assertEqual(json.dumps(baseline), before)
+
+    def test_preview_indexes_refer_to_original_draft_even_when_first_row_is_unchanged(self):
+        draft = self.draft(self.minimum, 20)
+        draft["changes"].extend(self.draft(self.maximum, 75)["changes"])
+        draft["changes"].extend(self.draft(self.display, 180)["changes"])
+        result = self.preview(draft)
+        self.assertEqual([item["input_index"] for item in result["changes"]], [1, 2])
+        del draft["changes"][1]
+        display = next(row for row in self.read.return_value["settings"] if row["setting_id"] == self.display[1])
+        display["ac_value"] = 125
+        revised = self.preview(draft)
+        self.assertEqual(revised["changes"], [
+            {"input_index": 1, "name": "关闭显示器", "before": 125, "after": 180, "unit": "s"},
+        ])
+        self.assertEqual(self.read.call_count, 2)
+        self.assertEqual(display["dc_value"], 120)
 
     def test_out_of_range_step_conflict_and_noop_stay_blocked(self):
         for value, message in ((110, "步长"), (77, "步长"), (10, "最低值高于最高值"), (90, "没有实际变化")):
