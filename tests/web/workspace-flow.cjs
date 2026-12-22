@@ -57,29 +57,39 @@ function fixture() {
             rows.splice(2, 1);
           }
         }
-        return {value: {Settings: rows}};
+        return {value: {PlanId:values.id, Settings: rows}};
       }
       if (action === "visibility") return {value:{records:{},entries:test.snapshots.map(s=>({
         ...copy(s),Key:s.GroupId+"/"+s.SettingId,Kind:"单项设置",Snapshot:{Kind:"DWord",Hidden:true}
       }))}};
       if (action === "diagnostics") return {value:Object.fromEntries(["a","lastwake","waketimers","requests"]
         .map(key=>[key,{lines:Array(28).fill("较长的诊断记录"),raw:"raw"}]))};
-      if (action === "save") {
-        test.writes.push(["save", values.setting.Name, values.ac, values.dc]);
+      if (action === "saveBatch") {
         await wait(40);
-        if (test.failOn === values.setting.Name) {
-          test.unknown = true;
-          throw Error("结果未确认，请刷新核对。");
-        }
-        const entry = test.snapshots.find(s => s.SettingId === values.setting.SettingId);
-        entry.AcValue = Number(values.ac);
-        entry.DcValue = Number(values.dc);
-        if (test.copies[values.id]) test.copies[values.id].custom = true;
-        return {value: {BackupPath: "isolated.pow"}};
+        let stopped = false;
+        const items = values.items.map(({groupId, settingId, expected, target}) => {
+          const row = test.snapshots.find(s => s.GroupId === groupId && s.SettingId === settingId);
+          const failed = !stopped && test.failOn === row.Name;
+          if (!stopped) test.writes.push(["save", row.Name, target.ac ?? expected.ac, target.dc ?? expected.dc]);
+          const reply = {groupId, settingId};
+          for (const [side, field] of [["ac","AcValue"], ["dc","DcValue"]]) {
+            const before = expected[side], next = target[side] ?? before;
+            if (!failed && !stopped) row[field] = next;
+            reply[side] = {before, target:next, observed:row[field],
+              state:before === next ? "unchanged" : failed ? "failed" : stopped ? "notAttempted" : "verified"};
+          }
+          stopped ||= failed;
+          return reply;
+        });
+        if (test.copies[values.id] && items.some(item => [item.ac,item.dc].some(side => side.state === "verified")))
+          test.copies[values.id].custom = true;
+        return {value:{requestId:values.requestId,planId:values.id,status:stopped?"partial":"verified",items}};
       }
       if (action === "presets") return {value: [{Id:"quiet", Name:"清凉静音", BaseId:key(1),
         Scene:"静音", Summary:"限制峰值性能"}]};
-      if (action === "previewPreset") return {value:{Items:[]}};
+      if (action === "previewPreset") return {value:{Token:"fixture-token", Summary:"限制峰值性能", Items:[
+        {...copy(test.snapshots[2]), Category:"处理器", Selected:true, Ac:{Current:20,Target:15}, Dc:{Current:10,Target:10,Note:"保持基底"}}
+      ]}};
       if (action === "createPreset") {
         if (test.failCreate) throw Error("已取消授权");
         test.writes.push(["create", values.activate]);
@@ -89,6 +99,7 @@ function fixture() {
       }
       throw Error("Unexpected operation " + action);
     },
+    preferences: async () => ({settings: copy(test.settings), login: {state:"off",message:"登录启动未启用"}, tray:true}),
     system_accent: async () => "#2563eb",
     set_workspace: async value => { test.preferences.Workspace = value; },
     plan_overview: async () => {
@@ -114,12 +125,17 @@ function fixture() {
       {name:"game.exe", title:"游戏"}, {name:"GAME.EXE", title:"另一个窗口"}
     ]}),
     check_processes: async names => { test.scans.push(names); return names.filter(n => n === "game.exe"); },
+    preview_processes: async (existing, incoming) => {
+      const names = [...new Set([...existing,...incoming.map(name=>name.toLowerCase())])];
+      const added = names.filter(name=>!existing.includes(name));
+      return {invalid:[],added,duplicates:incoming.length-added.length,merge:{names,overflow:0}};
+    },
     save_behavior: async (value, choice, round) => {
       if (test.failRule) throw Error("设置文件不可写");
       test.rules.push([copy(value), choice, round]);
-      test.settings = copy(value);
+      test.settings = {...test.settings,...copy(value)};
       test.runtime = {};
-      return copy(value);
+      return copy(test.settings);
     },
     switch_control: async (action, choice, round) => {
       test.controls.push([action, choice, round]);
@@ -133,11 +149,11 @@ function fixture() {
       const choice = found && test.plans.find(p => p.id === found[0]);
       const unsupported = preset === "battery";
       return {
-        preset, token: preset, baseName:"日常办公", newName:"清凉静音", previousName:"日常办公",
+        preset, token: preset, base:test.plans[0].id, baseOptions:[test.plans[0]], principal:[], baseName:"日常办公", newName:"清凉静音", previousName:"日常办公",
         options: found ? [{...choice, kind:found[1].custom ? "custom" : "verified", stamp:"ok"}] : [],
         default: found ? (found[1].custom ? "" : found[0]) : unsupported ? "" : "new",
         create: !unsupported && (!found || found[1].custom),
-        targets: [{Ac:99, Name:"限制最高频率"}], skipped: [{name:"无线网卡",reason:"本机不可用"}],
+        items: [], summary:"保留基底，使用测试预设。", targets: [{Ac:99, Name:"限制最高频率"}], skipped: [{name:"无线网卡",reason:"本机不可用"}],
         unavailable: unsupported ? "本机未检测到电池，离电参数无法生效。" : ""
       };
     },
@@ -171,17 +187,34 @@ function inspectFrame() {
     issues.push("page scrolling");
   }
   const shown = el => el && el.getClientRects().length && !el.closest("[hidden]");
+  // The short-window CSS deliberately scrolls these two panels, not the page.
+  // Prove each control is reachable in its real scroll region before checking occlusion.
+  const canScroll = area => area && area.scrollHeight > area.clientHeight + 1 &&
+    /^(auto|scroll)$/.test(getComputedStyle(area).overflowY);
   const check = el => {
     if (!shown(el)) return;
-    const r = el.getBoundingClientRect();
-    if (r.x < -1 || r.y < -1 || r.right > innerWidth + 1 || r.bottom > innerHeight + 1 || r.height < 1 || r.width < 1) {
-      issues.push("outside " + (el.id || el.dataset.preset || el.className || el.tagName));
+    const area = el.closest("#scenarios, #pro-view article");
+    const scroll = canScroll(area);
+    const original = scroll ? area.scrollTop : 0;
+    try {
+      if (scroll) {
+        const item = el.getBoundingClientRect();
+        const box = area.getBoundingClientRect();
+        area.scrollTop += (item.top + item.height / 2) - (box.top + box.height / 2);
+      }
+      const r = el.getBoundingClientRect();
+      if (r.x < -1 || r.y < -1 || r.right > innerWidth + 1 || r.bottom > innerHeight + 1 || r.height < 1 || r.width < 1) {
+        issues.push("outside " + (el.id || el.dataset.preset || el.className || el.tagName));
+      }
+      const hit = document.elementFromPoint(r.x + r.width/2, r.y + r.height/2);
+      if (!el.contains(hit) && hit !== el) issues.push("covered " + (el.id || el.className || el.tagName) + " by " + hit?.id);
+    } finally {
+      if (scroll) area.scrollTop = original;
     }
-    const hit = document.elementFromPoint(r.x + r.width/2, r.y + r.height/2);
-    if (!el.contains(hit) && hit !== el) issues.push("covered " + (el.id || el.className || el.tagName) + " by " + hit?.id);
   };
   const panel = document.querySelector("#panel");
   const modal = document.querySelector("#draft-review[open],#finish-rule[open],#management[open]");
+  const settings = document.querySelector("#settings[open]");
   if (modal) {
     modal.querySelectorAll("button").forEach(check);
     const heading = modal.querySelector("h2");
@@ -192,13 +225,22 @@ function inspectFrame() {
     }
     const changes = modal.querySelector("#draft-changes");
     if (changes && changes.clientHeight < 50) issues.push("insufficient space for change list " + changes.clientHeight);
+  } else if (settings) {
+    settings.querySelectorAll(":scope > .section button").forEach(check);
+    if (settings.scrollWidth > settings.clientWidth + 1 || settings.scrollHeight > settings.clientHeight + 1)
+      issues.push("settings dialog overflow");
+    for (const area of settings.querySelectorAll("#preferences,#settings-nav")) {
+      if (shown(area) && area.scrollWidth > area.clientWidth + 1) issues.push(area.id + " horizontal overflow");
+    }
   } else if (panel.open) {
     panel.querySelectorAll(".section button, #search, #save-all, #save-setting, #visibility, #refresh-settings, .sticky-actions button, .step-nav button, #vis-detail button, .pager button").forEach(check);
     if (panel.scrollWidth > panel.clientWidth + 1 || panel.scrollHeight > panel.clientHeight + 1) issues.push("dialog overflow");
   } else {
     document.querySelectorAll("header button,#current button,#automation button,#verify,#scenarios button,#scenario-preview button,article button:not(#management button),#back-to-plan,.tools button").forEach(check);
     for (const node of document.querySelectorAll("#current,#automation,#normal-view,#pro-view,article,#scenarios,.plan-actions,.mode-switch,.utility,#scenario-preview")) {
-      if (shown(node) && (node.scrollHeight > node.clientHeight + 1 || node.scrollWidth > node.clientWidth + 1)) {
+      const allowedVertical = node.matches("#scenarios, #pro-view article") && canScroll(node);
+      if (shown(node) && ((!allowedVertical && node.scrollHeight > node.clientHeight + 1) ||
+                             node.scrollWidth > node.clientWidth + 1)) {
         issues.push((node.id || node.tagName) + " overflow " + (node.scrollWidth-node.clientWidth) + "x" + (node.scrollHeight-node.clientHeight));
       }
     }
@@ -242,6 +284,11 @@ function geometry(scale) {
     const p = await testPage();
     const click = selector => p.locator(selector).click();
     const idle = () => p.waitForFunction(() => !working && !busy);
+    const openAppearance = async () => {
+      await click("#settings-button");
+      await click('#settings-nav [data-tab="appearance"]');
+      await p.locator(".swatches").waitFor({state:"visible"});
+    };
     const shot = name => p.screenshot({path:path.join(out,name+".png")});
     const read = key => p.evaluate(key => fixture[key],key);
     const card = name => '[data-preset="' + name + '"]';
@@ -252,7 +299,7 @@ function geometry(scale) {
     const checkFrame = async name => assert.deepEqual(await p.evaluate(inspectFrame),[],name);
     assert.equal(await read("samples"),0);
     await shot("home-normal");
-    await click("[data-tool=appearance]");
+    await openAppearance();
     assert.equal(await p.locator(".swatches input").count(),7);
     for (const [width, height] of [[1200,800],[940,620],[800,560],[720,500],[420,460]]) {
       await p.setViewportSize({width,height});
@@ -275,7 +322,7 @@ function geometry(scale) {
     await p.evaluate(()=>{fixture.failTheme=false;});
     await click(".theme-options input[value=Light]");
     await click(".swatches input[value=Ocean]");
-    await p.keyboard.press("Escape");
+    await click("#settings-close");
     await p.setViewportSize({width:924,height:581});
     report.checks.push("theme controls, keyboard selection, persistence and failure rollback");
     await checkFrame("normal");
@@ -361,27 +408,25 @@ function geometry(scale) {
     const pauseCount = await read("pauses");
     assert.ok(pauseCount >= 1);
     await p.locator(".category-choice").filter({hasText:"显示"}).click();
-    await click(".setting-choice");
-    await p.locator("#ac-field input").fill("31");
+    await p.locator("#setting-list [data-side=ac]").fill("31");
     await p.locator(".category-choice").filter({hasText:"睡眠"}).click();
-    await click(".setting-choice");
-    await p.locator("#dc-field input").fill("19");
+    await p.locator("#setting-list [data-side=dc]").fill("19");
     await p.locator("#search").fill("睡眠");
-    await p.locator("#dc-field input").focus();
-    await click("#editor-appearance");
+    await p.locator("#setting-list [data-side=dc]").focus();
+    await openAppearance();
     assert.equal(await p.locator(".window-sizes, #window-zone").count(), 0);
     await p.setViewportSize({width:420,height:630});
-    await click("#close-panel");
+    await click("#settings-close");
     assert.equal(await p.locator("#search").inputValue(),"睡眠");
-    await click("#editor-normal");
+    await click("#mode-normal");
     await p.locator("#return-drafts").waitFor({state:"visible"});
-    assert.match(await p.locator("#return-drafts").textContent(),/2 项待保存/);
+    assert.match(await p.locator("#return-drafts").textContent(),/继续编辑清凉静音 · 2 项/);
     await shot("home-parked");
-    await click("[data-tool=appearance]");
-    await click("#close-panel");
+    await openAppearance();
+    await click("#settings-close");
     assert.equal(await read("mark"),true);
     await click("#return-drafts");
-    assert.equal(await p.locator("#dc-field input").inputValue(),"19");
+    assert.equal(await p.locator("#setting-list [data-side=dc]").inputValue(),"19");
     assert.equal(await p.locator("#search").inputValue(),"睡眠");
     await click("#save-all");
     assert.equal(await p.locator("#draft-changes li").count(),2);
@@ -392,17 +437,18 @@ function geometry(scale) {
     await click("#save-all");
     await click("#confirm-drafts");
     await idle();
-    assert.equal(await p.evaluate(()=>draftCount),1);
-    assert.match(await p.locator("#panel-message").textContent(),/已保存并核对 1 项/);
-    await click("#refresh-settings");
+    await p.getByRole("heading",{name:"1 项已保存，1 项需处理。"}).waitFor();
+    assert.equal(await p.evaluate(()=>parameterEditor.current().drafts.size),1);
+    await click("#cancel-drafts");
+    await click("#refresh");
     await idle();
     await p.evaluate(()=>{fixture.failOn=null;});
     await click("#save-all");
     await click("#confirm-drafts");
     await idle();
-    assert.equal(await p.evaluate(()=>draftCount),0);
+    assert.equal(await p.evaluate(()=>parameterEditor.current().drafts.size),0);
     assert.equal((await read("writes")).filter(w=>w[1]==="关闭显示器时间").length,1);
-    await click("#close-panel");
+    await p.locator("#draft-review").waitFor({state:"hidden"});
     await click("#mode-normal");
     assert.match(await p.locator(card("quiet")).textContent(),/自定义/);
     await preview("quiet");
@@ -410,18 +456,27 @@ function geometry(scale) {
     await p.keyboard.press("Escape");
     report.checks.push("drafts across groups, size and mode changes, no implicit save, partial stop, reconcile and retry, custom copy");
     await p.setViewportSize({width:924,height:581});
-    await click("#configure-rule");
+    await click("#settings-button");
+    await click('#settings-nav [data-tab="rules"]');
     await idle();
+    const settingsDialog = p.locator("#settings");
+    const settingsIdle = () => p.waitForFunction(()=>!document.querySelector("#settings").hasAttribute("aria-busy"));
+    await settingsDialog.getByRole("button",{name:"添加应用",exact:true}).click();
+    await settingsDialog.getByRole("button",{name:"输入进程名"}).click();
     await p.locator("#rule-names").fill("Game.EXE, game.exe, test.exe");
+    await p.locator("#rule-names").press("Enter");
+    await settingsIdle();
     await click("#check-processes");
-    await idle();
+    await settingsIdle();
     assert.deepEqual(await read("scans"),[["game.exe","test.exe"]]);
     assert.deepEqual(await read("rules"),[]);
     await click("#rule-create");
     await idle();
     await click("#close-panel");
-    assert.equal(await p.locator("#rule-names").inputValue(),"Game.EXE, game.exe, test.exe");
+    assert.deepEqual((await settingsDialog.locator(".app-list .process-item label").allTextContents()).map(name=>name.trim()),["game.exe","test.exe"]);
     await click("#rule-create");
+    await idle();
+    await p.locator("#panel").getByLabel("基底计划").selectOption((await read("plans"))[0].id);
     await idle();
     await p.evaluate(()=>{fixture.failCreate=true;});
     await click(".sticky-actions .primary");
@@ -433,17 +488,17 @@ function geometry(scale) {
     assert.deepEqual((await read("writes")).at(-1),["create",false]);
     assert.equal(await p.locator("#rule-target-plan").inputValue(),(await read("plans")).at(-1).id);
     await click("#rule-enabled");
-    assert.match(await p.locator("#rule-preview").textContent(),/game.exe、test.exe.*8 秒.*触发前.*退出/);
+    assert.match(await p.locator("#rule-preview").textContent(),/全部退出 8 秒后恢复上一个计划/);
     await shot("rule-wizard");
     await p.evaluate(()=>{fixture.failRule=true;});
     await click("#rule-save");
-    await idle();
+    await settingsIdle();
     assert.deepEqual(await read("rules"),[]);
     await p.evaluate(()=>{fixture.failRule=false;});
     await click("#rule-save");
-    await idle();
+    await settingsIdle();
     assert.equal((await read("rules"))[0][0].AutoSwitch.Enabled,true);
-    await click("#close-panel");
+    await click("#settings-close");
     await p.evaluate(async () => {
       fixture.runtime = {engaged:true, process:"game.exe", count:2, restore:fixture.plans[0].id};
       await workspace.sync();
@@ -476,7 +531,8 @@ function geometry(scale) {
     assert.match(await p.locator("#message").textContent(),/权限不足/);
     for (const value of ["partial","failed","ready"]) {
       await p.evaluate(v=>{fixture.overview=v;},value);
-      await click("#refresh");
+      await click("#live-plan");
+      await p.locator("#panel").getByRole("button",{name:"刷新并核对"}).click();
       await idle();
       if(value!=="ready") {
         assert.equal(await p.locator("#active-plan").textContent(),"无法确认");
@@ -495,6 +551,9 @@ function geometry(scale) {
     report.checks.push("partial apply, read failure and refresh, forced colors and dark mode");
     await p.evaluate(()=>{document.documentElement.dataset.dark="false";fixture.partial=false;});
     await click("#mode-pro");
+    await p.waitForFunction(()=>document.documentElement.dataset.mode==="pro");
+    if (await p.locator("#back-editor").isVisible()) await click("#back-editor");
+    if (await p.locator("#browse-plans").isVisible()) await click("#browse-plans");
     await click("[data-tool=compare]");
     await idle();
     const compare = async (scenario, index=1) => {
@@ -538,9 +597,10 @@ function geometry(scale) {
     await click("#close-panel");
     await click("[data-tool=advanced]");
     await idle();
+    await p.locator("#category-nav button").first().click();
+    await p.locator("#setting-count").getByText("26 项",{exact:true}).waitFor();
     for (let i=0;i<10;i++) {
-      await p.locator(".setting-choice").nth(i).click();
-      await p.locator("#ac-field input").fill(String(40+i));
+      await p.locator("#setting-list .parameter-row").nth(i).locator("[data-side=ac]").fill(String(40+i));
     }
     await shot("advanced-with-drafts");
     await click("#save-all");
@@ -548,31 +608,43 @@ function geometry(scale) {
     await checkFrame("draft review");
     const perPage = await p.locator("#draft-changes li").count();
     assert.ok(perPage > 0 && perPage < 10);
-    assert.ok(await p.locator("#draft-changes").evaluate(n=>n.scrollHeight <= n.clientHeight+1));
+    const changes = p.locator("#draft-changes");
+    await changes.locator("li").last().scrollIntoViewIfNeeded();
+    assert.ok(await changes.evaluate(list => {
+      const tail = list.lastElementChild.getBoundingClientRect();
+      const box = list.getBoundingClientRect();
+      return tail.top < box.bottom && tail.bottom > box.top && list.scrollWidth <= list.clientWidth + 1;
+    }));
     await click("#draft-pages button:last-child");
     assert.equal(await p.locator("#draft-changes").evaluate(n=>n.start),perPage+1);
     await p.keyboard.press("Escape");
-    assert.equal(await p.evaluate(()=>draftCount),10);
+    assert.equal(await p.evaluate(()=>parameterEditor.current().drafts.size),10);
     assert.equal(await p.evaluate(()=>document.activeElement.id),"save-all");
-    await click("#visibility");
+    await click("#back-editor");
+    if (await p.locator("#browse-plans").isVisible()) await click("#browse-plans");
+    await click("#more-tools");
+    await click('[data-tool=visibility]');
     await idle();
     await p.setViewportSize({width:364,height:361});
-    await p.locator("#vis-step-back").click();
-    await p.locator("#vis-list button").first().click();
+    await p.locator("#vis-search").fill("设置选项");
+    await p.locator("#vis-list button").first().waitFor({state:"visible"});
     await checkFrame("visibility narrow");
     await shot("visibility-small");
     await click("#close-panel");
+    await click('[data-tool=advanced]');
     await idle();
-    await click("#close-panel");
     for (const viewport of [{width:364,height:361},{width:604,height:301}]) {
       await p.setViewportSize(viewport);
-      await shot("draft-close-"+viewport.width);
-      await checkFrame("save on close "+viewport.width);
+      assert.equal(await p.evaluate(()=>parameterEditor.current().drafts.size),10);
+      await shot("draft-retained-"+viewport.width);
+      await checkFrame("retained drafts "+viewport.width);
     }
     await p.setViewportSize({width:364,height:361});
     await click("#discard-drafts");
-    await p.locator("#panel").waitFor({state:"hidden"});
-    await click("#browse-plans");
+    assert.equal(await p.evaluate(()=>parameterEditor.current().drafts.size),0);
+    await click("#back-editor");
+    if (await p.locator("#browse-plans").isVisible()) await click("#browse-plans");
+    await click("#more-tools");
     await click("[data-tool=diagnostics]");
     await idle();
     await checkFrame("diagnostics narrow");
@@ -580,10 +652,11 @@ function geometry(scale) {
       ["可能阻止睡眠的程序","上次唤醒来源","计划唤醒时间","设备支持的睡眠状态"]);
     await shot("diagnostics");
     await click("#close-panel");
-    await click("#configure-rule");
+    await click("#settings-button");
+    await click('#settings-nav [data-tab="rules"]');
     await idle();
     await checkFrame("wizard narrow");
-    await click("#close-panel");
+    await click("#settings-close");
     report.checks.push("comparison and draft paging, visibility navigation, diagnostics and rule actions in minimum height");
     await p.evaluate(async () => {
       await desktopEvent({type:"visibility", visible:false});
@@ -595,10 +668,11 @@ function geometry(scale) {
       desktopEvent({type:"visibility", visible:true});
       desktopEvent({type:"open", tool:"behavior"});
     });
-    await p.locator("#rule-names").waitFor({state:"visible"});
+    await p.locator("#settings #rule-runtime").waitFor({state:"visible"});
     await idle();
-    assert.equal(await p.locator("#rule-runtime").textContent(),await p.locator("#rule-summary").textContent());
-    await click("#close-panel");
+    assert.equal(await p.locator("#rule-runtime").textContent(),"正在等待 game.exe");
+    assert.match(await p.locator("#configure-rule").getAttribute("aria-label"),/正在等待 game\.exe/);
+    await click("#settings-close");
     await p.evaluate(()=>desktopEvent({type:"open", tool:"pause"}));
     assert.equal((await read("controls")).at(-1)[0],"pause");
     await p.evaluate(()=>desktopEvent({type:"open", tool:"resume"}));
@@ -643,19 +717,16 @@ function geometry(scale) {
         await inspect("pro",size);
         await page.evaluate(()=>{el("message").textContent="核对失败，请刷新后重试。".repeat(12);});
         await inspect("pro-warning",size);
-        await page.evaluate(()=>{el("message").textContent=""; document.querySelector("[data-tool=advanced]").click();});
+        await page.evaluate(()=>{el("message").textContent="";});
+        if (await page.locator("#back-to-plan").isVisible()) await page.locator("#back-to-plan").click();
+        await page.locator("[data-tool=advanced]").click();
         await page.waitForFunction(()=>!working);
         await inspect("editor",size);
-        if(await page.locator(".step-nav").isVisible()) {
-          await page.locator(".category-choice").first().click();
-          await page.locator(".setting-choice").first().click();
-          await inspect("step-detail",size);
-          await page.locator("#step-back").click();
-          assert.ok(await page.locator(".setting-choice").first().isVisible());
-          await page.locator("#step-back").click();
-          assert.ok(await page.locator(".category-choice").first().isVisible());
-        }
-        await page.locator("#close-panel").click();
+        const choice = page.locator("#setting-list .parameter-row [data-side=ac]").first();
+        await choice.waitFor({state:"visible"});
+        await choice.focus();
+        await inspect("editor-field",size);
+        await page.locator("#back-editor").click();
       }
       await page.close();
     }
