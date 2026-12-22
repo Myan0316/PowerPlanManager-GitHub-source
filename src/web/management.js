@@ -324,11 +324,54 @@ function appendCopyPreflight(output, raw) {
   output.append(details);
 }
 
+function appendAgentSetup(body) {
+  const setup = element("details");
+  setup.append(element("summary", "连接已有助手（可选）"),
+    element("p", "不连接也可以在本机填写。连接需要源码目录和已安装 requirements-agent.txt 的独立 Python 环境；便携版不包含此环境。"));
+  const executable = field(setup, "独立 Python 环境的 python.exe", element("input"));
+  const script = field(setup, "源码中的 query_mcp.py 路径", element("input"));
+  executable.type = script.type = "text";
+  executable.maxLength = script.maxLength = 520;
+  executable.placeholder = "例如 C:\\PowerPlanManager\\.venv\\Scripts\\python.exe";
+  script.placeholder = "例如 C:\\PowerPlanManager\\src\\query_mcp.py";
+  const config = field(setup, "配置预览（只添加一项，不替换其他配置）", element("textarea"));
+  config.className = "draft-assistant-json";
+  config.rows = 6;
+  config.readOnly = true;
+  const notice = element("p");
+  notice.setAttribute("role", "status");
+  function isLocalPath(value, filename) {
+    return /^[A-Za-z]:\\[^<>:"/|?*\u0000-\u001f]+$/.test(value) &&
+      value.toLowerCase().endsWith("\\" + filename) &&
+      value.slice(3).split("\\").every(part => part && !/[. ]$/.test(part));
+  }
+  function refreshConfig() {
+    const python = executable.value.trim();
+    const entry = script.value.trim();
+    if (!isLocalPath(python, "python.exe") || !isLocalPath(entry, "query_mcp.py")) {
+      config.value = "";
+      notice.textContent = "请输入本机完整路径；不接受相对路径或网络路径。";
+      return;
+    }
+    config.value = JSON.stringify({powerplanmanager: {command: python, args: [entry]}}, null, 2);
+    notice.textContent = "这是配置预览，未检查文件是否存在、未修改文件，也未连接助手。";
+  }
+  executable.oninput = script.oninput = refreshConfig;
+  refreshConfig();
+  setup.append(notice,
+    element("p", "在支持 stdio 的客户端中新增 powerplanmanager：把 command 填作程序，args 的一项填作参数。使用 mcpServers 的 JSON 客户端只合并上面一项；如果已有同名项，不要覆盖。"),
+    element("p", "在本软件“设置 → 权限”开启外部只读查询后，请在客户端调用 get_capabilities 自检。只有客户端返回有效结果才能确认连通。"),
+    element("p", "客户端可读取计划标识、少量电源参数和基础监控，可能把结果发给它使用的模型；不能写系统。撤销时关闭外部只读开关，并在客户端只删除你添加的这一项。"),
+    element("p", "对话示例：只改接通电源时的熄屏时间，先读本机允许值，再给我可粘贴的草案，不要应用。"));
+  body.append(setup);
+}
+
 function draftAdjustPanel(plan) {
   const body = openPanel("辅助定制");
   body.append(element("p", api.create_local_draft_copy ?
     "先预览差异。只有在本机单独确认后才创建副本，不会启用计划或上传。" :
     "只预览差异，不会保存或启用计划，也不会上传。"));
+  appendAgentSetup(body);
   const mode = element("div", "", "actions");
   const content = element("section");
   body.append(mode, content);
