@@ -254,6 +254,19 @@ fs.mkdirSync(out,{recursive:true});
     assert.equal(await previewShared.isDisabled(),true);
     assert.equal(await page.locator('.shared-query-preview').textContent(),'');
     report.checks.push('read-only access defaults off, cancellation does not save, explicit preview, enable and revoke');
+    await page.locator('#settings-close').click();
+    await page.setViewportSize({width:420,height:460});
+    await page.locator('#back-editor').click();
+    await page.locator('#browse-plans').click();
+    assert.equal(await page.locator('#pro-view article').isVisible(),false);
+    await page.locator('#more-tools').click();
+    const tools=page.locator('#tools-menu');
+    await tools.getByRole('button',{name:'睡眠问题诊断'}).waitFor({state:'visible'});
+    await tools.getByRole('button',{name:'管理 Windows 隐藏项'}).waitFor({state:'visible'});
+    await tools.getByRole('button',{name:'返回'}).click();
+    await tools.waitFor({state:'hidden'});
+    assert.equal(await page.locator('#more-tools').isVisible(),true);
+    report.checks.push('tools remain reachable from the single-pane plan list');
     assert.deepEqual(report.errors,[]);report.passed=true;
   } catch(e){report.passed=false;report.failure=e.stack;process.exitCode=1;}
   finally{fs.writeFileSync(path.join(out,'results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));await browser.close();}
