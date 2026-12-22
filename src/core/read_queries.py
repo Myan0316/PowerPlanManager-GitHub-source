@@ -1,0 +1,157 @@
+"""First read-only query slice. No desktop controller or client transport."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+import math
+import os
+import time
+
+from core.validation import resolve_guid
+
+
+_QUERY_NAMES = ("get_capabilities", "get_power_state", "get_sensor_snapshot")
+_MAX_SAMPLE_AGE_MS = 5000
+
+# These outputs are deliberately allowlisted. Do not add plan names, process
+# data, device IDs or a raw provider error to something clients may consume.
+_METRICS = (
+    ("cpu", "utilization", "cpu.total", "%", "windows.system_times", 0, 100),
+    ("mean", "mean_frequency", "cpu.total", "GHz", "windows.processor_frequency", 0, None),
+    ("peak", "peak_frequency", "cpu.total", "GHz", "windows.processor_frequency", 0, None),
+    ("battery", "charge", "battery", "%", "windows.power_status", 0, 100),
+    ("thermal", "temperature", "system.thermal_zone", "°C", "windows.thermal_zone", None, None),
+)
+
+
+@dataclass(frozen=True)
+class PlanInventory:
+    rows: tuple
+    complete: bool
+
+
+def _local_inventory():
+    # Import the Windows-specific modules only when doing an actual local read.
+    from core import power_plans
+
+    try:
+        return PlanInventory(tuple(power_plans.list_plans()), True)
+    except power_plans.PlanListError as error:
+        return PlanInventory(tuple(error.plans), False)
+
+
+def _local_sample():
+    from core.hardware import Monitor
+
+    monitor = Monitor()
+    try:
+        return monitor.sample()
+    finally:
+        monitor.close()
+
+
+def _clock_ms():
+    return time.time_ns() // 1_000_000
+
+
+def _timestamp(value):
+    return type(value) is int and value >= 0
+
+
+class ReadOnlyQueries:
+    """Project OS evidence without reconciling writes or starting a poller."""
+
+    def __init__(self, *, read_inventory=_local_inventory, read_sample=_local_sample,
+                 clock=_clock_ms, supported=None):
+        self._read_inventory = read_inventory
+        self._read_sample = read_sample
+        self._clock = clock
+        self._supported = os.name == "nt" if supported is None else supported
+
+    def get_capabilities(self):
+        return {
+            "schema_version": 1,
+            "permission": "read_only",
+            "external_access": "not_enabled",
+            "queries": {
+                name: {"available": name == "get_capabilities" or self._supported,
+                       "reason": None if name == "get_capabilities" or self._supported
+                       else "unsupported_platform"}
+                for name in _QUERY_NAMES
+            },
+            "sensor_provider": "windows_builtin" if self._supported else None,
+            "enhanced_monitoring": False,
+        }
+
+    def get_power_state(self):
+        def result(status, reason, count=None, active=None, observed_at=None):
+            return {
+                "status": status, "reason": reason, "source": "windows.power_plans",
+                "complete": status == "available", "plan_count": count,
+                "active_plan_id": active, "observed_at_ms": observed_at,
+                "rule_state": {"status": "unavailable", "reason": "desktop_session_not_connected"},
+                "restore_strategy": None,
+            }
+
+        if not self._supported:
+            return result("unavailable", "unsupported_platform")
+        try:
+            data = self._read_inventory()
+            observed_at = self._clock()
+            if not data.complete:
+                return result("partial", "incomplete_inventory", len(data.rows), observed_at=observed_at)
+            ids = [resolve_guid(row["id"]) for row in data.rows]
+            if any(type(row["active"]) is not bool for row in data.rows):
+                return result("partial", "unverified_active_plan", len(ids), observed_at=observed_at)
+            active = [identifier for identifier, row in zip(ids, data.rows) if row["active"]]
+            if len(active) != 1 or len(set(ids)) != len(ids):
+                return result("partial", "unverified_active_plan", len(ids), observed_at=observed_at)
+            return result("available", None, len(ids), active[0], observed_at)
+        except PermissionError:
+            return result("unavailable", "permission_denied")
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            return result("unavailable", "read_failed")
+
+    def get_sensor_snapshot(self):
+        def result(status, reason, observed_at=None, metrics=()):
+            return {"status": status, "reason": reason, "observed_at_ms": observed_at,
+                    "metrics": list(metrics)}
+
+        if not self._supported:
+            return result("unavailable", "unsupported_platform")
+        try:
+            data = self._read_sample()
+        except PermissionError:
+            return result("unavailable", "permission_denied")
+        except (AttributeError, OSError, RuntimeError, ValueError):
+            return result("unavailable", "read_failed")
+        if not isinstance(data, Mapping):
+            return result("unavailable", "invalid_sample")
+        observed_at = data.get("sampledAt")
+        now = self._clock()
+        if not _timestamp(observed_at) or observed_at > now:
+            return result("unavailable", "invalid_sample_time")
+        if now - observed_at > _MAX_SAMPLE_AGE_MS:
+            return result("stale", "sample_expired", observed_at)
+
+        rows = []
+        for key, metric, target, unit, source, minimum, maximum in _METRICS:
+            value = data.get(key)
+            valid = ((type(value) is int or type(value) is float and math.isfinite(value))
+                     and (minimum is None or value >= minimum)
+                     and (maximum is None or value <= maximum))
+            reason = (None if valid else "warmup" if key == "cpu" and data.get("cold") is True
+                      and value is None else "unavailable_from_provider")
+            rows.append({"metric": metric, "target": target, "unit": unit, "source": source,
+                         "value": value if valid else None, "observed_at_ms": observed_at,
+                         "status": "available" if valid else "unavailable", "reason": reason})
+        power = {"接通电源": "ac", "使用电池": "battery"}.get(data.get("power")) if isinstance(data.get("power"), str) else None
+        rows.append({"metric": "power_source", "target": "system.power", "unit": None,
+                     "source": "windows.power_status", "value": power, "observed_at_ms": observed_at,
+                     "status": "available" if power else "unavailable",
+                     "reason": None if power else "unavailable_from_provider"})
+        rows.append({"metric": "temperature", "target": "cpu.package", "unit": "°C", "source": None,
+                     "value": None, "observed_at_ms": None, "status": "unavailable",
+                     "reason": "enhanced_provider_not_enabled"})
+        has_metrics = any(row["status"] == "available" for row in rows)
+        return result("available" if has_metrics else "unavailable",
+                      None if has_metrics else "no_valid_metrics", observed_at, rows)
