@@ -448,6 +448,32 @@ window.workspace = (() => {
     body.append(refresh);
     body.append(element("h3", "当前启用 · " + (active()?.name || "尚未确认")), element("p", reason()),
       element("p", home.summary || "自动切换已关闭"));
+    const evidence = (planStatus === "ready" && !home.unknown) ? home.explanation :
+      {basis: "state_not_verified", restore: "unknown"};
+    const basis = {
+      desktop_session_not_observed: "没有可核对的桌面运行状态。",
+      state_not_verified: "当前状态未核对，不能据此判断为什么没有恢复。",
+      monitoring_paused: "监测已暂停。",
+      rule_disabled: "规则已关闭。",
+      no_observed_round: "当前没有观察到生效中的规则轮次。",
+      restored_early: "已提前恢复，本轮不再自动切换。",
+      round_released: "本轮已让位。仅凭当前状态无法确认是谁或哪个程序触发了变化。",
+      all_matches_exited: "最近一次检查时，触发应用已全部退出。",
+      app_switched_to_target: "本软件已切换到规则目标。",
+      target_already_active: "检测到应用时，系统已经在规则目标上。",
+    }[evidence?.basis];
+    const follow = {
+      unknown: "下一步：刷新并核对实际活动计划。",
+      not_automatic: "不会自动恢复。",
+      not_scheduled: "当前没有安排自动恢复。",
+      keep_current: "本轮保留当前计划，不再自动回切。",
+      recheck_after_cooldown: evidence?.remaining_seconds == null ? "冷却后会再次检查，不保证立即回切。" :
+        "还有约 " + evidence.remaining_seconds + " 秒；冷却后再次检查。应用重启会取消本次恢复等待。",
+      after_all_matches_exit: "所有触发应用退出后才开始等待恢复。",
+    }[evidence?.restore];
+    if (basis && follow) {
+      body.append(element("h3", "本轮依据与恢复"), element("p", basis), element("p", follow));
+    }
     const rule = home.settings?.AutoSwitch;
     if (rule?.TargetPlan) {
       body.append(element("p", "规则目标 · " + (find(rule.TargetPlan)?.name || "待核对") +

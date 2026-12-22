@@ -12,6 +12,7 @@ import webview
 
 from core import (app_list, app_settings, appearance, batch_protocol, elevation, hardware, home_presets,
                   power_plans, processes, presets)
+from core.switch_explanation import explain
 from core.version import VERSION
 from desktop.authorization import ParameterGrant
 from desktop.autoswitch import AutoSwitcher
@@ -208,6 +209,7 @@ class PlanApi:
         status = self._switcher.status()
         return {"settings": self._settings, "status": status, "issue": self._config_issue,
                 "summary": self._summary(status), "unknown": self._unknown_state,
+                "explanation": explain(status, unknown=self._unknown_state, config_issue=self._config_issue),
                 "previous": self._previous, "copies": self._copies,
                 "history": list(reversed(self._history))}
 
@@ -226,7 +228,7 @@ class PlanApi:
         if status.get("issue"):
             return status["issue"]
         if status["overridden"]:
-            return ("已恢复，跳过本轮" if status["skipped"] else "本轮让位，保留你的选择")
+            return ("已恢复，跳过本轮" if status["skipped"] else "本轮让位，保留当前计划")
         if status["cooling"]:
             return f"应用已退出，等待 {rule['CooldownSeconds']} 秒后再次核对"
         if status["engaged"]:

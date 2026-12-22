@@ -26,8 +26,11 @@ fs.mkdirSync(out,{recursive:true});
         {name:'GPU 1 · Windows 读数',usage:25,note:'身份未关联，可能与 NVIDIA 读数重复'}
       ]};
       const preferences={CloseAction:'exit',StartInTray:false,ExternalReadOnly:false};
-      window.testState={fail:true,saves:[],preferenceWrites:[],previewReads:[]};
+      window.testState={fail:true,saves:[],preferenceWrites:[],previewReads:[],
+        explanation:{state:'cooling',basis:'all_matches_exited',restore:'recheck_after_cooldown',remaining_seconds:3}};
       window.pywebview={api:{list_plans:async()=>plans,system_accent:async()=>'#16805d',mark_draft:()=>{},
+        home_status:async()=>({status:{enabled:false},unknown:false,
+          explanation:structuredClone(window.testState.explanation)}),
         begin_hardware:async()=>1,
         hardware_status:async()=>structuredClone(telemetry),
         pause_hardware:async()=>{},
@@ -202,6 +205,19 @@ fs.mkdirSync(out,{recursive:true});
     assert.ok(await page.locator('#save-all').isDisabled());
     report.checks.push('editor layout, pagination, read-only row, hidden-item navigation preserves drafts, filtered drafts, cancelled batch, single and batch save, forced colors and keyboard navigation');
     await page.setViewportSize({width:1000,height:700});
+    await page.locator('#live-plan').click();
+    const explanation=page.locator('#panel-body');
+    await explanation.getByRole('heading',{name:'本轮依据与恢复'}).waitFor();
+    assert.match(await explanation.textContent(),/触发应用已全部退出.*还有约 3 秒/);
+    await page.locator('#close-panel').click();
+    await page.evaluate(async()=>{
+      window.testState.explanation={state:'yielded',basis:'round_released',restore:'keep_current'};
+      await workspace.sync();
+    });
+    await page.locator('#live-plan').click();
+    assert.match(await explanation.textContent(),/无法确认是谁或哪个程序.*保留当前计划/);
+    await page.locator('#close-panel').click();
+    report.checks.push('switch explanation displays cooldown and preserves uncertainty about the actor');
     await page.locator('#settings-button').click();
     await page.locator('#settings-nav [data-tab=permission]').click();
     const external=page.getByRole('switch',{name:'允许本机工具只读查询'});

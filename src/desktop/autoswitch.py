@@ -421,7 +421,7 @@ class AutoSwitcher:
                     self._overridden = True
                     process = self._process
                 self._emit({"type": "override", "plan": current, "process": process,
-                            "message": "检测到手动切换计划，本轮自动切换将尊重你的选择，结束后不再回切。"})
+                            "message": "检测到当前计划与规则目标不同，来源未确认。本轮保留当前计划，不再自动回切。"})
 
         if matched:
             with self._lock:
@@ -487,7 +487,7 @@ class AutoSwitcher:
             with self._lock:
                 self._reset_round()
             self._emit({"type": "released", "reason": "override", "process": process,
-                        "message": "触发进程已退出；本轮已手动切换过计划，未自动回切。"})
+                        "message": "触发进程已退出；本轮已让位或提前结束，未再次自动回切。"})
             return
         switched = False
         if restore_plan:
@@ -497,7 +497,7 @@ class AutoSwitcher:
                 with self._lock:
                     self._reset_round()
                 self._emit({"type": "released", "reason": "override", "process": process,
-                            "message": "触发进程已退出；当前计划已被手动更改，未自动回切。"})
+                            "message": "触发进程已退出；当前计划与规则目标不同，来源未确认，未自动回切。"})
                 return
             if restore_plan != current:
                 try:
