@@ -66,6 +66,52 @@ def rule_preview_readback(active_id):
           "One-shot rule preview changed the Windows inventory.")
 
 
+def ranked_rule_preview_readback(active_id):
+    """Exercise the same ranked evaluator and draft store with real Windows reads."""
+    from dataclasses import replace
+    from core.power_plans import list_plans
+    from core.processes import process_names
+    from core.rule_book import DraftRuleStore, parse_book
+    from core.rule_preview import preview_rules
+
+    name = Path(sys.executable).name.lower()
+    first_id, waiter_id = "44444444-4444-4444-8444-444444444444", "55555555-5555-4555-8555-555555555555"
+
+    def inventory():
+        return {(p["id"], p["name"], p["active"]) for p in list_plans()}
+
+    before = inventory()
+    with TemporaryDirectory(prefix="ppm-ranked-readonly-") as profile:
+        folder = Path(profile) / "PowerPlanManager"
+        folder.mkdir()
+        store = DraftRuleStore(folder / "auto-rule-drafts.json")
+        book = parse_book({"version": 1, "interval_seconds": 3, "rules": [
+            {"id": identifier, "name": label, "enabled": False, "order": priority,
+             "matches": [{"kind": "name", "value": name}], "target": active_id,
+             "restore": "previous", "restore_plan": None, "cooldown": seconds}
+            for identifier, label, priority, seconds in [
+                (waiter_id, "waiter", 2, 12), (first_id, "first", 1, 5),
+            ]
+        ]})
+        store.save(book, expected=None)
+        initial = {p.name: p.read_bytes() for p in folder.iterdir()}
+        _, stored = store.read()
+        plans = list_plans()
+        running = [{"name": item} for item in process_names()]
+        check(all(not rule.enabled for rule in stored.rules), "Draft fixture was not disabled.")
+        result = preview_rules([replace(rule, enabled=True) for rule in stored.rules], plans, running)
+        check(result["status"] == "keep" and result["read_only"]
+              and result["winner"] == first_id and result["waiting"] == [waiter_id]
+              and result["target"] == active_id and result["restore_target"] == active_id
+              and result["cooldown_seconds"] == 5
+              and all(name in row["matched_names"] for row in result["states"]),
+              "Preview did not rank two disabled drafts against the real Python process.")
+        check({p.name: p.read_bytes() for p in folder.iterdir()} == initial,
+              "Ranked preview changed or created a profile file.")
+    check(inventory() == before, "Ranked preview changed real Windows plan inventory.")
+    print("Windows ranked draft preview: real process, expected priority, unchanged profile and plans PASS")
+
+
 def main():
     if os.name != "nt":
         raise RuntimeError("This smoke check needs Windows.")
@@ -109,6 +155,7 @@ def main():
               "Read-only configuration review did not use the verified plan snapshot")
         raw = draft_copy_readback(first["active_plan_id"], selected)
         rule_preview_readback(first["active_plan_id"])
+        ranked_rule_preview_readback(first["active_plan_id"])
         preview = call("preview_preset", raw)["result"]
         proposed = call("propose_preset", json.dumps({
             "intent": "Windows read-only integration", "draft": json.loads(raw),
