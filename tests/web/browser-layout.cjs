@@ -25,8 +25,12 @@ fs.mkdirSync(out,{recursive:true});
         {name:'NVIDIA GPU · NVIDIA 读数',temperature:45,note:'身份未关联，可能与 Windows 读数重复'},
         {name:'GPU 1 · Windows 读数',usage:25,note:'身份未关联，可能与 NVIDIA 读数重复'}
       ]};
+      const visibilityRecords={};
+      const visibilityWrites=[];
+      const hidden=new Set(settings.map(s=>s.GroupId+'/'+s.SettingId));
+      const firstKey=settings[0].GroupId+'/'+settings[0].SettingId;
       const preferences={CloseAction:'exit',StartInTray:false,ExternalReadOnly:false};
-      window.testState={fail:true,saves:[],preferenceWrites:[],previewReads:[],reportSaves:[],
+      window.testState={fail:true,saves:[],preferenceWrites:[],previewReads:[],reportSaves:[],visibilityWrites,
         explanation:{state:'cooling',basis:'all_matches_exited',restore:'recheck_after_cooldown',remaining_seconds:3}};
       window.pywebview={api:{list_plans:async()=>plans,system_accent:async()=>'#16805d',mark_draft:()=>{},
         home_status:async()=>({status:{enabled:false,matchedProcesses:window.testState.matchedProcesses || []},unknown:false,
@@ -61,7 +65,27 @@ fs.mkdirSync(out,{recursive:true});
         operation:async(action,values)=>{
         if(action==='appearance')return {value:{Mode:'Light',Accent:'Forest'}};
         if(action==='snapshot')return {value:{PlanId:values.id,Settings:structuredClone(settings)}};
-        if(action==='visibility')return {value:{entries:settings.map(s=>({...s,Key:s.GroupId+'/'+s.SettingId,Kind:'单项设置',Hidden:true,Attributes:1})),records:{}}};
+        if(action==='visibility')return {value:{entries:settings.map(s=>{
+          const key=s.GroupId+'/'+s.SettingId;
+          const flag=hidden.has(key);
+          return {...s,Key:key,Kind:'单个设置',Snapshot:{
+            GroupId:s.GroupId,SettingId:s.SettingId,Kind:'DWord',Hidden:flag,Value:flag?1:0
+          }};
+        }),records:structuredClone(visibilityRecords)}};
+        if(action==='reveal'||action==='restoreVisibility'){
+          const key=values.snapshot.GroupId+'/'+values.snapshot.SettingId;
+          if(key!==firstKey) throw Error('Unexpected visibility target');
+          visibilityWrites.push({action,key,body:structuredClone(values)});
+          if(action==='reveal'){
+            hidden.delete(key);
+            visibilityRecords[key]='fixture-backup';
+            return {value:'fixture-backup'};
+          }
+          if(values.path!=='fixture-backup') throw Error('Restore needs previewed backup');
+          hidden.add(key);
+          delete visibilityRecords[key];
+          return {value:null};
+        }
         if(action==='saveBatch'){
           window.testState.saves.push(values);
           const cancelled=window.testState.fail;
@@ -165,6 +189,30 @@ fs.mkdirSync(out,{recursive:true});
     await page.locator('#panel').waitFor({state:'visible'});
     await page.locator('#vis-search').fill('验证列表');
     await page.locator('#vis-list button').first().waitFor({state:'visible'});
+    await page.locator('#vis-search').fill('no-visibility-result');
+    assert.equal(await page.locator('#reveal').isDisabled(),true);
+    assert.equal(await page.locator('#restore-visibility').isDisabled(),true);
+    await page.locator('#vis-search').fill('验证列表');
+    await page.locator('#vis-list button').first().click();
+    assert.match(await page.locator('#vis-state').textContent(),/影响本机所有计划/);
+    assert.equal(await page.locator('#restore-visibility').isDisabled(),true);
+    page.once('dialog',async d=>{
+      assert.match(d.message(),/影响本机所有计划/);
+      await d.dismiss();
+    });
+    await page.locator('#reveal').click();
+    assert.deepEqual(await page.evaluate(()=>testState.visibilityWrites),[]);
+    page.once('dialog',d=>d.accept());
+    await page.locator('#reveal').click();
+    await page.getByText(/显示属性已写入并读回核对/).waitFor();
+    assert.equal(await page.locator('#reveal').isDisabled(),true);
+    assert.equal(await page.locator('#restore-visibility').isDisabled(),false);
+    page.once('dialog',d=>d.accept());
+    await page.locator('#restore-visibility').click();
+    await page.getByText(/原隐藏状态已恢复并核对/).waitFor();
+    assert.equal(await page.locator('#restore-visibility').isDisabled(),true);
+    assert.deepEqual(await page.evaluate(()=>testState.visibilityWrites.map(row=>row.action)),['reveal','restoreVisibility']);
+    assert.deepEqual(await page.evaluate(()=>testState.saves),[]);
     await page.locator('#close-panel').click();
     await page.locator('[data-tool=advanced]').click();
     await loadEditor();
@@ -214,7 +262,7 @@ fs.mkdirSync(out,{recursive:true});
     const batch=await page.evaluate(()=>window.testState.saves.at(-1));
     assert.deepEqual(batch.items.map(item=>item.target),[{ac:11},{dc:23}]);
     assert.ok(await page.locator('#save-all').isDisabled());
-    report.checks.push('editor layout, pagination, read-only row, hidden-item navigation preserves drafts, filtered drafts, cancelled batch, single and batch save, forced colors and keyboard navigation');
+    report.checks.push('editor layout, pagination, read-only row, hidden-item reveal/restore preserves drafts, filtered drafts, cancelled batch, single and batch save, forced colors and keyboard navigation');
     await page.setViewportSize({width:1000,height:700});
     await page.locator('#live-plan').click();
     const explanation=page.locator('#panel-body');
