@@ -55,15 +55,19 @@ class PlanApiTests(unittest.TestCase):
     def test_single_operation_lock_rejects_instead_of_queueing(self):
         self.assertTrue(self.api._lock.acquire(blocking=False))
         try:
-            with self.assertRaisesRegex(RuntimeError, "已有操作正在进行"):
-                self.api.operation("snapshot", {"id": es.PLAN_A})
-            with self.assertRaisesRegex(RuntimeError, "已有操作正在进行"):
-                self.api.list_plans()
+            with patch.object(api_module, "execute", return_value={"value": {}}) as execute:
+                with self.assertRaisesRegex(RuntimeError, "已有操作正在进行"):
+                    self.api.operation("copy", {"id": es.PLAN_A, "name": "copy"})
+                with self.assertRaisesRegex(RuntimeError, "已有操作正在进行"):
+                    self.api.list_plans()
+                execute.assert_not_called()
+                # Presentation-only snapshots must not release or queue behind the write guard.
+                self.assertEqual({"value": {}, "counts": {"commands": 0, "fullSnapshots": 0, "groupReads": 0}},
+                                 self.api.operation("snapshot", {"id": es.PLAN_A}))
+                execute.assert_called_once_with("snapshot", id=es.PLAN_A)
+                self.assertTrue(self.api._lock.locked())
         finally:
             self.api._lock.release()
-        with patch.object(api_module, "execute", return_value={"value": {}}):
-            self.assertEqual({"value": {}},
-                             self.api.operation("snapshot", {"id": es.PLAN_A}))
 
     def test_unconfirmed_result_blocks_writes_until_target_refresh(self):
         setting = {"GroupId": es.GROUP, "SettingId": es.SETTING,
@@ -80,9 +84,9 @@ class PlanApiTests(unittest.TestCase):
             execute.assert_not_called()
             with patch.object(api_module, "execute",
                               return_value={"value": {}}):
-                self.assertEqual({"value": {}},
-                                 self.api.operation("snapshot",
-                                                    {"id": es.PLAN_A}))
+                self.assertEqual({"value": {}, "counts": {"commands": 0, "fullSnapshots": 0, "groupReads": 0}},
+                                 self.api.operation("snapshot", {"id": es.PLAN_A}))
+                self.assertTrue(self.api._unknown_state)
         listed = [{"id": es.PLAN_A, "active": True}]
         with patch.object(api_module.power_plans, "list_plans", return_value=listed), \
                 patch.object(api_module.power_plans, "get_active_plan_id", return_value=es.PLAN_A), \
@@ -146,7 +150,8 @@ class PlanApiTests(unittest.TestCase):
             self.assertEqual("partial", self.api.plan_overview()["status"])
             self.assertTrue(self.api._unknown_state)
             verify.side_effect = None
-            self.assertEqual({"status": "ready", "plans": [plan_a, plan_b], "message": ""},
+            verify.return_value = None  # Plain active-plan reconciliation returns no batch report.
+            self.assertEqual({"status": "ready", "plans": [plan_a, plan_b], "message": "", "reconciled": None},
                              self.api.plan_overview())
             self.assertFalse(self.api._unknown_state)
 
