@@ -451,6 +451,11 @@ fs.mkdirSync(out,{recursive:true});
     await scriptPath.fill('D:\\Power Plan Manager\\..\\query_mcp.py');
     assert.equal(await configPreview.inputValue(),'');
     await scriptPath.fill(entry);
+    const clientType=page.getByRole('combobox',{name:'已有客户端'});
+    assert.equal(await clientType.inputValue(),'codex');
+    assert.equal(await configPreview.inputValue(),
+      '[mcp_servers.powerplanmanager]\ncommand = '+JSON.stringify(program)+'\nargs = ['+JSON.stringify(entry)+']');
+    await clientType.selectOption('stdio');
     assert.deepEqual(JSON.parse(await configPreview.inputValue()),{powerplanmanager:{command:program,args:[entry]}});
     assert.equal(await configPreview.isEditable(),false);
     await page.getByText(/未检查文件是否存在、未修改文件，也未连接助手/).waitFor();

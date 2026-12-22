@@ -328,6 +328,7 @@ function appendAgentSetup(body) {
   const setup = element("details");
   setup.append(element("summary", "连接已有助手（可选）"),
     element("p", "不连接也可以在本机填写。连接需要源码目录和已安装 requirements-agent.txt 的独立 Python 环境；便携版不包含此环境。"));
+  const client = selector(setup, "已有客户端", [["codex", "Codex（TOML）"], ["stdio", "其他 stdio 客户端（JSON）"]]);
   const executable = field(setup, "独立 Python 环境的 python.exe", element("input"));
   const script = field(setup, "源码中的 query_mcp.py 路径", element("input"));
   executable.type = script.type = "text";
@@ -340,26 +341,35 @@ function appendAgentSetup(body) {
   config.readOnly = true;
   const notice = element("p");
   notice.setAttribute("role", "status");
+  const steps = element("p");
   function isLocalPath(value, filename) {
     return /^[A-Za-z]:\\[^<>:"/|?*\u0000-\u001f]+$/.test(value) &&
+      !/[\uD800-\uDFFF\u202A-\u202E\u2066-\u2069]/u.test(value) &&
       value.toLowerCase().endsWith("\\" + filename) &&
       value.slice(3).split("\\").every(part => part && !/[. ]$/.test(part));
   }
   function refreshConfig() {
     const python = executable.value.trim();
     const entry = script.value.trim();
+    const codex = client.value === "codex";
+    steps.textContent = codex ?
+      "确认想接入的是哪个 Codex 配置，再手动追加这一段。不要替换整份 config.toml；如果已有同名段，请先核对，不要重复追加。" :
+      "在支持 stdio 的客户端中新增 powerplanmanager：把 command 填作程序，args 的一项填作参数。使用 mcpServers 的 JSON 客户端只合并上面一项；如果已有同名项，不要覆盖。";
     if (!isLocalPath(python, "python.exe") || !isLocalPath(entry, "query_mcp.py")) {
       config.value = "";
       notice.textContent = "请输入本机完整路径；不接受相对路径或网络路径。";
       return;
     }
-    config.value = JSON.stringify({powerplanmanager: {command: python, args: [entry]}}, null, 2);
+    config.value = codex ?
+      "[mcp_servers.powerplanmanager]\ncommand = " + JSON.stringify(python) +
+      "\nargs = [" + JSON.stringify(entry) + "]" :
+      JSON.stringify({powerplanmanager: {command: python, args: [entry]}}, null, 2);
     notice.textContent = "这是配置预览，未检查文件是否存在、未修改文件，也未连接助手。";
   }
   executable.oninput = script.oninput = refreshConfig;
+  client.onchange = refreshConfig;
   refreshConfig();
-  setup.append(notice,
-    element("p", "在支持 stdio 的客户端中新增 powerplanmanager：把 command 填作程序，args 的一项填作参数。使用 mcpServers 的 JSON 客户端只合并上面一项；如果已有同名项，不要覆盖。"),
+  setup.append(notice, steps,
     element("p", "在本软件“设置 → 权限”开启外部只读查询后，请在客户端调用 get_capabilities 自检。只有客户端返回有效结果才能确认连通。"),
     element("p", "客户端可读取计划标识、少量电源参数和基础监控，可能把结果发给它使用的模型；不能写系统。撤销时关闭外部只读开关，并在客户端只删除你添加的这一项。"),
     element("p", "对话示例：只改接通电源时的熄屏时间，先读本机允许值，再给我可粘贴的草案，不要应用。"));

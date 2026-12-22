@@ -364,7 +364,7 @@ const preferences = (() => {
     const list = element("div", "", "app-list");
     const pager = element("nav", "", "pager");
     pager.setAttribute("aria-label", "应用名单分页");
-    const trial = element("p", "", "muted");
+    const trial = element("div", "", "muted");
     trial.setAttribute("role", "status");
     const add = button("添加应用", () => {
       menu.hidden = !menu.hidden;
