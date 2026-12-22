@@ -277,14 +277,23 @@ class WorkspaceTests(unittest.TestCase):
         item = dict(Name="上限", GroupId=A, SettingId=B, Status="ok", Selected=True,
                     Ac={"Note": "", "Target": 99}, Dc={"Note": "保持基底", "Target": 20})
         self.recipe = {"Items": [item, dict(Name="无线网", Status="missing", Note="本机无此项")],
-                       "Name": "原始名称", "BaseName": "日常"}
+                       "Name": "原始名称", "BaseName": "日常", "Token": "fixture-recipe-token"}
         self.enterContext(patch.object(presets, "preview", return_value=self.recipe))
         self.stamp = self.enterContext(patch.object(home_presets, "fingerprint", return_value="before"))
         self.create = self.enterContext(patch.object(presets, "create", return_value={
             "PlanId": B, "Name": "清凉静音", "Complete": True, "Activated": True,
             "Unconfirmed": False}))
         self.activate = self.enterContext(patch.object(power_plans, "activate", return_value=self.inventory))
-        return self.api.preview_scenario("quiet")
+        return self.api.preview_scenario("quiet", base_id=A)
+
+    def test_missing_balanced_plan_requires_explicit_base_without_writes(self):
+        self.scenario()  # Install recipe and in-memory write boundaries.
+        preview = self.api.preview_scenario("quiet")
+        self.assertTrue(preview["chooseBase"])
+        with self.assertRaisesRegex(ValueError, "先选择基底"):
+            self.api.apply_scenario("quiet", preview["token"], "new")
+        self.create.assert_not_called()
+        self.activate.assert_not_called()
 
     def test_confirm_only_copy_reuse_custom_and_recovery(self):
         preview = self.scenario()
@@ -293,23 +302,24 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual("new", preview["default"])
         self.assertNotIn("Dc", preview["targets"][0])
         self.assertEqual(len(preview["skipped"]), 1)
-        self.api.apply_scenario("quiet", preview["token"], "new")
-        self.create.assert_called_once_with(A, "清凉静音", preview["targets"], True, expected_active=A)
+        self.api.apply_scenario("quiet", preview["token"], "new", base_id=A)
+        self.create.assert_called_once_with(A, "清凉静音", preview["targets"], True, expected_active=A,
+                                            preset_id="quiet", version=presets.CLASSIC, token="fixture-recipe-token")
         self.assertEqual({"from": B, "to": A}, self.api.home_status()["previous"])
         with self.assertRaises(ValueError):
             self.api.restore_previous(B, C)
         self.api.restore_previous(B, A)
         self.activate.assert_called_once_with(A, expected_active=B)
-        preview = self.api.preview_scenario("quiet")
+        preview = self.api.preview_scenario("quiet", base_id=A)
         self.assertEqual(preview["default"], B)
         self.assertFalse(preview["create"])
-        self.api.apply_scenario("quiet", preview["token"], B)
+        self.api.apply_scenario("quiet", preview["token"], B, base_id=A)
         self.create.assert_called_once()
         self.activate.assert_called_with(B, expected_active=A)
         self.stamp.return_value = "changed"
         with self.assertRaises(ValueError):
-            self.api.apply_scenario("quiet", preview["token"], B)
-        revised = self.api.preview_scenario("quiet")
+            self.api.apply_scenario("quiet", preview["token"], B, base_id=A)
+        revised = self.api.preview_scenario("quiet", base_id=A)
         self.assertEqual("custom", revised["options"][0]["kind"])
         self.assertTrue(revised["create"])
         self.assertFalse(revised["default"])
@@ -322,7 +332,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(preview["default"])
         self.create.return_value.update(Complete=False, Activated=False, Unconfirmed=True,
                                         RecoverySettings=[])
-        self.api.apply_scenario("quiet", preview["token"], "new")
+        self.api.apply_scenario("quiet", preview["token"], "new", base_id=A)
         self.assertTrue(self.api._unknown_state)
         self.assertIsNone(self.api._previous)
         self.assertEqual(home_presets.labels([B]), {})
@@ -332,11 +342,11 @@ class WorkspaceTests(unittest.TestCase):
         preview = self.scenario()
         self.recipe["Items"].pop(0)
         with self.assertRaises(ValueError):
-            self.api.apply_scenario("quiet", preview["token"], "new")
-        new = self.api.preview_scenario("quiet")
+            self.api.apply_scenario("quiet", preview["token"], "new", base_id=A)
+        new = self.api.preview_scenario("quiet", base_id=A)
         self.assertFalse(new["create"])
         with self.assertRaises(ValueError):
-            self.api.apply_scenario("quiet", new["token"], "new")
+            self.api.apply_scenario("quiet", new["token"], "new", base_id=A)
         self.create.assert_not_called()
         self.activate.assert_not_called()
 
@@ -357,10 +367,10 @@ class ScenarioIntegrationTests(unittest.TestCase):
         self.api = PlanApi()
 
     def create(self):
-        data = self.api.preview_scenario("overnight")
+        data = self.api.preview_scenario("overnight", base_id=A)
         self.assertFalse(self.windows.writes())
         self.assertEqual(data["default"], "new")
-        return self.api.apply_scenario("overnight", data["token"], "new")
+        return self.api.apply_scenario("overnight", data["token"], "new", base_id=A)
 
     def test_initial_copy_restore_relaunch_reuse_and_custom(self):
         base = self.windows.plans[A].copy()
@@ -378,10 +388,10 @@ class ScenarioIntegrationTests(unittest.TestCase):
 
         self.api = PlanApi()
         self.windows.plans[new]["name"] = "重命名后仍应复用"
-        data = self.api.preview_scenario("overnight")
+        data = self.api.preview_scenario("overnight", base_id=A)
         self.assertEqual(new, data["default"])
         self.assertFalse(data["create"])
-        self.assertTrue(self.api.apply_scenario("overnight", data["token"], new)["Reused"])
+        self.assertTrue(self.api.apply_scenario("overnight", data["token"], new, base_id=A)["Reused"])
         self.assertEqual(3, len(self.windows.plans))
         self.assertEqual(1, self.windows.verbs().count("/duplicatescheme"))
         entry = self.api.operation("snapshot", {"id": new, "hidden": True})["value"]["Settings"][0]
@@ -389,7 +399,7 @@ class ScenarioIntegrationTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(result["backup"]))
         self.assertEqual("ready", self.api.plan_overview()["status"])
         self.assertTrue(self.api.home_status()["copies"][new]["custom"])
-        data = self.api.preview_scenario("overnight")
+        data = self.api.preview_scenario("overnight", base_id=A)
         self.assertEqual("", data["default"])
         self.assertEqual(data["options"][0]["kind"], "custom")
         self.assertTrue(data["create"])
@@ -397,9 +407,10 @@ class ScenarioIntegrationTests(unittest.TestCase):
         self.assertEqual(base, self.windows.plans[A])
 
     def test_professional_creation_respects_previewed_active_and_can_restore(self):
-        data = self.api.preview_scenario("overnight")
+        data = self.api.preview_scenario("overnight", base_id=A)
         options = dict(id=data["base"], name="夜间下载自用", items=data["targets"],
-                       activate=True, preset="overnight", expectedActive=A)
+                       activate=True, preset="overnight", expectedActive=A,
+                       version=data["recipeVersion"], token=data["recipeToken"])
         self.windows.active = B
         with self.assertRaisesRegex(ValueError, "已改变"):
             self.api.operation("createPreset", options)
@@ -415,14 +426,18 @@ class ScenarioIntegrationTests(unittest.TestCase):
         result = self.create()
         new = result["PlanId"]
         self.api.restore_previous(new, A)
-        data = self.api.preview_scenario("overnight")
+        data = self.api.preview_scenario("overnight", base_id=A)
         self.windows.plans[new]["dc"] = 600
         with self.assertRaises(ValueError):
-            self.api.apply_scenario("overnight", data["token"], new)
+            self.api.apply_scenario("overnight", data["token"], new, base_id=A)
         self.assertEqual(self.windows.active, A)
         self.assertEqual(1, self.windows.verbs().count("/duplicatescheme"))
-        self.api.plan_overview()
-        self.assertTrue(self.api.home_status()["copies"][new]["custom"])
+        # Table labels are deliberately inexpensive hints. Confirmation and
+        # the fresh scenario preview, not the index, verify the live copy.
+        revised = self.api.preview_scenario("overnight", base_id=A)
+        self.assertEqual("custom", next(item["kind"] for item in revised["options"] if item["id"] == new))
+        self.assertEqual("", revised["default"])
+        self.assertTrue(revised["create"])
 
     def test_disputed_restore_never_touches_an_external_plan(self):
         new = self.create()["PlanId"]
@@ -447,17 +462,17 @@ class ScenarioIntegrationTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.api.activate(B)
         self.assertEqual("ready", self.api.plan_overview()["status"])
-        preview = self.api.preview_scenario("overnight")
+        preview = self.api.preview_scenario("overnight", base_id=A)
         self.assertEqual("sameName", preview["options"][0]["kind"])
         self.assertFalse(preview["default"])
 
     def test_battery_capability_guard_survives_stale_client(self):
         with patch.object(hardware, "battery_present", return_value=True):
-            preview = self.api.preview_scenario("battery")
+            preview = self.api.preview_scenario("battery", base_id=A)
         with patch.object(hardware, "battery_present", return_value=False):
-            fresh = self.api.preview_scenario("battery")
+            fresh = self.api.preview_scenario("battery", base_id=A)
             self.assertIn("未检测到电池", fresh["unavailable"])
             for token in (preview["token"], fresh["token"]):
                 with self.assertRaises(ValueError):
-                    self.api.apply_scenario("battery", token, "new")
+                    self.api.apply_scenario("battery", token, "new", base_id=A)
         self.assertEqual(self.windows.writes(), [])

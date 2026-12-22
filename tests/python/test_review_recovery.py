@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import support
-from core import app_settings, elevation, hardware, power_plans, settings, visibility
+from core import app_settings, elevation, hardware, power_plans, presets, settings, visibility
 from desktop import api as api_module
 
 
@@ -168,8 +168,12 @@ class UnknownTargetRecoveryTests(unittest.TestCase):
     def test_preset_recovery_uses_created_guid_and_all_requested_settings(self):
         result = {"Unconfirmed": True, "Activated": False, "PlanId": support.PLAN_B,
                   "RecoverySettings": [{"GroupId": support.GROUP, "SettingId": support.RANGE}]}
-        with patch.object(api_module, "execute", return_value={"value": result}):
-            self.api.operation("createPreset", {"id": support.PLAN_A})
+        with patch.object(api_module, "execute", return_value={"value": result}) as execute:
+            with self.assertRaisesRegex(ValueError, "请先预览"):
+                self.api.operation("createPreset", {"id": support.PLAN_A, "preset": "overnight"})
+            execute.assert_not_called()
+            self.api.operation("createPreset", {"id": support.PLAN_A, "preset": "overnight",
+                                                "version": presets.CLASSIC, "token": "fixture-confirmed-preview"})
         self.assert_blocked()
         with patch.object(settings, "snapshot", return_value=self.snapshot()) as read:
             self.api.list_plans()

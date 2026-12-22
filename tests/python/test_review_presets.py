@@ -17,8 +17,8 @@ class PresetCompletionTests(unittest.TestCase):
         self.item = {"GroupId": support.GROUP, "SettingId": support.RANGE,
                      "Ac": 300, "Dc": 120}
 
-    def create(self, *, activate=True):
-        return presets.create(support.PLAN_A, "核对后启用", [self.item], activate)
+    def create(self, *, activate=True, extra=()):
+        return presets.create(support.PLAN_A, "核对后启用", [self.item, *extra], activate)
 
     def assert_preserved(self, result, stage):
         self.assertFalse(result["Complete"])
@@ -98,21 +98,31 @@ class PresetCompletionTests(unittest.TestCase):
         self.assertEqual(support.PLAN_A, self.windows.active)
         self.assertNotIn("/setactive", self.windows.verbs())
 
-    def test_empty_selection_copies_and_activates_without_setting_writes(self):
-        result = presets.create(support.PLAN_A, "只复制基底", [], True)
-        self.assertTrue(result["Complete"])
-        self.assertTrue(result["Activated"])
-        self.assertEqual([], result["RecoverySettings"])
-        self.assertEqual([], result["Applied"])
-        self.assertNotIn("/setacvalueindex", self.windows.verbs())
-        self.assertNotIn("/setdcvalueindex", self.windows.verbs())
+    def test_empty_or_all_unchanged_selection_never_creates_a_copy(self):
+        for items in ([], [dict(self.item, Ac=60, Dc=30)]):
+            with self.subTest(items=items):
+                with self.assertRaisesRegex(ValueError, "没有有效变更"):
+                    presets.create(support.PLAN_A, "无变更", items, True)
+                self.assertEqual([], self.windows.writes())
+                self.assertEqual(support.PLAN_A, self.windows.active)
+                self.assertEqual(2, len(self.windows.plans))
 
-    def test_empty_selection_still_requires_a_complete_matching_snapshot(self):
+    def test_approval_requires_a_complete_matching_final_snapshot(self):
         snapshot = settings.snapshot
+        write = privileged.WriteSession.set_plan_value
         for fault in ("wrong_plan", "empty", "read_error"):
+            finished = False
+
+            def complete_write(writer, plan_id, group, setting, side, value, ac, dc):
+                nonlocal finished
+                result = write(writer, plan_id, group, setting, side, value, ac, dc)
+                if side == "Dc":
+                    finished = True
+                return result
+
             def read(plan_id, hidden):
                 value = snapshot(plan_id, hidden)
-                if plan_id != support.PLAN_A:
+                if plan_id != support.PLAN_A and finished:
                     if fault == "wrong_plan":
                         value["PlanId"] = support.PLAN_A
                     else:
@@ -120,54 +130,62 @@ class PresetCompletionTests(unittest.TestCase):
                         value["SettingsError"] = "读取失败" if fault == "read_error" else ""
                 return value
 
-            with self.subTest(fault=fault), patch.object(settings, "snapshot", side_effect=read):
-                result = presets.create(support.PLAN_A, "空选择仍需核对", [], True)
-            self.assertFalse(result["Complete"])
-            self.assertFalse(result["Activated"])
-            self.assertTrue(result["Unconfirmed"])
-            self.assertEqual("verify", result["Stage"])
-            self.assertEqual([], result["RecoverySettings"])
-            self.assertIn(result["PlanId"], self.windows.plans)
-            self.assertEqual(support.PLAN_A, self.windows.active)
-        self.assertNotIn("/setactive", self.windows.verbs())
+            with self.subTest(fault=fault), patch.object(settings, "snapshot", side_effect=read), \
+                    patch.object(privileged.WriteSession, "set_plan_value", complete_write):
+                result = self.create()
+                self.assert_preserved(result, "verify")
+                self.assertTrue(result["Unconfirmed"])
+
+    def unchanged_fixture(self, *, change_after_copy=False):
+        snapshot = settings.snapshot
+        item = {"GroupId": support.GROUP, "SettingId": support.ENUM,
+                "Name": "继承项", "Ac": 60, "Dc": 30}
+
+        def read(plan_id, hidden):
+            value = snapshot(plan_id, hidden)
+            dc = 55 if change_after_copy and plan_id not in (support.PLAN_A, support.PLAN_B) else 30
+            row = dict(value["Settings"][0], SettingId=support.ENUM, Name="继承项",
+                       AcValue=60, DcValue=dc)
+            return {**value, "Settings": [*value["Settings"], row]}
+
+        return item, patch.object(settings, "snapshot", side_effect=read)
 
     def test_unchanged_request_is_skipped_but_retained_for_recovery(self):
-        self.item.update(Ac=60, Dc=30)
-        result = self.create()
+        item, fixture = self.unchanged_fixture()
+        with fixture:
+            result = self.create(extra=[item])
         self.assertTrue(result["Complete"])
         self.assertTrue(result["Activated"])
-        self.assertEqual(1, len(result["Skipped"]))
-        self.assertEqual([{"GroupId": support.GROUP, "SettingId": support.RANGE}],
-                         result["RecoverySettings"])
-        self.assertNotIn("/setacvalueindex", self.windows.verbs())
-        self.assertNotIn("/setdcvalueindex", self.windows.verbs())
+        self.assertEqual(["继承项"], result["Skipped"])
+        self.assertEqual([{"GroupId": support.GROUP, "SettingId": setting}
+                          for setting in (support.RANGE, support.ENUM)], result["RecoverySettings"])
+        self.assertEqual({support.RANGE}, {call[3] for call in self.windows.writes()
+                                          if call[0] in ("/setacvalueindex", "/setdcvalueindex")})
 
     def test_unchanged_request_is_checked_for_external_changes(self):
-        self.item.update(Ac=60, Dc=30)
-        rename = privileged.WriteSession.rename
-
-        def change_after_copy(writer, plan_id, *args):
-            value = rename(writer, plan_id, *args)
-            self.windows.plans[plan_id]["dc"] = 55
-            return value
-
-        with patch.object(privileged.WriteSession, "rename", change_after_copy):
-            result = self.create()
-        self.assert_preserved(result, "verify")
+        item, fixture = self.unchanged_fixture(change_after_copy=True)
+        with fixture:
+            result = self.create(extra=[item])
+        self.assertFalse(result["Complete"])
+        self.assertFalse(result["Activated"])
+        self.assertEqual("verify", result["Stage"])
         self.assertTrue(result["Unconfirmed"])
-        self.assertEqual(55, self.windows.plans[result["PlanId"]]["dc"])
-        self.assertEqual("Dc", result["Failed"][0]["Side"])
+        self.assertIn(result["PlanId"], self.windows.plans)
+        self.assertEqual(support.PLAN_A, self.windows.active)
+        self.assertNotIn("/setactive", self.windows.verbs())
+        self.assertEqual(["继承项"], result["Skipped"])
+        self.assertEqual([("继承项", "Dc")], [(failed["Name"], failed["Side"]) for failed in result["Failed"]])
 
     def test_matching_values_with_incomplete_final_metadata_prevent_activation(self):
-        self.item.update(Ac=60, Dc=30)
+        snapshot = settings.snapshot
 
-        def incomplete_query(*args, **kwargs):
-            value = self.windows(*args, **kwargs)
-            if args[0] == "/qh" and args[1] != support.PLAN_A:
-                value = value.replace("      Maximum Possible Setting: 0x00000e10\n", "")
+        def incomplete_snapshot(plan_id, hidden):
+            value = snapshot(plan_id, hidden)
+            if plan_id != support.PLAN_A and self.windows._dc_writes:
+                value["Settings"][0]["Max"] = None
             return value
 
-        with patch.object(system, "powercfg", side_effect=incomplete_query):
+        with patch.object(settings, "snapshot", side_effect=incomplete_snapshot):
             result = self.create()
         self.assert_preserved(result, "verify")
         self.assertTrue(result["Unconfirmed"])
