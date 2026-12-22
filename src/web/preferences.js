@@ -579,7 +579,26 @@ const preferences = (() => {
       function renderDrafts(book) {
         drafts.replaceChildren(...book.rules.map(rule => {
           const targetName = plans.find(plan => plan.id === rule.target)?.name || "目标待核对";
-          return element("li", rule.name + " · " + targetName + " · " + rule.matches.length + " 个匹配项");
+          const item = element("li", rule.name + " · " + targetName + " · " + rule.matches.length + " 个匹配项");
+          const load = button("载入编辑", () => {
+            if (dirty && !confirm("用这份草稿替换尚未保存的编辑内容？当前运行的规则不会改变。")) return;
+            enabled.checked = false;
+            target.value = rule.target || "";
+            restore.value = rule.restore;
+            fallback.value = rule.restore_plan || "";
+            cooldown.value = rule.cooldown;
+            interval.value = book.interval_seconds;
+            draftName.value = rule.name.slice(0, 58).replace(/[\uD800-\uDBFF]$/, "") + " 副本";
+            updateNames(rule.matches.map(m => m.value));
+            note("已载入为未启用的编辑草稿，当前规则未改变。");
+          });
+          load.setAttribute("aria-label", "载入编辑 " + rule.name);
+          if (rule.matches.some(m => m.kind !== "name")) {
+            load.disabled = true;
+            item.append(element("span", " · 含完整路径，当前编辑器不支持，未改写。"));
+          }
+          item.append(load);
+          return item;
         }));
       }
       library.append(button("另存为独立草稿", () => work(async () => {

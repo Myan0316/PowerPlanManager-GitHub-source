@@ -151,10 +151,12 @@ function fixture() {
         restore_basis:draft.Restore,cooldown_seconds:draft.CooldownSeconds,
         states:[{matched_names:matched}],simulated_enable:!draft.Enabled};
     },
-    list_auto_rule_drafts:async()=>({rules:copy(test.ruleDrafts)}),
+    list_auto_rule_drafts:async()=>({interval_seconds:4,rules:copy(test.ruleDrafts)}),
     save_auto_rule_draft:async(name,draft)=>{
-      test.ruleDrafts.push({name,target:draft.TargetPlan,enabled:false,matches:draft.Processes});
-      return {rules:copy(test.ruleDrafts)};
+      test.ruleDrafts.push({name,target:draft.TargetPlan,enabled:false,
+        restore:draft.Restore,restore_plan:draft.RestorePlan,cooldown:draft.CooldownSeconds,
+        matches:draft.Processes.map(value=>({kind:"name",value}))});
+      return {interval_seconds:draft.IntervalSeconds,rules:copy(test.ruleDrafts)};
     },
     preview_processes: async (existing, incoming) => {
       const names = [...new Set([...existing,...incoming.map(name=>name.toLowerCase())])];
@@ -301,11 +303,12 @@ function geometry(scale) {
 (async () => {
   const browser = await chromium.launch({channel:"chrome",headless:true});
   const report = {version:browser.version(), checks:[], errors:[], layout:[], failures:[]};
+  const dismissNext = new WeakSet();
   const testPage = async (density = 1) => {
     const page = await browser.newPage({viewport:{width:924,height:581}, deviceScaleFactor:density});
     page.setDefaultTimeout(4000);
     page.on("pageerror", e => report.errors.push(e.stack));
-    page.on("dialog", d => d.accept());
+    page.on("dialog", d => dismissNext.delete(page) ? d.dismiss() : d.accept());
     await page.addInitScript(fixture);
     await page.goto(url);
     await page.waitForFunction(() => document.querySelector("#plans").dataset.status === "ready" && !busy);
@@ -547,6 +550,13 @@ function geometry(scale) {
     assert.equal((await read("ruleDrafts"))[0].enabled,false);
     assert.deepEqual(await read("writes"),beforeTrial);
     assert.deepEqual(await read("rules"),[]);
+    dismissNext.add(p);
+    await settingsDialog.getByRole("button",{name:"载入编辑 晚间游戏"}).click();
+    assert.equal(await settingsDialog.getByRole("textbox",{name:"独立草稿名称"}).inputValue(),"");
+    await settingsDialog.getByRole("button",{name:"载入编辑 晚间游戏"}).click();
+    await settingsDialog.getByText("已载入为未启用的编辑草稿，当前规则未改变。",{exact:true}).waitFor();
+    assert.equal(await p.locator("#rule-enabled").isChecked(),false);
+    assert.deepEqual(await read("rules"),[]);
     await drafts.click();
     await click("#rule-enabled");
     assert.match(await p.locator("#rule-preview").textContent(),/全部退出 8 秒后恢复上一个计划/);
@@ -585,7 +595,7 @@ function geometry(scale) {
     await click("#control-rule");
     await idle();
     assert.equal((await read("controls")).at(-1)[0],"resume");
-    report.checks.push("one-shot matching, cancel and fail copy, choose new GUID, save failure, rule choices and resume");
+    report.checks.push("one-shot matching, disabled draft save and guarded load, rule choices and resume");
     await p.evaluate(()=>{fixture.partial=true;});
     await preview("performance");
     await click("#apply-preview");
