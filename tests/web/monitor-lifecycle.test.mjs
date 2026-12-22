@@ -17,8 +17,11 @@ function fixture({session = 1, begin} = {}) {
   const monitor = {hidden: false};
   let nextTimer = 0;
   let sessions = 0;
+  let focused = true;
+  const windowEvents = new Map();
   const context = vm.createContext({
-    document: {hidden: false, addEventListener() {}},
+    addEventListener(name, callback) { windowEvents.set(name, callback); },
+    document: {hidden: false, hasFocus: () => focused, addEventListener() {}},
     el: () => monitor,
     api: {
       begin_hardware() { sessions++; return begin ? begin() : Promise.resolve(session); },
@@ -48,11 +51,12 @@ function fixture({session = 1, begin} = {}) {
   };
   return {context, requests, pauses, draws, timers, monitor, visible,
     get sessions() { return sessions; },
+    focus(value) { focused = value; windowEvents.get(value ? "focus" : "blur")(); },
     runTimer() {
       assert.equal(timers.size, 1);
       const [id, timer] = [...timers][0];
       timers.delete(id);
-      assert.equal(timer.delay, 1800);
+      assert.equal(timer.delay, 2000);
       timer.callback();
     }};
 }
@@ -150,6 +154,22 @@ await test("native and document visibility events agree without duplicate transi
   assert.equal(f.requests.length, 1);
   await f.context.desktopEvent({type: "visibility", visible: true});
   assert.deepEqual(f.requests.map(r => r.generation), [1, 3]);
+});
+
+await test("blur stops sampling and focus waits for a new generation", async () => {
+  const f = fixture();
+  await f.context.syncMonitor();
+  await settle();
+  const before = f.requests[0];
+  f.focus(false);
+  assert.equal(f.pauses.length, 1);
+  before.resolve({sample: "background"});
+  await settle();
+  assert.equal(f.draws.length, 0);
+  assert.equal(f.timers.size, 0);
+  f.focus(true);
+  assert.equal(f.requests.length, 2);
+  assert.ok(f.requests[1].generation > before.generation);
 });
 
 await test("a reloaded renderer negotiates a new session with its own generation", async () => {
