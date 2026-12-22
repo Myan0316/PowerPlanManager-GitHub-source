@@ -331,6 +331,21 @@ async function tool(action) {
       return "";
     });
   }
+  if (action === "explain-settings" && api?.list_setting_explanations_locally) {
+    const body = openPanel("解释参数");
+    return runAction(async () => {
+      const entries = await api.list_setting_explanations_locally();
+      if (!body.isConnected || !el("panel").open) return "";
+      body.append(element("p", "以下是通用说明，不代表本机支持的范围，也不是实测效果。"));
+      for (const item of entries) {
+        const detail = element("details");
+        detail.append(element("summary", item.name), element("p", item.meaning),
+          element("p", "取舍：" + item.tradeoff), element("p", "怎么选：" + item.guidance));
+        body.append(detail);
+      }
+      return "";
+    });
+  }
   if (action === "draft-assistant" && api?.preview_pasted_draft) return pastedDraftPanel(plan);
   if (action === "technical") {
     const body = openPanel(plan.name + " · 技术详情");
@@ -369,6 +384,7 @@ function updateTools(plan) {
       (!plan && !["files","settings","diagnostics","behavior"].includes(action))
       || (action === "compare" && plans.length < 2)
       || (action === "review-plan" && !api?.review_plan_locally)
+      || (action === "explain-settings" && !api?.list_setting_explanations_locally)
       || (action === "delete" && (plan?.active || plans.length <= 1));
     if (!api?.operation) button.title = "请打开桌面版使用此功能";
     else button.removeAttribute("title");

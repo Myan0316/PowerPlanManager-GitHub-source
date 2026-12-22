@@ -98,12 +98,31 @@ class QueryCliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         provider.return_value.review_plan.assert_called_once_with(base.lower())
 
+    def test_static_explanation_checks_consent_twice_and_never_opens_providers(self):
+        provider = Mock()
+        arguments = ["explain_setting", "54533251-82BE-4824-96C1-47B60B740D00",
+                     "BC5038F7-23E0-4960-96DA-33ABAF5935EC"]
+        self.assertEqual(query_cli.execute(arguments, allowed=lambda: False, make_queries=provider)[0], 3)
+        self.assertEqual(query_cli.execute(arguments, allowed=Mock(side_effect=[True, False]),
+                                           make_queries=provider)[0], 3)
+        code, result = query_cli.execute(arguments, allowed=lambda: True, make_queries=provider)
+        self.assertEqual((code, result["result"]["name"]), (0, "最大处理器状态"))
+        self.assertNotIn("ac_value", result["result"])
+        for suffix, reason in ((arguments[1:2], "unknown_query_or_arguments"),
+                               ([arguments[1], "--confirmed"], "invalid_setting_id"),
+                               ([arguments[2], arguments[2]], "unsupported_setting")):
+            with self.subTest(reason=reason):
+                code, reply = query_cli.execute([arguments[0], *suffix], allowed=lambda: True,
+                                                 make_queries=provider)
+                self.assertEqual((code, reply["reason"]), (2, reason))
+        provider.assert_not_called()
+
     def test_help_has_machine_readable_output(self):
         out = StringIO()
         self.assertEqual(query_cli.main(["--help"], out), 0)
         self.assertEqual(len(out.getvalue().splitlines()), 1)
         self.assertEqual(set(json.loads(out.getvalue())["queries"]), {
-            "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings", "review_plan"})
+            "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings", "review_plan", "explain_setting"})
 
 
 if __name__ == "__main__":

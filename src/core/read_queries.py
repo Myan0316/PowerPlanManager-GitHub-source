@@ -11,7 +11,8 @@ from core.read_power_settings import project
 from core.validation import resolve_guid
 
 
-QUERY_NAMES = ("get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings", "review_plan")
+QUERY_NAMES = ("get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings", "review_plan", "explain_setting")
+_STATIC_QUERIES = ("get_capabilities", "explain_setting")
 _MAX_SAMPLE_AGE_MS = 5000
 
 # These outputs are deliberately allowlisted. Do not add plan names, process
@@ -82,8 +83,8 @@ class ReadOnlyQueries:
             "permission": "read_only",
             "external_access": "not_enabled",
             "queries": {
-                name: {"available": name == "get_capabilities" or self._supported,
-                       "reason": None if name == "get_capabilities" or self._supported
+                name: {"available": name in _STATIC_QUERIES or self._supported,
+                       "reason": None if name in _STATIC_QUERIES or self._supported
                        else "unsupported_platform"}
                 for name in QUERY_NAMES
             },

@@ -35,7 +35,7 @@ class QueryMcpTests(unittest.IsolatedAsyncioTestCase):
                 async with Client(child) as client:
                     listed = await client.list_tools()
                     self.assertEqual({tool.name for tool in listed.tools}, {
-                        "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings", "review_plan"})
+                        "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings", "review_plan", "explain_setting"})
                     for tool in listed.tools:
                         self.assertTrue(tool.annotations.read_only_hint)
                     self.assertEqual(text_payload(await client.call_tool("get_power_state", {})),
@@ -49,7 +49,19 @@ class QueryMcpTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(cli.stderr, "")
                     self.assertEqual(text_payload(await client.call_tool("get_capabilities", {})),
                                      json.loads(cli.stdout))
+                    group = "54533251-82BE-4824-96C1-47B60B740D00"
+                    setting = "BC5038F7-23E0-4960-96DA-33ABAF5935EC"
+                    arguments = {"group_id": group, "setting_id": setting}
+                    cli = subprocess.run([sys.executable, str(SRC / "query_cli.py"), "explain_setting", group, setting],
+                                         env=dict(os.environ, LOCALAPPDATA=temp), timeout=10,
+                                         capture_output=True, text=True, check=True)
+                    self.assertEqual(text_payload(await client.call_tool("explain_setting", arguments)),
+                                     json.loads(cli.stdout))
+                    unknown = await client.call_tool("explain_setting", {**arguments, "setting_id": group})
+                    self.assertTrue(unknown.is_error)
                     settings.write_text('{"ExternalReadOnly":false}', encoding="utf-8")
+                    self.assertEqual(text_payload(await client.call_tool("explain_setting", arguments)),
+                                     {"status": "denied", "reason": "external_read_not_enabled"})
                     self.assertEqual(text_payload(await client.call_tool("get_capabilities", {})),
                                      {"status": "denied", "reason": "external_read_not_enabled"})
 
@@ -68,7 +80,9 @@ class QueryMcpTests(unittest.IsolatedAsyncioTestCase):
             for name, params in (("get_power_state", {"unexpected": True}),
                                  ("activate", {}),
                                  ("list_power_settings", {"plan_id": "unknown"}),
-                                 ("review_plan", {"confirmed": True})):
+                                 ("review_plan", {"confirmed": True}),
+                                 ("explain_setting", {}),
+                                 ("explain_setting", {"group_id": "unknown", "setting_id": "unknown", "confirmed": True})):
                 with self.subTest(name=name):
                     try:
                         response = await client.call_tool(name, params)

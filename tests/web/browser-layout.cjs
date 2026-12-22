@@ -48,6 +48,8 @@ fs.mkdirSync(out,{recursive:true});
           }));
           return {status:'preview_only',plan_id:input.plan_id,supply:input.supply,changes,issues:[]};
         },
+        list_setting_explanations_locally:async()=>[{name:'最大处理器状态',meaning:'性能上限，不是固定频率。',
+          tradeoff:'可能拖慢编译。',guidance:'先保留原值。'}],
         review_plan_locally:async id=>({status:'available',plan_id:id,
           conflicts:[{message:'接通电源：处理器最低值高于最高值。',values:{minimum:90,maximum:85,unit:'%'}}],
           tradeoffs:[],limitations:['没有实测温度、噪声或性能。']}),
@@ -345,6 +347,16 @@ fs.mkdirSync(out,{recursive:true});
     assert.deepEqual(await page.evaluate(()=>window.testState.preferenceWrites),[['ExternalReadOnly',true],['ExternalReadOnly',false]]);
     await page.locator('#close-panel').click();
     report.checks.push('professional plan review works locally with external access disabled');
+    await page.locator('#manage-plan').click();
+    await page.getByRole('button',{name:'解释参数'}).click();
+    const explanations=page.locator('#panel-body');
+    await explanations.getByText(/不代表本机支持的范围/).waitFor();
+    await explanations.locator('summary').filter({hasText:'最大处理器状态'}).click();
+    await explanations.getByText('取舍：可能拖慢编译。').waitFor({state:'visible'});
+    assert.deepEqual(await page.evaluate(()=>window.testState.preferenceWrites),[['ExternalReadOnly',true],['ExternalReadOnly',false]]);
+    await page.locator('#close-panel').click();
+    report.checks.push('professional setting explanations are local and distinguish guidance from live ranges');
+
     await page.locator('#browse-plans').click();
     assert.equal(await page.locator('#pro-view article').isVisible(),false);
     await page.locator('#more-tools').click();

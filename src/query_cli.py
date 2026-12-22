@@ -8,6 +8,7 @@ import sys
 
 from core import app_settings
 from core.read_queries import QUERY_NAMES, ReadOnlyQueries
+from core.setting_explanation import UnsupportedSettingError, explain_setting
 from core.validation import resolve_guid
 
 
@@ -25,13 +26,26 @@ def execute(arguments, *, allowed=_allowed, make_queries=ReadOnlyQueries):
     arguments = list(arguments)
     if arguments == ["--help"]:
         return 0, {"command": "python src/query_cli.py <query>", "queries": list(QUERY_NAMES),
-                   "optional_arguments": {name: ["plan_id"] for name in PLAN_QUERIES}}
+                   "optional_arguments": {name: ["plan_id"] for name in PLAN_QUERIES},
+                   "required_arguments": {"explain_setting": ["group_id", "setting_id"]}}
     selected_base = len(arguments) == 2 and arguments[0] in PLAN_QUERIES
-    if not selected_base and (len(arguments) != 1 or arguments[0] not in QUERY_NAMES):
+    explaining = len(arguments) == 3 and arguments[0] == "explain_setting"
+    if not (selected_base or explaining or
+            (len(arguments) == 1 and arguments[0] in QUERY_NAMES and arguments[0] != "explain_setting")):
         return 2, {"status": "error", "reason": "unknown_query_or_arguments"}
     if not allowed():
         return 3, {"status": "denied", "reason": "external_read_not_enabled"}
     query = arguments[0]
+    if explaining:
+        try:
+            result = explain_setting(*arguments[1:])
+        except UnsupportedSettingError:
+            return 2, {"status": "error", "reason": "unsupported_setting"}
+        except ValueError:
+            return 2, {"status": "error", "reason": "invalid_setting_id"}
+        if not allowed():
+            return 3, {"status": "denied", "reason": "external_read_not_enabled"}
+        return 0, {"query": query, "result": result}
     base = None
     if selected_base:
         try:

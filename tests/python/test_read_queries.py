@@ -30,7 +30,7 @@ class ReadQueryTests(unittest.TestCase):
     def test_capabilities_has_no_side_effects(self):
         caps = self.reader.get_capabilities()
         self.assertEqual(set(caps["queries"]), {
-            "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings", "review_plan"})
+            "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings", "review_plan", "explain_setting"})
         self.assertEqual(caps["permission"], "read_only")
         self.assertEqual(caps["external_access"], "not_enabled")
         self.inventory.assert_not_called()

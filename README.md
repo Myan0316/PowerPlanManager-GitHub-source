@@ -67,7 +67,7 @@ if ($LASTEXITCODE -ne 0) { throw '环境预检未通过' }
 & $python src/query_cli.py review_plan
 ```
 
-如需接入支持 stdio 的 MCP 客户端，在独立开发虚拟环境安装 `requirements-agent.txt`，将客户端的启动命令设为该环境的 Python 可执行文件，参数为 `src/query_mcp.py` 的绝对路径。没有网络端口，不自动改客户端配置。客户端可能把返回数据交给它使用的模型。参数查询默认用活动计划，也可在 CLI 的 `list_power_settings` 后加一个已核对的计划 GUID，或在 MCP 调用中传 `plan_id`；仅覆盖已知参数，不共享系统返回的原始文本、隐藏设置或未知设备条目。当前不共享自定义计划名、运行中的规则或历史；单次采样缺少历史时显示不可用，不代填 CPU 利用率、热区或 CPU 封装温度。源码适配器不随便携 EXE 安装，真实 Windows 读数和具体客户端仍需验收。
+如需接入支持 stdio 的 MCP 客户端，在独立开发虚拟环境安装 `requirements-agent.txt`，将客户端的启动命令设为该环境的 Python 可执行文件，参数为 `src/query_mcp.py` 的绝对路径。没有网络端口，不自动改客户端配置。专业模式的「管理 → 解释参数」不需要外部接入；开启只读后，CLI 的 `explain_setting <分组GUID> <参数GUID>` 和 MCP 同名查询也可返回同一份通用说明。这些说明不是本机参数范围或实测效果。客户端可能把返回数据交给它使用的模型。参数查询默认用活动计划，也可在 CLI 的 `list_power_settings` 后加一个已核对的计划 GUID，或在 MCP 调用中传 `plan_id`；仅覆盖已知参数，不共享系统返回的原始文本、隐藏设置或未知设备条目。当前不共享自定义计划名、运行中的规则或历史；单次采样缺少历史时显示不可用，不代填 CPU 利用率、热区或 CPU 封装温度。源码适配器不随便携 EXE 安装，真实 Windows 读数和具体客户端仍需验收。
 
 ### 测试与打包
 

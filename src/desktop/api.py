@@ -191,6 +191,11 @@ class PlanApi:
 
         return ReadOnlyQueries().review_plan(plan_id)
 
+    def list_setting_explanations_locally(self):
+        from core.setting_explanation import list_setting_explanations
+
+        return list_setting_explanations()
+
     def preview_pasted_draft(self, payload):
         from core.preset_draft import preview_draft
         from core.read_queries import ReadOnlyQueries
