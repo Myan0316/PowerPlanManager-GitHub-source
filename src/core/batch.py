@@ -278,7 +278,10 @@ class BatchRun:
                 if self.written:
                     self._rollback()
                 elif code == "state_changed":
-                    self._observe(protocol.read_index(self.plan))
+                    try:
+                        self._observe(protocol.read_index(self.plan))
+                    except Exception:
+                        self.note("未写入，暂时不能读回最新值，请刷新。")
                 break
         else:
             self.result["status"] = "verified"

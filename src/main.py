@@ -1,7 +1,9 @@
 import sys
+from time import perf_counter
 
 
 def main(argv=None):
+    started = perf_counter()
     arguments = list(sys.argv[1:] if argv is None else argv)
     # The helper flag wins over every other flag, including the self-test.
     # Any combination or ordering must stay out of cleanup and report writing.
@@ -43,14 +45,18 @@ def main(argv=None):
     if len(arguments) == 2 and arguments[0] == "--smoke-test":
         from desktop.smoke import run
         return run(arguments[1])
+    # The launcher and extraction precede this Python clock. The UI reports
+    # these milestones separately from the WebView navigation timeline.
+    timings = {"preflight": round((perf_counter() - started) * 1000, 1)}
     try:
         from desktop.instance import Instance
         with Instance(login=arguments == ["--login"]) as instance:
             if instance.primary:
                 from desktop.startup import webview2_version
                 webview2_version()
+                timings["runtime"] = round((perf_counter() - started) * 1000, 1)
                 from desktop.window import run
-                run(instance=instance)
+                run(instance=instance, started=started, timings=timings)
         return 0
     except Exception as error:
         from desktop.startup import show_startup_error

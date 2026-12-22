@@ -64,6 +64,7 @@ def main():
         '数据：%LOCALAPPDATA%\\PowerPlanManager。限制与实测结果见源码 README.md。\n'
         '本包未签名；当前发布状态和已验证范围见随附发布说明。\n',encoding='utf-8')
     shutil.copy2(ROOT/'LICENSE',package/'LICENSE.txt')
+    shutil.copy2(ROOT/'docs/USER_GUIDE.md',package/'使用指南.md')
     shutil.copy2(ROOT/f'docs/RELEASE_NOTES_v{VERSION}.md',package/'RELEASE_NOTES.txt')
     (package/'BUILD-INFO.json').write_text(json.dumps({'version':VERSION,'inputs':inputs},ensure_ascii=False,indent=2),encoding='utf-8')
     licenses=package/'licenses';licenses.mkdir(exist_ok=True)

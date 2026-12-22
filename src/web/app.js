@@ -5,6 +5,7 @@ let busy = false;
 let api;
 let planStatus = "loading";
 let reconciling = false;
+const sessionTimings = {};
 window.workspace?.init();
 
 const standardPlans = {

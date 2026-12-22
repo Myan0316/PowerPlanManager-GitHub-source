@@ -19,6 +19,12 @@
 .preferences-detail { min-height: 0; display: flex; flex-direction: column; padding: 18px 20px 12px; }
 #preference-title { flex: none; margin: 0 0 6px; font-size: 16px; }
 #preferences { flex: 1; min-height: 0; overflow: auto; padding: 3px 5px 8px 3px; overflow-wrap: anywhere; }
+#preferences code { display: block; user-select: text; white-space: normal; overflow-wrap: anywhere; }
+#preferences .timings { margin-block: 16px; }
+.timings summary { color: var(--ink); cursor: pointer; }
+.timings h4 { margin: 12px 0 6px; }
+.timings dl { display: grid; grid-template-columns: 1fr auto; gap: 4px 8px; margin: 0; }
+.timings dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; max-width: 14em; }
 #preferences .preference { min-height: 54px; padding-block: 10px; gap: 4px 8px; }
 #preferences .preference strong { font-size: 14px; }
 #preferences .preference strong span { display: inline-block; font-size: 13px; padding-left: 10px; }
@@ -80,8 +86,8 @@
   #settings-nav button::after { content: "›"; float: right; }
   #preferences .preference strong span { display: block; padding: 0; }
   #preferences .swatches { gap: 2px; }
-  #preferences .swatches label { width: 30px; }
-  #preferences .swatches span { width: 23px; height: 23px; }
+  #preferences .swatches label { width: 32px; }
+  #preferences .swatches span { width: 24px; height: 24px; }
   .rule-form .fields { grid-template-columns: 1fr; }
 }
 @media (prefers-contrast: more) {

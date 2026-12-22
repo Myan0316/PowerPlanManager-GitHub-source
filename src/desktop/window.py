@@ -1,4 +1,5 @@
 from pathlib import Path
+from time import perf_counter
 
 import webview
 
@@ -22,9 +23,19 @@ def create_main_window(*, hidden=False, api=None, instance=None):
     return window
 
 
-def run(*, instance=None):
+def run(*, instance=None, started=None, timings=None):
+    if started is None:
+        started = perf_counter()
     api = PlanApi()
-    create_main_window(api=api, instance=instance)
+    api._startup.update(timings or {})
+
+    def mark(name):
+        api._startup.setdefault(name, round((perf_counter() - started) * 1000, 1))
+
+    mark("imports")
+    window = create_main_window(api=api, instance=instance)
+    window.events.shown += lambda: mark("shown")
+    window.events.loaded += lambda: mark("loaded")
     try:
         webview.start(gui="edgechromium", localization={"global.quitConfirmation": "有未保存的设置，确认关闭窗口？"})
     finally:

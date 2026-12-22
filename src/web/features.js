@@ -354,6 +354,10 @@ function showHardware(data) {
     ["", gpu.note, "", 0, "hardware-note"]], "hardware-gpu"));
   if (!data.gpu.length || data.gpuNote) line("GPU", [["", data.gpuNote || missing]]);
   line("系统热区", [["", data.thermal, " ℃", 1], ["", data.thermal == null ? data.thermalNote || missing : null]]);
+  if (Number.isFinite(data.sampleMs)) {
+    if (data.cold) sessionTimings.monitorStart = data.sampleMs;
+    sessionTimings.monitorLatest = data.sampleMs;
+  }
   el("sample-time").textContent = "更新于 " + new Date(data.sampledAt ?? Date.now()).toLocaleTimeString();
   el("sample-time").title = (data.cold ? "初始化及首轮采样 " : "本轮采样 ") + data.sampleMs + " ms";
   panel.replaceChildren(...(lines.length ? lines : [element("span", "当前设备未提供可用读数。")]));

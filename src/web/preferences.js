@@ -187,12 +187,63 @@ const preferences = (() => {
       element("p", "本版不安装监控驱动，不在后台记录历史。应用自动切换使用独立的进程检查。", "muted"));
   }
 
+  function timingDetails() {
+    const details = element("details", "", "timings");
+    details.append(element("summary", "本次运行的阶段耗时"));
+    const ms = n => n.toFixed(1) + " ms";
+    function group(name, pairs) {
+      const list = element("dl");
+      for (const [label, value] of pairs) {
+        if (value != null) list.append(element("dt", label), element("dd", value));
+      }
+      if (list.children.length) details.append(element("h4", name), list);
+    }
+    const startup = data.startup || {};
+    const time = value => Number.isFinite(value) ? ms(value) : null;
+    const milestone = name => time(window.performance?.getEntriesByName?.(name)?.[0]?.startTime);
+    group("从 Python 入口起算", [
+      ["启动预检完成", time(startup.preflight)], ["运行环境就绪", time(startup.runtime)],
+      ["桌面模块加载完成", time(startup.imports)], ["窗口显示", time(startup.shown)], ["网页加载完成", time(startup.loaded)]
+    ]);
+    group("从页面导航起算", [
+      ["首次内容绘制", milestone("first-contentful-paint")], ["桌面连接", milestone("bridge-ready")],
+      ["主题就绪", milestone("theme-ready")], ["计划就绪", milestone("plans-ready")],
+      ["计划读取失败", milestone("plans-failed")], ["工作区可操作", milestone("workspace-ready")]
+    ]);
+    const describe = item => item && item.source + " · " + ms(item.ms) +
+      (item.commands != null ? " · " + item.commands + " 次命令，" + item.fullSnapshots + " 次完整读取" : "");
+    group("参数页可编辑", [
+      ["首次加载", describe(sessionTimings.firstPage)], ["最近一次", describe(sessionTimings.latestPage)]
+    ]);
+    const batch = data.lastBatch;
+    const m = batch?.metrics;
+    if (m) {
+      group("最近保存 · " + batch.items + " 项 · " + batch.status, [
+        ["界面提交至重绘", sessionTimings.batch?.id === batch.requestId ? time(sessionTimings.batch.ms) : null],
+        ["桌面端总计", time(m.totalMs)], ["扣除授权等待", time(m.programMs)],
+        ["预检", time(m.stagesMs.preflight)], ["备份", time(m.stagesMs.backup)],
+        ["授权与连接", time(m.authorizationMs)], ["复核", time(m.stagesMs.recheck)],
+        ["写入", time(m.stagesMs.writing)], ["回退", time(m.stagesMs.rollback)],
+        ["重应用", time(m.stagesMs.reapply)], ["最终核对", time(m.stagesMs.readback)],
+        ["完整读取 / 分组读取", m.fullSnapshots + " / " + m.groupReads],
+        ["备份 / UAC / 重应用", m.backups + " / " + m.uac + " / " + m.refreshes],
+        ["已确认写入 / 还原", m.writes + " / " + m.undos], ["已统计系统命令", String(m.commands)]
+      ]);
+    }
+    group("基础监控", [["最近一次初始化及首轮采样", time(sessionTimings.monitorStart)],
+      ["最近采样", time(sessionTimings.monitorLatest)]]);
+    details.append(element("p", "仅保留本次运行的记录。两个启动时间轴不可相加，均不包含双击到 Python 入口的等待。授权耗时包含用户响应和助手连接。", "muted"));
+    return details;
+  }
+
   function about() {
     body().append(element("h4", "电源计划管理器 v" + data.version),
       element("p", "PowerPlanManager · Windows x64 便携版"),
-      element("p", "程序数据位于 %LOCALAPPDATA%\\PowerPlanManager。备份与恢复位于专业模式的工具菜单中。"),
-      element("p", "参数草稿只保存在本次运行中。导出应用名单只包含进程名。"),
-      button("打开备份目录", () => work(async () => { await api.open_backups(); })),
+      element("p", "普通模式选场景，专业模式选计划。高级设置中按 Ctrl+F 搜索，按 Ctrl+S 先预览修改。参数草稿只在本次运行中保留。"),
+      element("p", "程序数据与启动失败日志"), element("code", "%LOCALAPPDATA%\\PowerPlanManager\\startup-error.txt"),
+      element("p", "完整指南见随附的《使用指南.md》或项目 docs/USER_GUIDE.md。项目地址"),
+      element("code", "https://github.com/Myan0316/PowerPlanManager-GitHub-source"),
+      timingDetails(),
       element("p", "使用与分发条款见随附的 LICENSE.txt。第三方许可见随附的 licenses 目录。", "muted"));
   }
 

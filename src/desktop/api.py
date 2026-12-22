@@ -62,6 +62,8 @@ class PlanApi:
         self._tray = None
         self._closing = False
         self._ready = False
+        self._startup = {}
+        self._last_batch = None
 
     @contextmanager
     def _background_guard(self):
@@ -135,7 +137,8 @@ class PlanApi:
 
     def preferences(self):
         return {"settings": self._settings, "version": VERSION, "issue": self._config_issue,
-                "login": login.status(), "tray": bool(self._tray and self._tray.available)}
+                "login": login.status(), "tray": bool(self._tray and self._tray.available),
+                "startup": self._startup.copy(), "lastBatch": self._last_batch}
 
     def _ensure_config(self):
         if self._config_issue:
@@ -302,8 +305,6 @@ class PlanApi:
         with self._monitor_lock:
             if self._closing or not self._desktop_visible:
                 return None
-            if self._monitor is None:
-                self._monitor = hardware.Monitor()
             self._monitor_issued_session += 1
             return self._monitor_issued_session
 
@@ -460,8 +461,9 @@ class PlanApi:
             if self._previous and not any(
                     p["id"] == self._previous["from"] and p["active"] for p in plans):
                 self._previous = None
+            reconciled, self._reconciled_batch = self._reconciled_batch, None
             return {"status": "ready", "plans": plans, "message": "",
-                    "reconciled": self._reconciled_batch}
+                    "reconciled": reconciled}
 
     def active_plan(self):
         """Best-effort focus hint, never a write precondition or reconciliation."""
@@ -524,8 +526,9 @@ class PlanApi:
                 raise
 
     def preview_scenario(self, preset, base_id=None):
-        with self._exclusive():
-            return home_presets.preview(preset, base_id)
+        # Read-only, like a presentation snapshot. A cancelled preview must
+        # not block mode changes. apply_scenario validates its token under lock.
+        return home_presets.preview(preset, base_id)
 
     def _record_preset(self, value, preset, previous=None, *, custom=False, version=presets.CLASSIC):
         if value["Unconfirmed"]:
@@ -645,6 +648,8 @@ class PlanApi:
         try:
             reply = execute("saveBatch", _notify=notify, _authorization=authorization, **request)
             result = reply["value"]
+            self._last_batch = {"requestId": identifier, "status": result["status"],
+                                "items": len(request["items"]), "metrics": result.get("metrics")}
             if result["status"] == "unknown":
                 self._mark_unknown(target)
             elif result["status"] in ("verified", "partial") and any(
@@ -700,7 +705,11 @@ class PlanApi:
         if action == "snapshot":
             # Read-only presentation request. A stale result is discarded by
             # the renderer and never participates in write validation.
-            return execute(action, **values)
+            from core import system
+            with system.count_commands() as counts:
+                result = execute(action, **values)
+                result["counts"] = counts
+                return result
         if action in ("appearance", "setAppearance"):
             with self._appearance_lock:
                 result = execute(action, **values)

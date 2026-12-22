@@ -251,6 +251,7 @@ class BoundCommands:
         self.binding = None
         self.used = set()
         self.exported = False
+        self.failed = False
 
     def execute(self, session, command, payload):
         if session != self.session or time.time() >= self.expires:
@@ -284,6 +285,7 @@ class BoundCommands:
                   or digest(initial) != self.session.batch_digest):
                 _deny("授权清单与本批次不一致。")
             self.exported = False
+            self.failed = False
             self.used.add(request["requestId"])
             self.binding = Binding(request, initial["offset"], initial["active"], read_index(request["id"]))
             self.binding.observe_active()
@@ -291,14 +293,28 @@ class BoundCommands:
         if not self.binding or payload.get("requestId") != self.binding.request["requestId"]:
             _deny("没有对应的授权批次。")
         if command in ("writeStep", "undoStep"):
-            _fields(payload, ("requestId", "number"))
-            return self.binding.step(payload["number"], undo=command == "undoStep")
+            if command == "writeStep" and self.failed:
+                _deny("本批写入已停止，只可核对或回退已确认的更改。")
+            try:
+                _fields(payload, ("requestId", "number"))
+                return self.binding.step(payload["number"], undo=command == "undoStep")
+            except Exception as error:
+                # A new pipe sequence number must not make a failed step
+                # eligible for replay. An uncertain write also ends ownership.
+                self.failed = True
+                if getattr(error, "unconfirmed", False):
+                    self.binding = None
+                raise
         _fields(payload, ("requestId",))
         if (command == "backupBatch" and self.session.operation == "saveBatch"
-                and not self.exported and self.binding.next == 0):
+                and not self.exported and not self.failed and self.binding.next == 0):
             from core.backup_export import export_data
             self.exported = True
-            return export_data(self.binding.plan)
+            try:
+                return export_data(self.binding.plan)
+            except Exception:
+                self.failed = True
+                raise
         if command == "refreshBatch":
             return self.binding.refresh()
         if command == "endBatch":

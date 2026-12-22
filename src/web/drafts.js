@@ -123,24 +123,32 @@ const parameters = (() => {
 
   // Display reads alone share this cache. Commits and recovery always read
   // from Windows in the desktop process, regardless of the display age.
-  function snapshot(id, hidden, {fresh = false, stale} = {}) {
+  function snapshot(id, hidden, {fresh = false, stale, stats} = {}) {
     const k = id + "/" + hidden;
     let entry = cache.get(k);
-    if (entry?.pending) return entry.pending;
+    if (entry?.pending) {
+      if (stats) stats.source = "合并读取";
+      return entry.pending;
+    }
     if (entry?.data && !fresh) {
-      if (performance.now() - entry.time < 20000) return Promise.resolve(entry.data);
+      if (performance.now() - entry.time < 20000) {
+        if (stats) stats.source = "缓存";
+        return Promise.resolve(entry.data);
+      }
       stale?.(entry.data);
     }
     entry = {id};
     cache.set(k, entry);
     const start = performance.now();
-    entry.pending = api.operation("snapshot", {id, hidden}).then(({value}) => {
+    entry.pending = api.operation("snapshot", {id, hidden}).then(({value, counts}) => {
+      if (stats && counts) Object.assign(stats, counts);
       if (cache.get(k) !== entry) throw Error("参数已失效，请重新读取。");
       if (value.PlanId !== id || value.SettingsError || !value.Settings?.length) {
         throw Error(value.SettingsError || "没有读到可核对的参数。");
       }
       entry.time = performance.now();
       entry.data = value;
+      window.performance?.clearMeasures?.("parameters-read");
       window.performance?.measure?.("parameters-read", {start});
       return value;
     }).finally(() => { entry.pending = null; });
@@ -170,6 +178,7 @@ const parameters = (() => {
     if (result.requestId !== request.requestId || result.planId !== request.id) {
       throw Error("保存响应与请求不一致。");
     }
+    if (result.status === "busy") return;
     invalidate(request.id);
     if (result.status === "unknown") {
       pending = batch;

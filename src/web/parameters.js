@@ -387,6 +387,8 @@ const parameterEditor = (() => {
     if (!visible()) return;
     const owner = page;
     const token = ++sequence;
+    const started = performance.now();
+    const stats = {source: "系统"};
     const valid = () => token === sequence && owner === page && visible();
     if (page.deleted) return deletedPlan();
     const hidden = page.hidden;
@@ -407,7 +409,7 @@ const parameterEditor = (() => {
       draw();
     }
     try {
-      const data = await P.snapshot(owner.id, hidden, {stale: data => display(data, true)});
+      const data = await P.snapshot(owner.id, hidden, {stats, stale: data => display(data, true)});
       if (!valid()) return;
       loading = false;
       display(data, false);
@@ -415,7 +417,14 @@ const parameterEditor = (() => {
       if (row) position(row, "ac");
       else if (focus || hadFocus) focusSaved(true);
       notice(commonIds[target] && !row ? "本机未提供该参数。可尝试包含隐藏项。" : scopeText());
+      window.performance?.clearMarks?.("parameters-ready");
       window.performance?.mark?.("parameters-ready");
+      requestAnimationFrame(() => {
+        if (!valid() || !owner.snapshot) return;
+        stats.ms = performance.now() - started;
+        sessionTimings.firstPage ??= stats;
+        sessionTimings.latestPage = stats;
+      });
     } catch (error) {
       if (!valid()) return;
       loading = false;
@@ -624,14 +633,17 @@ const parameterEditor = (() => {
       "rolledBack", "partial", "unknown", "busy"];
     if (!allowed.includes(result?.status) || result.requestId !== batch.request.requestId ||
         result.planId !== batch.request.id || !Array.isArray(result.items)) throw Error("保存响应不完整。");
-    if (["unknown", "busy"].includes(result.status) || (result.status === "rejected" && !result.items.length)) return;
+    if (!result.items.length && ["unknown", "busy", "rejected"].includes(result.status)) return;
     if (result.items.length !== batch.request.items.length) throw Error("保存明细不完整。");
     result.items.forEach((item, i) => {
       const expected = batch.request.items[i];
       if (expected.groupId !== item.groupId || expected.settingId !== item.settingId ||
           P.sides.some(s => item[s]?.before !== expected.expected[s] ||
             item[s]?.target !== (expected.target[s] ?? expected.expected[s]) ||
-            item[s]?.state === "verified" && item[s].observed !== item[s].target)) {
+            !["verified", "unchanged", "notAttempted", "restored", "conflict", "failed", "unknown"].includes(item[s]?.state) ||
+            item[s].state === "verified" && item[s].observed !== item[s].target ||
+            result.status === "verified" && (item[s].observed !== item[s].target ||
+              item[s].state !== (item[s].before === item[s].target ? "unchanged" : "verified")))) {
         throw Error("核对目标与草稿不符。");
       }
     });
@@ -691,7 +703,11 @@ const parameterEditor = (() => {
       el("cancel-drafts").disabled = false;
       window.workspace.afterAction();
       present(result);
+      window.performance?.clearMeasures?.("parameters-submit");
       window.performance?.measure?.("parameters-submit", {start});
+      requestAnimationFrame(() => {
+        sessionTimings.batch = {id: batch.request.requestId, ms: performance.now() - start};
+      });
     }
   }
 
