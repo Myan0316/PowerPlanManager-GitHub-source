@@ -2,10 +2,10 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-import math
 import os
 import time
 
+from core.monitor_metrics import project_sample
 from core.plan_review import review_snapshot
 from core.read_power_settings import project
 from core.validation import resolve_guid
@@ -14,17 +14,6 @@ from core.validation import resolve_guid
 QUERY_NAMES = ("get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings",
                "review_plan", "explain_setting", "preview_preset", "propose_preset")
 _STATIC_QUERIES = ("get_capabilities", "explain_setting")
-_MAX_SAMPLE_AGE_MS = 5000
-
-# These outputs are deliberately allowlisted. Do not add plan names, process
-# data, device IDs or a raw provider error to something clients may consume.
-_METRICS = (
-    ("cpu", "utilization", "cpu.total", "%", "windows.system_times", 0, 100),
-    ("mean", "mean_frequency", "cpu.total", "GHz", "windows.processor_frequency", 0, None),
-    ("peak", "peak_frequency", "cpu.total", "GHz", "windows.processor_frequency", 0, None),
-    ("battery", "charge", "battery", "%", "windows.power_status", 0, 100),
-    ("thermal", "temperature", "system.thermal_zone", "°C", "windows.thermal_zone", None, None),
-)
 
 
 @dataclass(frozen=True)
@@ -204,34 +193,4 @@ class ReadOnlyQueries:
             return result("unavailable", "permission_denied")
         except (AttributeError, OSError, RuntimeError, ValueError):
             return result("unavailable", "read_failed")
-        if not isinstance(data, Mapping):
-            return result("unavailable", "invalid_sample")
-        observed_at = data.get("sampledAt")
-        if not _timestamp(now) or not _timestamp(observed_at) or observed_at > now:
-            return result("unavailable", "invalid_sample_time")
-        if now - observed_at > _MAX_SAMPLE_AGE_MS:
-            return result("stale", "sample_expired", observed_at)
-
-        rows = []
-        for key, metric, target, unit, source, minimum, maximum in _METRICS:
-            value = data.get(key)
-            valid = ((type(value) is int or type(value) is float and math.isfinite(value))
-                     and (minimum is None or value >= minimum)
-                     and (maximum is None or value <= maximum))
-            reason = (None if valid else "warmup" if key in ("cpu", "thermal") and data.get("cold") is True
-                      and value is None else "unavailable_from_provider")
-            rows.append({"metric": metric, "target": target, "unit": unit, "source": source,
-                         "value": value if valid else None, "observed_at_ms": observed_at,
-                         "status": "available" if valid else "unavailable", "reason": reason})
-        power_value = data.get("power")
-        power = {"接通电源": "ac", "使用电池": "battery"}.get(power_value) if isinstance(power_value, str) else None
-        rows.append({"metric": "power_source", "target": "system.power", "unit": None,
-                     "source": "windows.power_status", "value": power, "observed_at_ms": observed_at,
-                     "status": "available" if power else "unavailable",
-                     "reason": None if power else "unavailable_from_provider"})
-        rows.append({"metric": "temperature", "target": "cpu.package", "unit": "°C", "source": None,
-                     "value": None, "observed_at_ms": None, "status": "unavailable",
-                     "reason": "enhanced_provider_not_enabled"})
-        has_metrics = any(row["status"] == "available" for row in rows)
-        return result("available" if has_metrics else "unavailable",
-                      None if has_metrics else "no_valid_metrics", observed_at, rows)
+        return project_sample(data, now)

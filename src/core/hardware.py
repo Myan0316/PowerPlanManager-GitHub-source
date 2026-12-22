@@ -383,6 +383,7 @@ class Monitor:
     def sample(self):
         with self.lock:
             start = time.perf_counter()
+            observed_at = time.time_ns() // 1_000_000
             first = not self.active
             if first:
                 self._start()
@@ -399,7 +400,9 @@ class Monitor:
             if "nvidia" in self.denied or getattr(self.nvidia, "denied", False):
                 data["gpuNote"] = "没有读取 NVIDIA 传感器的权限，保留可用的系统读数"
             data["sampleMs"] = round((time.perf_counter() - start) * 1000, 1)
-            data["sampledAt"] = int(time.time() * 1000)
+            # Mark the oldest possible observation, not completion of a slow
+            # provider call that would make earlier readings appear fresh.
+            data["sampledAt"] = observed_at
             return data
 
     def close(self):

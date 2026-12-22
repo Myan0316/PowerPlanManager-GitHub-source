@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
 import threading
+import time
 import uuid
 import winreg
 
@@ -14,6 +15,7 @@ import webview
 from core import (app_list, app_settings, appearance, batch_protocol, elevation, hardware, home_presets,
                   power_plans, processes, presets)
 from core.switch_explanation import TimelineReportPreview, explain, possible_plan_conflict
+from core.monitor_metrics import MAX_SAMPLE_AGE_MS, project_sample
 from core.version import VERSION
 from desktop.authorization import ParameterGrant
 from desktop.autoswitch import AutoSwitcher
@@ -473,7 +475,11 @@ class PlanApi:
             result = self._monitor.sample()
             if not self._desktop_visible or session < self._monitor_min_session:
                 return None
-            return result
+            current = project_sample(result, time.time_ns() // 1_000_000)
+            due = current["observed_at_ms"]
+            live = result if due is not None and current["status"] != "stale" else {}
+            return {**live, "sensorSnapshot": current,
+                    "expiresAt": due + MAX_SAMPLE_AGE_MS if due is not None else None}
 
     def pause_hardware(self, generation=0, session=0):
         with self._monitor_lock:

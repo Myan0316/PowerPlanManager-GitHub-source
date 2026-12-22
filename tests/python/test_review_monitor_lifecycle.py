@@ -7,18 +7,38 @@ from unittest.mock import Mock, patch
 
 import support
 from core import app_settings, hardware
+from core.read_queries import ReadOnlyQueries
 from desktop.api import PlanApi
 
 
 class MonitorLifecycleTests(unittest.TestCase):
     def setUp(self):
         self.monitor = Mock()
-        self.monitor.sample.return_value = {"gpu": []}
+        self.reading = {"gpu": [], "sampledAt": 10000, "thermal": 55, "cpu": 0}
+        self.monitor.sample.return_value = self.reading
+        self.enterContext(patch("desktop.api.time.time_ns", return_value=10_100_000_000))
         self.open_monitor = self.enterContext(patch.object(hardware, "Monitor", return_value=self.monitor))
         self.enterContext(patch.object(app_settings, "read_settings",
                                       return_value=copy.deepcopy(app_settings.DEFAULT)))
         self.api = PlanApi()
         self.session = self.api.begin_hardware()
+
+    def assert_monitor_payload(self, payload):
+        expected = ReadOnlyQueries(read_sample=lambda: self.reading, clock=lambda: 10100,
+                                   supported=True).get_sensor_snapshot()
+        self.assertEqual(payload["sensorSnapshot"], expected)
+        self.assertEqual(payload["expiresAt"], 15000)
+        temps = {row["target"]: row for row in expected["metrics"] if row["metric"] == "temperature"}
+        self.assertEqual(temps["system.thermal_zone"]["value"], 55)
+        self.assertIsNone(temps["cpu.package"]["value"])
+
+    def test_stale_sampler_exposes_no_verified_desktop_values(self):
+        with patch("desktop.api.time.time_ns", return_value=15_001_000_000):
+            sample = self.api.hardware_status(1, self.session)
+        self.assertEqual(sample["sensorSnapshot"]["status"], "stale")
+        self.assertEqual(sample["sensorSnapshot"]["metrics"], [])
+        self.assertEqual(sample["expiresAt"], 15000)
+        self.assertNotIn("thermal", sample)
 
     def test_queued_sample_is_rejected_when_shutdown_starts_first(self):
         requested, stopping = threading.Event(), threading.Event()
@@ -89,19 +109,19 @@ class MonitorLifecycleTests(unittest.TestCase):
         self.assertIsNone(self.api.hardware_status(1, self.session))
         self.assertIsNone(self.api.hardware_status(2, self.session))
         self.monitor.sample.assert_not_called()
-        self.assertEqual({"gpu": []}, self.api.hardware_status(3, self.session))
+        self.assert_monitor_payload(self.api.hardware_status(3, self.session))
         self.monitor.sample.assert_called_once()
 
     def test_late_pause_cannot_close_a_newer_visible_session(self):
         self.api.hardware_status(3, self.session)
         self.api.pause_hardware(2, self.session)
         self.monitor.close.assert_not_called()
-        self.assertEqual({"gpu": []}, self.api.hardware_status(3, self.session))
+        self.assert_monitor_payload(self.api.hardware_status(3, self.session))
 
     def test_renderer_reload_resets_generation_and_rejects_old_renderer(self):
         self.api.hardware_status(20, self.session)
         new_session = self.api.begin_hardware()
-        self.assertEqual({"gpu": []}, self.api.hardware_status(1, new_session))
+        self.assert_monitor_payload(self.api.hardware_status(1, new_session))
         self.api.pause_hardware(21, self.session)
         self.assertIsNone(self.api.hardware_status(22, self.session))
         self.monitor.close.assert_not_called()
@@ -109,11 +129,11 @@ class MonitorLifecycleTests(unittest.TestCase):
         # A handshake dispatched by a disappearing renderer can arrive late.
         # Allocating a token alone must not revoke the active renderer.
         self.api.begin_hardware()
-        self.assertEqual({"gpu": []}, self.api.hardware_status(1, new_session))
+        self.assert_monitor_payload(self.api.hardware_status(1, new_session))
 
     def test_monitor_does_not_wait_for_the_power_operation_lock(self):
         with self.api._exclusive():
-            self.assertEqual({"gpu": []}, self.api.hardware_status(1, self.session))
+            self.assert_monitor_payload(self.api.hardware_status(1, self.session))
             self.api.pause_hardware(2, self.session)
         self.monitor.sample.assert_called_once()
         self.monitor.close.assert_called_once()

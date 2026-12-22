@@ -328,8 +328,36 @@ function diagnosticsPanel() {
   return runAction(load);
 }
 
+let hardwareExpiry;
+function expireHardware() {
+  el("sample-time").textContent = "读数已过期";
+  el("monitor").textContent = "上一批读数已隐藏，正在等待读取。";
+  el("monitor").hidden = false;
+}
+
 function showHardware(data) {
+  clearTimeout(hardwareExpiry);
+  hardwareExpiry = undefined;
   const panel = el("monitor");
+  const snapshot = data.sensorSnapshot;
+  const now = Date.now();
+  const observed = snapshot?.observed_at_ms;
+  if (snapshot?.status === "stale" || (Number.isFinite(data.expiresAt) && data.expiresAt <= now)) {
+    expireHardware();
+    return;
+  }
+  if (!Number.isFinite(observed) || observed > now ||
+      !Number.isFinite(data.expiresAt) || !Array.isArray(snapshot.metrics)) {
+    el("sample-time").textContent = "无法核对读数时间";
+    panel.textContent = "当前没有可确认的硬件读数。";
+    panel.hidden = false;
+    return;
+  }
+  const generation = monitorGeneration;
+  const expiry = setTimeout(() => {
+    if (hardwareExpiry === expiry && generation === monitorGeneration && monitorVisible()) expireHardware();
+  }, data.expiresAt - now);
+  hardwareExpiry = expiry;
   const lines = [];
   function line(title, readings, className = "") {
     const available = readings.filter(([, value]) => value != null);
@@ -344,21 +372,33 @@ function showHardware(data) {
     lines.push(row);
   }
   const missing = "— · 当前设备未提供";
-  line("供电", [["", data.power ?? missing], ["电量 ", data.battery, "%"],
+  const metric = (target, kind) => snapshot.metrics.find(row => row.target === target && row.metric === kind);
+  const value = (target, kind) => {
+    const row = metric(target, kind);
+    return row?.status === "available" ? row.value : null;
+  };
+  const cpu = value("cpu.total", "utilization");
+  const power = value("system.power", "power_source");
+  line("供电", [["", {ac: "接通电源", battery: "使用电池"}[power] || missing],
+    ["电量 ", value("battery", "charge"), "%"],
     ["", data.batteryNote], [data.rate > 0 ? "充电 " : "放电 ", data.rate == null ? null : Math.abs(data.rate), " W", 1]]);
-  line("CPU", [["占用 ", data.cpu ?? (data.cold ? "正在采集" : missing), data.cpu == null ? "" : "%"], ["平均 ", data.mean, " GHz", 2],
-    ["最高 ", data.peak, " GHz", 2], ["基准 ", data.base, " GHz", 2]]);
+  line("CPU", [["占用 ", cpu ?? (data.cold ? "正在采集" : missing), cpu == null ? "" : "%"],
+    ["平均 ", value("cpu.total", "mean_frequency"), " GHz", 2],
+    ["最高 ", value("cpu.total", "peak_frequency"), " GHz", 2], ["基准 ", data.base, " GHz", 2]]);
   data.gpu.forEach((gpu, i) => line(gpu.name || "GPU " + i, [["占用 ", gpu.usage, "%"],
     ["", gpu.clock, " MHz"], ["温度 ", gpu.temperature ?? missing, gpu.temperature == null ? "" : " ℃"],
     ["", gpu.watts, " W", 1],
     ["", gpu.note, "", 0, "hardware-note"]], "hardware-gpu"));
   if (!data.gpu.length || data.gpuNote) line("GPU", [["", data.gpuNote || missing]]);
-  line("系统热区", [["", data.thermal, " ℃", 1], ["", data.thermal == null ? data.thermalNote || missing : null]]);
+  const zone = value("system.thermal_zone", "temperature");
+  const cpuTemperature = value("cpu.package", "temperature");
+  line("系统热区", [["", zone, " ℃", 1], ["", zone == null ? data.thermalNote || missing : "Windows 系统热区"]]);
+  line("CPU 封装温度", [["", cpuTemperature, " ℃", 1], ["", cpuTemperature == null ? "— · 暂无可信封装温度" : null]]);
   if (Number.isFinite(data.sampleMs)) {
     if (data.cold) sessionTimings.monitorStart = data.sampleMs;
     sessionTimings.monitorLatest = data.sampleMs;
   }
-  el("sample-time").textContent = "更新于 " + new Date(data.sampledAt ?? Date.now()).toLocaleTimeString();
+  el("sample-time").textContent = "采样开始于 " + new Date(observed).toLocaleTimeString();
   el("sample-time").title = (data.cold ? "初始化及首轮采样 " : "本轮采样 ") + data.sampleMs + " ms";
   panel.replaceChildren(...(lines.length ? lines : [element("span", "当前设备未提供可用读数。")]));
   panel.hidden = false;
@@ -385,6 +425,8 @@ async function sampleHardware(generation = monitorGeneration) {
     if (data && generation === monitorGeneration && monitorVisible()) showHardware(data);
   } catch {
     if (generation === monitorGeneration && monitorVisible()) {
+      clearTimeout(hardwareExpiry);
+      hardwareExpiry = undefined;
       el("sample-time").textContent = "更新失败";
       el("monitor").textContent = "硬件读数暂时不可用，将在下一轮重新读取。";
       el("monitor").hidden = false;
@@ -404,6 +446,8 @@ function syncMonitor() {
   monitorRunning = visible;
   monitorGeneration++;
   clearTimeout(monitorTimer);
+  clearTimeout(hardwareExpiry);
+  hardwareExpiry = undefined;
   if (visible) {
     el("sample-time").textContent = "正在更新…";
     el("monitor").textContent = "正在读取当前设备…";

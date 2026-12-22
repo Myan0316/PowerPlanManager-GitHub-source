@@ -94,7 +94,17 @@ fs.mkdirSync(out,{recursive:true});
           conflicts:[{message:'接通电源：处理器最低值高于最高值。',values:{minimum:90,maximum:85,unit:'%'}}],
           tradeoffs:[],limitations:['没有实测温度、噪声或性能。']}),
         begin_hardware:async()=>1,
-        hardware_status:async()=>structuredClone(telemetry),
+        hardware_status:async()=>{
+          if (window.testState.monitorWaitForever) return new Promise(()=>{});
+          const time=Date.now()-(window.testState.expireMonitor ? 6000 : 0);
+          const metrics=[
+            {metric:'utilization',target:'cpu.total',status:'available',value:0},
+            {metric:'temperature',target:'system.thermal_zone',status:'available',value:55},
+            {metric:'temperature',target:'cpu.package',status:'unavailable',value:null},
+          ];
+          return {...structuredClone(telemetry),expiresAt:time+5000,
+            sensorSnapshot:{status:'available',observed_at_ms:time,metrics}};
+        },
         pause_hardware:async()=>{},
         preferences:async()=>({settings:structuredClone(preferences),login:{state:'off'},tray:true}),
         authorization_status:async()=>({available:false}),
@@ -161,6 +171,10 @@ fs.mkdirSync(out,{recursive:true});
     assert.equal(await page.locator('#monitor .hardware-gpu').count(),3);
     assert.equal(await page.locator('#monitor .hardware-note').count(),2);
     assert.match(await page.locator('#monitor .hardware-gpu').first().textContent(),/占用 0%/);
+    const thermal=page.locator('#monitor > div').filter({hasText:'系统热区'});
+    const packageTemp=page.locator('#monitor > div').filter({hasText:'CPU 封装温度'});
+    assert.match(await thermal.textContent(),/55\.0/);
+    assert.match(await packageTemp.textContent(),/暂无可信封装温度/);
     for(const dark of [false,true]){
       await page.evaluate(value=>document.documentElement.dataset.dark=String(value),dark);
       for(const [width,height] of [[1000,700],[667,467],[420,460]]){
@@ -193,6 +207,17 @@ fs.mkdirSync(out,{recursive:true});
       }
     }
     report.checks.push('GPU long names, separate-source notes and zero readings fit light/dark narrow layouts');
+    await page.evaluate(()=>{window.testState.expireMonitor=true;});
+    await page.getByText('上一批读数已隐藏，正在等待读取。',{exact:true}).waitFor();
+    assert.equal(await thermal.count(),0);
+    assert.equal(await packageTemp.count(),0);
+    await page.evaluate(()=>{window.testState.expireMonitor=false;});
+    await packageTemp.waitFor();
+    await page.evaluate(()=>{window.testState.monitorWaitForever=true;});
+    await page.getByText('上一批读数已隐藏，正在等待读取。',{exact:true}).waitFor({timeout:7000});
+    assert.equal(await thermal.count(),0);
+    await page.evaluate(()=>{window.testState.monitorWaitForever=false;});
+    report.checks.push('GUI distinguishes system thermal zone from unavailable CPU package and hides stale readings');
     await page.evaluate(()=>document.documentElement.dataset.dark='false');
     await page.setViewportSize({width:1000,height:700});
     await page.locator('#back-monitor').click();
