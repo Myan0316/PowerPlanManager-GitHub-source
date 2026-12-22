@@ -90,11 +90,12 @@ class GpuMergeTests(unittest.TestCase):
         monitor.active = True
         monitor.previous = None
         monitor.zones = {}
+        monitor.denied = set()
         monitor._cpu = monitor._power = monitor._temperature = Mock()
         counters = monitor.counters = Mock()
         counters.collect.return_value = True
         counters.read.side_effect = lambda key: {"pid_1_luid_" + A + "_eng_0": 20} if key == "gpu" else {}
-        nvidia = monitor.nvidia = Mock()
+        nvidia = monitor.nvidia = Mock(denied=False)
         nvidia.read.return_value = [{"_pci": NVIDIA, "temperature": 45}]
         addresses = monitor.addresses = Mock()
         addresses.get.return_value = INTEL

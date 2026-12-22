@@ -89,6 +89,7 @@ class DesktopLifecycleTests(unittest.TestCase):
         self.tray = Tray(None, self.api)
         self.tray.form = Mock()
         self.tray._send = Mock()
+        self.enterContext(patch.object(self.tray, "_confirm_drafts", return_value=True))
         forms = types.ModuleType("System.Windows.Forms")
         forms.CloseReason = SimpleNamespace(UserClosing="user")
         self.enterContext(patch.dict(sys.modules, {"System.Windows.Forms": forms}))
@@ -183,19 +184,26 @@ class DesktopLifecycleTests(unittest.TestCase):
             return A
         self.switch._get_active = read
         self.switch._set_active = lambda plan: writes.append((plan, self.api._closing))
-        self.assertTrue(self.api._can_close())  # before pywebview's draft prompt
+        self.assertTrue(self.api._can_close())
         worker = threading.Thread(target=self.switch.tick)
-        worker.start()
+
+        def confirm_drafts():
+            worker.start()
+            return entered.wait(3)
+
         try:
-            self.assertTrue(entered.wait(3))
             args = self.arguments()
-            self.tray._closing(None, args)  # after the user confirms the prompt
+            with patch.object(self.tray, "_confirm_drafts", side_effect=confirm_drafts) as prompt:
+                self.tray._closing(None, args)
+            prompt.assert_called_once_with()
+            self.assertTrue(entered.is_set(), "guarded operation did not enter during the prompt")
             self.assertTrue(args.Cancel)
             self.assertFalse(self.api._closing)
             self.tray._send.assert_called_once()
         finally:
             proceed.set()
-            worker.join(3)
+            if worker.ident is not None:
+                worker.join(3)
         self.assertFalse(worker.is_alive())
         self.assertEqual([(B, False)], writes)
         args = self.arguments()
@@ -208,18 +216,31 @@ class DesktopLifecycleTests(unittest.TestCase):
         self.assertEqual([(B, False)], writes)
 
     def test_cancelled_draft_prompt_does_not_mark_closing(self):
-        with patch.object(self.api, "_begin_close", wraps=self.api._begin_close) as begin:
-            self.tray._closing(None, self.arguments(cancel=True))
+        self.api._draft_summary = ["unsaved draft"]
+        args = self.arguments()
+        with patch.object(self.api, "_begin_close", wraps=self.api._begin_close) as begin, \
+                patch.object(self.tray, "_confirm_drafts", return_value=False) as prompt, \
+                patch.object(self.tray, "_show") as show:
+            self.tray._closing(None, args)
+        prompt.assert_called_once_with()
+        show.assert_called_once_with()
         begin.assert_not_called()
+        self.tray.form.Hide.assert_not_called()
+        self.assertTrue(args.Cancel)
+        self.assertEqual(["unsaved draft"], self.api._draft_summary)
         self.assertFalse(self.api._closing)
         with self.api._background_guard() as allowed:
             self.assertTrue(allowed)
 
     def test_hide_to_tray_does_not_stop_background(self):
         self.api._settings["CloseAction"] = "tray"
+        self.tray.available = True
+        self.tray.icon = SimpleNamespace(Visible=True)
         args = self.arguments()
-        with patch.object(self.api, "_begin_close", wraps=self.api._begin_close) as begin:
+        with patch.object(self.api, "_begin_close", wraps=self.api._begin_close) as begin, \
+                patch.object(self.tray, "_shell_ready", return_value=True) as registered:
             self.tray._closing(None, args)
+        registered.assert_called_once_with()
         self.assertTrue(args.Cancel)
         self.tray.form.Hide.assert_called_once()
         begin.assert_not_called()
@@ -228,6 +249,25 @@ class DesktopLifecycleTests(unittest.TestCase):
         self.switch._set_active = Mock()
         self.switch.tick()
         self.switch._set_active.assert_called_once_with(B)
+
+    def test_unregistered_tray_keeps_window_and_drafts(self):
+        self.api._settings["CloseAction"] = "tray"
+        self.api._draft_summary = ["unsaved draft"]
+        self.tray.available = True
+        self.tray.icon = SimpleNamespace(Visible=True)
+        args = self.arguments()
+        with patch.object(self.tray, "_shell_ready", return_value=False) as registered, \
+                patch.object(self.tray, "_show") as show, \
+                patch.object(self.api, "_begin_close", wraps=self.api._begin_close) as begin:
+            self.tray._closing(None, args)
+        registered.assert_called_once_with()
+        show.assert_called_once_with()
+        self.tray.form.Hide.assert_not_called()
+        begin.assert_not_called()
+        self.tray._confirm_drafts.assert_not_called()
+        self.assertTrue(args.Cancel)
+        self.assertFalse(self.api._closing)
+        self.assertEqual(["unsaved draft"], self.api._draft_summary)
 
     def test_explicit_tray_exit_finishes_instead_of_hiding(self):
         self.api._settings["CloseAction"] = "tray"

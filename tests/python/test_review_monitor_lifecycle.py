@@ -14,7 +14,7 @@ class MonitorLifecycleTests(unittest.TestCase):
     def setUp(self):
         self.monitor = Mock()
         self.monitor.sample.return_value = {"gpu": []}
-        self.enterContext(patch.object(hardware, "Monitor", return_value=self.monitor))
+        self.open_monitor = self.enterContext(patch.object(hardware, "Monitor", return_value=self.monitor))
         self.enterContext(patch.object(app_settings, "read_settings",
                                       return_value=copy.deepcopy(app_settings.DEFAULT)))
         self.api = PlanApi()
@@ -46,8 +46,9 @@ class MonitorLifecycleTests(unittest.TestCase):
         self.assertFalse(worker.is_alive())
         self.assertFalse(shutdown.is_alive())
         self.assertEqual([None], result)
+        self.open_monitor.assert_not_called()
         self.monitor.sample.assert_not_called()
-        self.monitor.close.assert_called_once()
+        self.monitor.close.assert_not_called()
         self.assertIsNone(self.api.hardware_status(100, self.session))
         self.assertIsNone(self.api.begin_hardware())
 
