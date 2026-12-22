@@ -3,6 +3,7 @@
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -77,6 +78,62 @@ class PresetCliEvidenceTests(unittest.TestCase):
     def test_matching_cli_cannot_replace_exact_native_name(self):
         with self.assertRaisesRegex(AssertionError, "exact Unicode name"):
             self.run_case(f"Power Scheme GUID: {CREATED}  ({NAME})", native_name="wrong")
+
+
+class PartialPresetAcceptanceFixtureTests(unittest.TestCase):
+    def case(self, *, native_copy_values=(120, 300), fire_injection=True):
+        runner = object.__new__(acceptance.Acceptance)
+        runner.original_active = BASE
+        runner.owned = {}
+        runner.list_ids = lambda: {BASE, *runner.owned}
+        runner.settings = Mock()
+        runner.settings.get_managed_setting.return_value = {
+            "AcValue": 120, "DcValue": 300, "Min": 0, "Max": 600, "Increment": 5}
+        runner.presets = Mock()
+        runner.presets.SETTINGS = {"display_off": (GROUP, SETTING)}
+        runner.power = Mock()
+        runner.power.get_active_plan_id.return_value = BASE
+        runner.oracle = Mock()
+        runner.oracle.read.side_effect = lambda plan, *_: [120, 300] if plan == BASE else list(native_copy_values)
+        runner.delete_owned = Mock()
+        original_rename = Mock()
+        session_cls = SimpleNamespace(rename=original_rename)
+        runner.privileged = SimpleNamespace(WriteSession=session_cls)
+
+        class Denied(RuntimeError):
+            pass
+        runner.elevation = SimpleNamespace(ElevationDenied=Denied)
+
+        def create(base, name, items, *, activate, expected_active):
+            self.assertEqual((base, activate, expected_active), (BASE, True, BASE))
+            self.assertEqual(items, [{"GroupId": GROUP, "SettingId": SETTING, "Name": "关闭显示器", "Ac": 125}])
+            runner.owned[CREATED] = {}
+            if fire_injection:
+                with self.assertRaisesRegex(Denied, "after real duplication"):
+                    session_cls.rename(SimpleNamespace(config=SimpleNamespace(operation="preset")),
+                                       CREATED, name, "original")
+            return {"Complete": False, "Stage": "rename", "Error": "denied",
+                    "PlanId": CREATED, "Activated": False}
+        runner.presets.create.side_effect = create
+        return runner, session_cls, original_rename
+
+    def test_fixture_requests_real_change_and_verifies_copy_and_cleanup(self):
+        runner, session, original_rename = self.case()
+        outcome = runner.partial_preset_case()
+        self.assertEqual(outcome["requested_changed_ac"], 125)
+        self.assertEqual(outcome["native_ac_dc_unmodified"], [120, 300])
+        self.assertIs(session.rename, original_rename)
+        runner.delete_owned.assert_called_once_with(CREATED)
+
+    def test_fake_success_without_fault_or_preserved_values_does_not_pass(self):
+        for options, message in (({"fire_injection": False}, "exactly once"),
+                                 ({"native_copy_values": (125, 300)}, "preserve")):
+            with self.subTest(options=options):
+                runner, session, original_rename = self.case(**options)
+                with self.assertRaisesRegex(AssertionError, message):
+                    runner.partial_preset_case()
+                self.assertIs(session.rename, original_rename)
+                runner.delete_owned.assert_not_called()
 
 
 if __name__ == "__main__":

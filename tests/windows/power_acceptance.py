@@ -859,25 +859,45 @@ class Acceptance:
                 "unknown_guard_and_recovery_verified": unknown}
 
     def partial_preset_case(self):
+        base = self.original_active
+        group, setting_id = self.presets.SETTINGS["display_off"][:2]
+        setting = self.settings.get_managed_setting(base, group, setting_id)
+        ac, dc = setting["AcValue"], setting["DcValue"]
+        target = self.alternative(setting, ac)
+        require(self.oracle.read(base, group, setting_id) == [ac, dc],
+                "The original values were not natively verified before the partial-copy scenario.")
+        items = [{"GroupId": group, "SettingId": setting_id,
+                  "Name": "关闭显示器", "Ac": target}]
+        denied_targets = []
         original = self.privileged.WriteSession.rename
+
         def denied(session, plan_id, name, expected_name):
-            require(plan_id in self.owned and session.config.operation == "preset", "Unexpected injected rename target.")
+            require(plan_id in self.owned and session.config.operation == "preset",
+                    "Unexpected injected rename target.")
+            require(plan_id in self.list_ids(), "Expected the real duplicate before the injected failure.")
+            denied_targets.append(plan_id)
             raise self.elevation.ElevationDenied("Acceptance injected rename failure after real duplication.")
+
         before = self.list_ids()
         self.privileged.WriteSession.rename = denied
         try:
-            result = self.presets.create(self.original_active, "PPM partial preset", [], True)
+            result = self.presets.create(base, "PPM partial preset", items, activate=True, expected_active=base)
         finally:
             self.privileged.WriteSession.rename = original
         require(not result["Complete"] and result["Stage"] == "rename" and result["Error"],
                 "Partial preset did not identify the failing stage.")
+        require(denied_targets == [result["PlanId"]], "The rename fault did not hit this duplicate exactly once.")
         require(result["PlanId"] in self.owned and self.list_ids() - before == {result["PlanId"]},
                 "Partial preset lost its GUID or duplicated more than once.")
-        require(not result["Activated"] and self.power.get_active_plan_id() == self.original_active,
+        require(not result["Activated"] and self.power.get_active_plan_id() == base,
                 "Partial preset was automatically activated.")
+        require(self.oracle.read(base, group, setting_id) == [ac, dc] and
+                self.oracle.read(result["PlanId"], group, setting_id) == [ac, dc],
+                "Rename failure did not preserve the selected setting on both base and copy.")
         self.delete_owned(result["PlanId"])
         return {"new_plan": result["PlanId"], "stage": result["Stage"], "error_message": result["Error"],
-                "injection": "rename denied after native duplicate", "copy_count": 1}
+                "injection": "rename denied after native duplicate", "copy_count": 1,
+                "requested_changed_ac": target, "native_ac_dc_unmodified": [ac, dc]}
 
     def stale_save_case(self):
         plan = self.own_plan("external")
