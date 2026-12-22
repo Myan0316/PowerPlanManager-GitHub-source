@@ -36,11 +36,10 @@ OVERFLOW_CLASSES = {"NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIs
 TRAY_CLASSES = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd"} | OVERFLOW_CLASSES
 OVERFLOW_LABELS = {"Show hidden icons", "Show Hidden Icons", "显示隐藏的图标", "Hidden icon menu"}
 SAFE_CONTROL_NAMES = {
-    "普通模式", "专业模式", "保存并启用",
-    "高级设置", "自动切换与托盘", "点击主窗口关闭按钮时", "直接退出程序",
-    "最小化到系统托盘", "启用进程自动切换", "触发进程名（用逗号分隔）",
-    "进程启动时启用", "全部退出后", "指定恢复计划", "回切冷却时间（秒）",
-    "保存设置", "设置已保存。", "关闭", "Close", "设置", "彻底退出",
+    "普通模式", "专业模式", "高级设置", "设置", "常规", "关闭窗口时",
+    "退出程序", "收入托盘", "自动切换", "启用自动切换", "添加应用", "输入进程名",
+    "输入进程名，用逗号分隔", "添加", "应用运行时启用", "全部退出后",
+    "保存规则", "已保存。", "完成", "‹ 返回", "关闭", "Close", "彻底退出",
     "从预设创建", "从预设创建电源计划", "睡眠问题诊断", "重新诊断",
     "关闭屏幕", "使用精确秒数", "接通电源值", "使用电池值", "保存当前项",
     "管理 Windows 隐藏项", "刷新并核对（保留草稿）", "1 项待保存",
@@ -406,42 +405,64 @@ class DesktopUI:
                  "keyboard edit read-back through UIA: " + label, child=self.child)
         return control
 
-    def checkbox(self, label, wanted):
-        control = self.control(label, "CheckBox")
-        state = control.get_toggle_state()
-        if state not in (0, 1):
+    def checkbox(self, label, wanted, *, switch=False):
+        kind = ("CheckBox", "Button") if switch else "CheckBox"
+
+        def state(control):
+            return int(control.iface_toggle.CurrentToggleState) if switch else control.get_toggle_state()
+
+        control = self.control(label, kind)
+        shown = state(control)
+        if shown not in (0, 1):
             raise native.Blocked("Indeterminate checkbox: " + label)
-        if state == int(wanted):
+        if shown == int(wanted):
             return
-        control.toggle()
+        if switch:
+            control.iface_toggle.Toggle()
+        else:
+            control.toggle()
 
         def confirmed():
             # Chromium can replace the provider or report its previous state
             # after Toggle returns. Observe the live control, never toggle twice.
-            matches = self.matches(label, "CheckBox")
+            matches = self.matches(label, kind)
             return (len(matches) == 1 and matches[0].is_enabled()
-                    and matches[0].get_toggle_state() == int(wanted))
+                    and state(matches[0]) == int(wanted))
 
         wait_for(confirmed, "checkbox read-back: " + label, child=self.child)
 
     def configure(self, mode, plans, environment):
         self.test_plan_names.update(plan["name"] for plan in plans.copies)
-        self.click("自动切换与托盘", prefix=True)
-        self.select("点击主窗口关闭按钮时", "直接退出程序" if mode["close"] == "exit"
-                    else "最小化到系统托盘")
-        self.checkbox("启用进程自动切换", mode["auto"])
-        self.set_text("触发进程名（用逗号分隔）", "ppm_absent_" + plans.suffix + ".exe")
-        self.select("进程启动时启用", plans.copies[1]["name"])
-        self.click("保存并启用" if mode["auto"] and self.record.get("professional_workspace") else "保存设置")
-        wait_for(lambda: self.text_present("设置已保存。"), "saved preferences", child=self.child)
+        self.click("设置")
+        self.click("常规")
+        choice = "退出程序" if mode["close"] == "exit" else "收入托盘"
+        if self.control("关闭窗口时", "ComboBox").selected_text() != choice:
+            self.select("关闭窗口时", choice)
+            wait_for(lambda: self.text_present("已保存。"), "saved close action", child=self.child)
+        self.control("完成", "Button")
+        if self.matches("‹ 返回", "Button"):
+            self.click("‹ 返回")
+        self.click("自动切换")
+        self.checkbox("启用自动切换", mode["auto"], switch=True)
+        trigger = "ppm_absent_" + plans.suffix + ".exe"
+        self.click("添加应用")
+        self.click("输入进程名")
+        self.set_text("输入进程名，用逗号分隔", trigger)
+        self.click("添加")
+        self.control("移除 " + trigger, "Button")
+        if self.control("应用运行时启用", "ComboBox").selected_text() != plans.copies[1]["name"]:
+            self.select("应用运行时启用", plans.copies[1]["name"])
+        self.click("保存规则")
+        note = "已保存并启用，下一次检查会按新规则处理。" if mode["auto"] else "规则已保存，自动切换已关闭。"
+        wait_for(lambda: self.text_present(note), "saved automatic switch rule", child=self.child)
         path = Path(environment["LOCALAPPDATA"]) / "PowerPlanManager" / "settings.json"
         saved = json.loads(path.read_text(encoding="utf-8"))
-        assert saved["CloseAction"] == mode["close"]
-        assert saved["AutoSwitch"]["Enabled"] is mode["auto"]
-        assert saved["AutoSwitch"]["TargetPlan"] == plans.copies[1]["id"]
-        assert saved["AutoSwitch"]["Processes"] == ["ppm_absent_" + plans.suffix + ".exe"]
+        if (saved["CloseAction"] != mode["close"] or saved["AutoSwitch"]["Enabled"] is not mode["auto"]
+                or saved["AutoSwitch"]["TargetPlan"] != plans.copies[1]["id"]
+                or saved["AutoSwitch"]["Processes"] != [trigger]):
+            raise AssertionError("Saved settings do not match the exact close action and absent-trigger rule.")
         self.record["preferences_set_through_ui"] = True
-        self.close_panel()
+        self.click("完成")
         self.control("高级设置", "Button")
 
     def tray_roots(self, include_hidden=False):

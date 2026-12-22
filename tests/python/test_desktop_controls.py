@@ -1,9 +1,10 @@
 """Simulated UIA providers, no desktop access or system writes."""
+import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "windows"), *sys.path]):
     import desktop_acceptance as desktop
@@ -35,6 +36,45 @@ class DesktopControlTests(unittest.TestCase):
     def setUp(self):
         self.ui = Mock(child=None)
         self.control = self.ui.control.return_value
+
+    def test_settings_route_is_current_and_keeps_persisted_rule_gate(self):
+        self.ui.test_plan_names = set()
+        self.ui.record = {}
+        self.ui.control.return_value.selected_text.return_value = "old"
+        self.ui.matches.return_value = [Mock()]
+        mode = {"close": "tray", "auto": True}
+        plans = Mock(copies=[{"name": "A", "id": "a"}, {"name": "B", "id": "b"}], suffix="isolated")
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder) / "PowerPlanManager" / "settings.json"
+            config.parent.mkdir()
+            expected = {"CloseAction": "tray", "AutoSwitch": {
+                "Enabled": True, "TargetPlan": "b", "Processes": ["ppm_absent_isolated.exe"]}}
+            config.write_text(json.dumps(expected), encoding="utf-8")
+            env = {"LOCALAPPDATA": folder}
+            desktop.DesktopUI.configure(self.ui, mode, plans, env)
+            self.assertEqual(self.ui.click.mock_calls, [
+                call("设置"), call("常规"), call("‹ 返回"), call("自动切换"), call("添加应用"),
+                call("输入进程名"), call("添加"), call("保存规则"), call("完成")])
+            self.assertEqual(self.ui.select.mock_calls, [call("关闭窗口时", "收入托盘"), call("应用运行时启用", "B")])
+            self.ui.checkbox.assert_called_once_with("启用自动切换", True, switch=True)
+            self.ui.set_text.assert_called_once_with("输入进程名，用逗号分隔", "ppm_absent_isolated.exe")
+            self.assertTrue(self.ui.record["preferences_set_through_ui"])
+            self.ui.record = {}
+            expected["AutoSwitch"]["TargetPlan"] = "a"
+            config.write_text(json.dumps(expected), encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, "exact close action and absent-trigger rule"):
+                desktop.DesktopUI.configure(self.ui, mode, plans, env)
+            self.assertNotIn("preferences_set_through_ui", self.ui.record)
+
+    def test_aria_switch_uses_its_toggle_pattern_and_exact_readback(self):
+        self.control.iface_toggle.CurrentToggleState = 0
+        live = Mock()
+        live.iface_toggle.CurrentToggleState = 1
+        self.ui.matches.return_value = [live]
+        desktop.DesktopUI.checkbox(self.ui, "switch", True, switch=True)
+        self.ui.control.assert_called_once_with("switch", ("CheckBox", "Button"))
+        self.control.iface_toggle.Toggle.assert_called_once_with()
+        self.control.toggle.assert_not_called()
 
     def test_wait_for_live_checkbox_without_repeating_toggle(self):
         self.control.get_toggle_state.return_value = 0

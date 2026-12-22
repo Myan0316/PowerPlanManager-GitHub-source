@@ -100,6 +100,11 @@ function fixture() {
       throw Error("Unexpected operation " + action);
     },
     preferences: async () => ({settings: copy(test.settings), login: {state:"off",message:"登录启动未启用"}, tray:true}),
+    save_preference: async (field,value) => {
+      if (field!=="CloseAction" || !["exit","tray"].includes(value)) throw Error("Unexpected preference");
+      test.settings[field]=value;
+      return copy(test.settings);
+    },
     system_accent: async () => "#2563eb",
     preview_pasted_draft: async raw => ({status:"preview_only",plan_id:JSON.parse(raw).plan_id,
       supply:"ac",changes:[],issues:[]}),
@@ -459,14 +464,23 @@ function geometry(scale) {
     report.checks.push("drafts across groups, size and mode changes, no implicit save, partial stop, reconcile and retry, custom copy");
     await p.setViewportSize({width:924,height:581});
     await click("#settings-button");
-    await click('#settings-nav [data-tab="rules"]');
-    await idle();
     const settingsDialog = p.locator("#settings");
     const settingsIdle = () => p.waitForFunction(()=>!document.querySelector("#settings").hasAttribute("aria-busy"));
+    const closeAction = settingsDialog.getByRole("combobox",{name:"关闭窗口时"});
+    await settingsDialog.getByRole("button",{name:"常规",exact:true}).click();
+    await closeAction.selectOption({label:"收入托盘"});
+    await settingsIdle();
+    await settingsDialog.getByText("已保存。",{exact:true}).waitFor();
+    assert.equal((await read("settings")).CloseAction,"tray");
+    await closeAction.selectOption({label:"退出程序"});
+    await settingsIdle();
+    assert.equal((await read("settings")).CloseAction,"exit");
+    await settingsDialog.getByRole("button",{name:"自动切换",exact:true}).click();
+    await idle();
     await settingsDialog.getByRole("button",{name:"添加应用",exact:true}).click();
     await settingsDialog.getByRole("button",{name:"输入进程名"}).click();
     await p.locator("#rule-names").fill("Game.EXE, game.exe, test.exe");
-    await p.locator("#rule-names").press("Enter");
+    await settingsDialog.getByRole("button",{name:"添加",exact:true}).click();
     await settingsIdle();
     await click("#check-processes");
     await settingsIdle();
@@ -500,7 +514,8 @@ function geometry(scale) {
     await click("#rule-save");
     await settingsIdle();
     assert.equal((await read("rules"))[0][0].AutoSwitch.Enabled,true);
-    await click("#settings-close");
+    await settingsDialog.getByText("已保存并启用，下一次检查会按新规则处理。",{exact:true}).waitFor();
+    await settingsDialog.getByRole("button",{name:"完成",exact:true}).click();
     await p.evaluate(async () => {
       fixture.runtime = {engaged:true, process:"game.exe", count:2, restore:fixture.plans[0].id};
       await workspace.sync();
