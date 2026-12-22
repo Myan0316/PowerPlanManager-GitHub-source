@@ -30,12 +30,12 @@ fs.mkdirSync(out,{recursive:true});
       const hidden=new Set(settings.map(s=>s.GroupId+'/'+s.SettingId));
       const firstKey=settings[0].GroupId+'/'+settings[0].SettingId;
       const preferences={CloseAction:'exit',StartInTray:false,ExternalReadOnly:false};
-      window.testState={fail:true,saves:[],preferenceWrites:[],previewReads:[],draftReads:[],copyPreflightReads:[],copyRequests:[],reportSaves:[],visibilityWrites,
+      window.testState={fail:true,saves:[],preferenceWrites:[],previewReads:[],draftReads:[],copyPreflightReads:[],copyRequests:[],copyActivations:[],reportSaves:[],visibilityWrites,
         explanation:{state:'cooling',basis:'all_matches_exited',restore:'recheck_after_cooldown',remaining_seconds:3}};
       window.pywebview={api:{list_plans:async()=>plans,system_accent:async()=>'#16805d',mark_draft:()=>{},
         home_status:async()=>({status:{enabled:false,matchedProcesses:window.testState.matchedProcesses || []},unknown:false,
           explanation:structuredClone(window.testState.explanation),
-          planConflict:window.testState.conflict}),
+          planConflict:window.testState.conflict,previous:window.testState.previous}),
         preview_switch_timeline:async()=>({app_version:'fixture',preview_id:'test-only-token',events:[
           {event:'本轮让位',evidence:'来源未确认',observed_plan:'计划 1'}]}),
         save_switch_timeline:async id=>{window.testState.reportSaves.push(id);return true;},
@@ -57,7 +57,25 @@ fs.mkdirSync(out,{recursive:true});
         },
         create_local_draft_copy:async id=>{
           window.testState.copyRequests.push(id);
+          if (window.testState.verifiedCopy) {
+            plans.push({id:guid(998),name:'可启用的副本',active:false});
+            return {status:'verified',copy_name:'可启用的副本',plan_id:guid(998)};
+          }
           throw Error('模拟：本机响应丢失');
+        },
+        activate_local_draft_copy:async id=>{
+          window.testState.copyActivations.push(id);
+          if (!window.testState.confirmActivate) return {status:'cancelled'};
+          plans.forEach(plan=>{plan.active=plan.id===guid(998);});
+          window.testState.previous={from:guid(998),to:guid(999)};
+          return {status:'verified',plan_id:guid(998),previous_id:guid(999)};
+        },
+        restore_previous:async (from,to)=>{
+          if (window.testState.previous?.from!==from || window.testState.previous?.to!==to)
+            throw Error('恢复目标不同');
+          plans.forEach(plan=>{plan.active=plan.id===to;});
+          window.testState.restoredCopyPresent=plans.some(plan=>plan.id===from && !plan.active);
+          window.testState.previous=null;
         },
         local_draft_copy_result:async id=>id==='review-id-fixture' ?
           {status:'not_executed',message:'已取消，没有创建计划。'} : null,
@@ -430,8 +448,34 @@ fs.mkdirSync(out,{recursive:true});
     await page.getByRole('button',{name:'查询上次创建结果',exact:true}).click();
     await page.getByText('已取消，没有创建计划。',{exact:true}).waitFor();
     assert.deepEqual(await page.evaluate(()=>window.testState.copyRequests), ['review-id-fixture']);
-
-
+    assert.equal(await page.getByRole('button',{name:'单独确认启用此副本'}).count(),0);
+    await page.evaluate(()=>{window.testState.verifiedCopy=true;});
+    await copyName.fill('可启用的副本');
+    await reviewOnly.click();
+    await createCopy.click();
+    const enableCopy=page.getByRole('button',{name:'单独确认启用此副本'});
+    await enableCopy.waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.testState.copyActivations),[]);
+    await enableCopy.click();
+    await page.getByText('已取消，本程序没有切换计划。',{exact:true}).waitFor();
+    await page.evaluate(()=>{window.testState.confirmActivate=true;});
+    await enableCopy.click();
+    await page.getByText(/已单独确认并启用过此副本/).waitFor();
+    assert.equal(await enableCopy.count(),0);
+    await page.getByRole('button',{name:'关闭',exact:true}).click();
+    assert.match(await page.locator('#active-plan').textContent(),/可启用的副本/);
+    page.once('dialog',dialog=>dialog.accept());
+    await page.getByRole('button',{name:/恢复到.*测试计划/}).click();
+    await page.getByText('已恢复“测试计划”。',{exact:true}).waitFor();
+    assert.match(await page.locator('#active-plan').textContent(),/测试计划/);
+    assert.equal(await page.evaluate(()=>window.testState.restoredCopyPresent),true);
+    await page.getByRole('button',{name:'辅助定制',exact:true}).click();
+    await localParameter.selectOption('0');
+    await page.getByRole('combobox',{name:'供电方式'}).selectOption('dc');
+    await localValue.fill('75');
+    await checkDraft.click();
+    await page.getByText(/最大处理器状态：80 → 75%/).waitFor();
+    report.checks.push('verified copy starts inactive, activation can cancel, and restoration is separately confirmed');
 
     await page.getByRole('combobox',{name:'供电方式'}).selectOption('ac');
     assert.equal(await localValue.inputValue(),'');

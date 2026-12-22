@@ -247,6 +247,54 @@ class PlanApi:
         # A lost renderer response may request this receipt, never replay it.
         return self._copy_preflight.execute_once(review_id, finish)
 
+    def activate_local_draft_copy(self, review_id):
+        """A separate native confirmation for an independently verified copy."""
+        from core.draft_copy_review import MAX_REVIEW_AGE_MS, verify_copy_contents
+        from desktop.draft_copy_evidence import capture, monotonic_ms
+
+        with self._exclusive():
+            self._ensure_config()
+            self._require_known_state()
+            review, copy_id = self._copy_preflight.verified_copy(review_id)
+
+            def read():
+                if not self._desktop_visible or not webview.windows:
+                    raise ValueError("需要在可见的本机窗口中确认。")
+                observed = capture(copy_id)
+                target = next(plan for plan in observed.plans if plan["id"] == copy_id)
+                current = next(plan for plan in observed.plans if plan["active"])
+                if current["id"] == copy_id:
+                    raise ValueError("副本已经是当前计划，没有重复切换。")
+                if target["name"] != review.target_name:
+                    raise ValueError("副本名称已变化，请在计划列表中重新核对。")
+                verify_copy_contents(review, copy_id, observed.snapshot, changes_applied=True)
+                rule = self._switcher.status()
+                managed = rule["engaged"] and not rule["overridden"]
+                if managed and rule["target"] != current["id"]:
+                    raise ValueError("当前计划与正在生效的规则不一致，请先刷新自动切换状态。")
+                return current, (rule["round"], rule["target"]) if managed else None
+
+            current, managed = read()
+            opened_at = monotonic_ms()
+            title = "接管本轮自动切换并启用副本" if managed else "启用已核对的副本"
+            description = (f"当前启用：{current['name']}\n将启用：{review.target_name}"
+                           "\n不会修改或删除任何计划。启用后可单独确认恢复上一个计划。"
+                           + ("\n本轮规则将让位，结束时不会自动回切。" if managed else ""))
+            if webview.windows[0].create_confirmation_dialog(title, description) is not True:
+                return {"status": "cancelled"}
+            if read() != (current, managed) or not 0 <= monotonic_ms() - opened_at <= MAX_REVIEW_AGE_MS:
+                raise ValueError("当前计划、自动切换规则或确认时间已变化，未执行启用。请重新核对。")
+            self._copy_preflight.claim_activation(review_id, copy_id)
+            try:
+                power_plans.activate(copy_id, expected_active=current["id"], local_only=True)
+            except Exception as error:
+                self._note_error(error, {"kind": "active"})
+                self._copy_preflight.record_activation(review_id, "unconfirmed" if self._unknown_state else "failed")
+                raise
+            self._activated(copy_id, current["id"])
+            self._copy_preflight.record_activation(review_id, "verified")
+            return {"status": "verified", "plan_id": copy_id, "previous_id": current["id"]}
+
     def preview_pasted_draft(self, payload):
         from core.preset_draft import preview_draft
         from core.read_queries import ReadOnlyQueries

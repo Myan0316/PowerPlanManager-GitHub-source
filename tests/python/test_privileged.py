@@ -270,6 +270,35 @@ class ActivateRouteTests(unittest.TestCase):
                             for plan in result))
         self.assertIn("/setactive", self.fake.verbs())
 
+    def test_activate_checks_final_state_after_an_ambiguous_command_failure(self):
+        original = self.fake.__call__
+
+        def failed_after_write(*arguments, **options):
+            result = original(*arguments, **options)
+            if arguments[0] == "/setactive":
+                raise system.PowerCfgError("command failed", returncode=21)
+            return result
+
+        with patch.object(system, "powercfg", side_effect=failed_after_write):
+            with self.assertRaises(elevation.ElevationUnconfirmed):
+                power_plans.activate(es.PLAN_B, expected_active=support.PLAN_A)
+        self.assertEqual(es.PLAN_B, self.fake.active)
+
+    def test_reviewed_activation_permission_denial_never_opens_a_helper(self):
+        original = self.fake.__call__
+
+        def call(*arguments, **options):
+            if arguments[0] == "/setactive":
+                raise system.PowerCfgError("denied", returncode=5, access_denied=True)
+            return original(*arguments, **options)
+
+        with patch.object(system, "powercfg", side_effect=call), \
+                patch.object(privileged, "open_session") as open_session:
+            with self.assertRaisesRegex(elevation.ElevationDenied, "未申请更高权限"):
+                power_plans.activate(es.PLAN_B, expected_active=support.PLAN_A, local_only=True)
+            open_session.assert_not_called()
+        self.assertEqual(support.PLAN_A, self.fake.active)
+
     def test_access_denied_activate_uses_one_bound_session(self):
         FakeClient.instances = []
         FakeClient.fail_on_construct = False

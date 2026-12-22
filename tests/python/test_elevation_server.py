@@ -73,6 +73,15 @@ class ServerExecutionTests(unittest.TestCase):
         self.assertEqual(support.PLAN_A, self.fake.active)
         self.assertEqual([], self.fake.writes())
 
+    def test_setactive_does_not_claim_an_external_switch_to_the_same_target(self):
+        self.fake.active = es.PLAN_B
+        with self.assertRaises(elevation.PrimitiveDenied) as stale:
+            elevation_server.execute_local(self.activate_config(), "setactive", {
+                "PlanId": es.PLAN_B, "ExpectedActive": support.PLAN_A,
+            })
+        self.assertEqual(stale.exception.code, "state_changed")
+        self.assertEqual([], self.fake.writes())
+
     def test_setvalue_rejects_stale_baseline_and_writes_with_readback(self):
         config = self.save_config()
         with self.assertRaises(elevation.PrimitiveDenied) as stale:

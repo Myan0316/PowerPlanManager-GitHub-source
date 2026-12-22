@@ -136,7 +136,7 @@ def get_active_plan_id():
     return resolve_guid(identifiers[0])
 
 
-def activate(plan_id, *, expected_active=None):
+def activate(plan_id, *, expected_active=None, local_only=False):
     guid = resolve_guid(plan_id)
     current = list_plans()
     if expected_active is not None and not any(
@@ -150,8 +150,41 @@ def activate(plan_id, *, expected_active=None):
     active = next((plan["id"] for plan in current if plan["active"]), None)
     if active is None:
         raise ValueError("无法确认当前启用的计划，请刷新。")
-    with privileged.open_session("activate", plan_id=guid) as session:
-        session.set_active(guid, active)
+    try:
+        if local_only:
+            # The caller just re-read the reviewed copy. Do not wait through
+            # UAC and then apply settings the user did not confirm.
+            from core import elevation_server
+            config = elevation.SessionConfig(operation="activate", plan_id=guid).validate()
+            receipt = elevation_server.execute_local(
+                config, "setactive", {"PlanId": guid, "ExpectedActive": active}
+            )
+        else:
+            with privileged.open_session("activate", plan_id=guid) as session:
+                receipt = session.set_active(guid, active)
+    except elevation.ElevationError as error:
+        if error.unconfirmed or error.code in {
+            "cancelled", "start_failed", "connect_timeout", "validation", "state_changed",
+        }:
+            raise
+        try:
+            actual = get_active_plan_id()
+        except Exception:
+            actual = None
+        if actual != active:
+            raise elevation.ElevationUnconfirmed(
+                "切换报错，且当前计划未能证实保持不变。请刷新核对。"
+            ) from error
+        if local_only and error.code in {"access_denied", "policy_denied"}:
+            raise elevation.ElevationDenied(
+                "Windows 不允许用当前权限启用副本。未申请更高权限，当前计划没有改变。",
+                code=error.code,
+            ) from error
+        raise
+    if not isinstance(receipt, dict) or receipt.get("Changed") is not True or receipt.get("PlanId") != guid:
+        raise elevation.ElevationUnconfirmed(
+            "切换没有返回有效的写入回执。请刷新核对。"
+        )
     try:
         updated = list_plans()
     except Exception as error:

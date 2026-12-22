@@ -112,6 +112,132 @@ class PlanApiTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "结果未确认"):
             self.api.operation("copy", {"id": es.PLAN_A, "name": "should be blocked"})
 
+    def confirmed_copy_fixture(self, status="verified"):
+        from dataclasses import replace
+        from test_draft_copy_review import ACTIVE, evidence
+
+        token = self.install_copy_preview()
+        with patch("core.draft_copy_apply.create_inactive", return_value={
+                "status": status, "plan_id": es.PLAN_B, "copy_name": "仅创建的示例副本"}):
+            self.api.create_local_draft_copy(token)
+        source = evidence()
+        for row in source.plans:
+            row["active"] = row["id"] == ACTIVE
+        source.plans.append({"id": es.PLAN_B, "name": "仅创建的示例副本", "active": False})
+        source.snapshot["Settings"][1]["DcValue"] = 85
+        return token, replace(source, snapshot={**source.snapshot, "PlanId": es.PLAN_B})
+
+    def test_copy_activation_is_distinct_and_restores_only_expected_current(self):
+        from test_draft_copy_review import ACTIVE
+
+        token, copied = self.confirmed_copy_fixture()
+        with patch("desktop.draft_copy_evidence.capture", return_value=copied), \
+                patch.object(api_module.power_plans, "activate") as activate:
+            start = len(self.window.dialogs)
+            self.window.confirm = False
+            self.assertEqual(self.api.activate_local_draft_copy(token), {"status": "cancelled"})
+            activate.assert_not_called()
+            self.window.confirm = True
+            self.assertEqual(self.api.activate_local_draft_copy(token)["previous_id"], ACTIVE)
+            self.assertEqual(len(self.window.dialogs), start + 2)
+            self.assertEqual(self.window.dialogs[-1][0], "启用已核对的副本")
+            activate.assert_called_once_with(es.PLAN_B, expected_active=ACTIVE, local_only=True)
+            self.assertEqual(self.api.local_draft_copy_result(token)["activation"], "verified")
+            with self.assertRaisesRegex(ValueError, "没有可用"):
+                self.api.activate_local_draft_copy(token)
+
+            activate.side_effect = ValueError("当前计划已由其他工具改为 C")
+            with self.assertRaisesRegex(ValueError, "改为 C"):
+                self.api.restore_previous(es.PLAN_B, ACTIVE)
+            activate.assert_called_with(ACTIVE, expected_active=es.PLAN_B)
+            activate.side_effect = None
+            self.api.restore_previous(es.PLAN_B, ACTIVE)
+            with self.assertRaisesRegex(ValueError, "恢复记录已改变"):
+                self.api.restore_previous(es.PLAN_B, ACTIVE)
+
+    def test_copy_activation_requires_verified_receipt_and_unchanged_copy(self):
+        token, copied = self.confirmed_copy_fixture()
+        copied.snapshot["Settings"][-1]["AcValue"] += 1
+        with patch("desktop.draft_copy_evidence.capture", return_value=copied) as capture, \
+                patch.object(api_module.power_plans, "activate") as activate:
+            start = len(self.window.dialogs)
+            with self.assertRaises(ValueError):
+                self.api.activate_local_draft_copy({"confirmed": True, "review_id": token})
+            capture.assert_not_called()
+            with self.assertRaises(ValueError):
+                self.api.activate_local_draft_copy(token)
+            activate.assert_not_called()
+            self.assertEqual(len(self.window.dialogs), start)
+
+        self.api = api_module.PlanApi()
+        token, _ = self.confirmed_copy_fixture("partial")
+        with patch("desktop.draft_copy_evidence.capture") as capture, self.assertRaises(ValueError):
+            self.api.activate_local_draft_copy(token)
+        capture.assert_not_called()
+
+    def test_copy_activation_explains_takeover_and_checks_round_after_dialog(self):
+        from test_draft_copy_review import ACTIVE
+
+        token, copied = self.confirmed_copy_fixture()
+        rule = {"engaged": True, "overridden": False, "round": 2, "target": ACTIVE}
+        with patch("desktop.draft_copy_evidence.capture", return_value=copied), \
+                patch.object(self.api._switcher, "status", side_effect=[rule, {**rule, "round": 3}]), \
+                patch.object(api_module.power_plans, "activate") as activate:
+            with self.assertRaisesRegex(ValueError, "自动切换规则"):
+                self.api.activate_local_draft_copy(token)
+            activate.assert_not_called()
+            self.assertEqual(self.window.dialogs[-1][0], "接管本轮自动切换并启用副本")
+            self.assertIn("结束时不会自动回切", self.window.dialogs[-1][1])
+
+    def test_copy_activation_uncertainty_locks_writes_until_verified(self):
+        token, copied = self.confirmed_copy_fixture()
+        with patch("desktop.draft_copy_evidence.capture", return_value=copied), \
+                patch.object(api_module.power_plans, "activate",
+                             side_effect=elevation.ElevationUnconfirmed("未读回")) as activate:
+            with self.assertRaises(elevation.ElevationUnconfirmed):
+                self.api.activate_local_draft_copy(token)
+            with self.assertRaisesRegex(RuntimeError, "结果未确认"):
+                self.api.activate_local_draft_copy(token)
+            activate.assert_called_once()
+            self.assertEqual(self.api.local_draft_copy_result(token)["activation"], "unconfirmed")
+
+    def test_confirmed_copy_takes_over_real_rule_state_machine_without_exit_revert(self):
+        from test_draft_copy_review import ACTIVE, BASE
+
+        token, copied = self.confirmed_copy_fixture()
+        switcher = self.api._switcher
+        current = BASE
+        now = 0.0
+        matching = {"game.exe"}
+
+        def switch(target, expected_active):
+            nonlocal current
+            self.assertEqual(current, expected_active)
+            current = target
+
+        background = Mock(side_effect=lambda target: switch(target, BASE))
+        switcher._get_active = lambda: current
+        switcher._set_active = background
+        switcher._list_processes = lambda: matching
+        switcher._clock = lambda: now
+        switcher.configure({"Enabled": True, "Processes": ["game.exe"], "TargetPlan": ACTIVE})
+        switcher.tick()
+        self.assertEqual(current, ACTIVE)
+        self.assertTrue(switcher.status()["engaged"])
+        with patch("desktop.draft_copy_evidence.capture", return_value=copied), \
+                patch.object(api_module.power_plans, "activate",
+                             side_effect=lambda plan, expected_active, local_only: switch(plan, expected_active)):
+            self.api.activate_local_draft_copy(token)
+        self.assertTrue(switcher.status()["overridden"])
+        matching.clear()
+        now = 10.0
+        switcher.tick()
+        now = 30.0
+        switcher.tick()
+        self.assertFalse(switcher.status()["engaged"])
+        self.assertEqual(current, es.PLAN_B)
+        background.assert_called_once_with(ACTIVE)
+
     def test_single_operation_lock_rejects_instead_of_queueing(self):
         self.assertTrue(self.api._lock.acquire(blocking=False))
         try:

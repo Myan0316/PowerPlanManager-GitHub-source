@@ -19,6 +19,7 @@ class CopyPreflight:
         self._review = None
         self._revision = 0
         self._receipts = {}
+        self._created_reviews = {}
 
     def preview(self, raw, name):
         with self._lock:
@@ -67,12 +68,32 @@ class CopyPreflight:
             raise
         with self._lock:
             return self._current(token)
-
-
-
     def result(self, token):
         with self._lock:
             return deepcopy(self._receipts.get(token)) if type(token) is str else None
+
+    def verified_copy(self, token):
+        """Internal only: a verified creation can be shown for separate activation."""
+        with self._lock:
+            receipt = self._receipts.get(token) if type(token) is str else None
+            review = self._created_reviews.get(token) if receipt else None
+            if (not review or receipt["status"] != "verified" or not receipt.get("plan_id")
+                    or "activation" in receipt):
+                raise CopyReviewError("此副本没有可用的已核对创建记录。请在计划列表中查看。")
+            return review, receipt["plan_id"]
+
+    def claim_activation(self, token, plan_id):
+        with self._lock:
+            receipt = self._receipts.get(token)
+            if (not receipt or receipt["status"] != "verified" or receipt.get("plan_id") != plan_id
+                    or "activation" in receipt):
+                raise CopyReviewError("副本记录已变化，未执行启用。")
+            receipt["activation"] = "unconfirmed"
+
+    def record_activation(self, token, status):
+        with self._lock:
+            if (receipt := self._receipts.get(token)) is not None and "activation" in receipt:
+                receipt["activation"] = status
 
     def note_reconciled(self, token, present):
         """Record facts seen after an unknown operation, without guessing its history."""
@@ -93,7 +114,9 @@ class CopyPreflight:
             if any(receipt["status"] == "pending" for receipt in self._receipts.values()):
                 raise CopyReviewError("另一项副本确认仍在进行。")
             if len(self._receipts) >= 24:
-                del self._receipts[next(iter(self._receipts))]
+                oldest = next(iter(self._receipts))
+                del self._receipts[oldest]
+                self._created_reviews.pop(oldest, None)
             self._receipts[token] = {"status": "pending"}
         try:
             result = action(review)
@@ -104,4 +127,6 @@ class CopyPreflight:
             raise
         with self._lock:
             self._receipts[token] = deepcopy(result)
+            if result["status"] == "verified" and result.get("plan_id"):
+                self._created_reviews[token] = review
             return deepcopy(result)

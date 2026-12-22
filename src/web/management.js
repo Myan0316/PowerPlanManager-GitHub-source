@@ -256,6 +256,33 @@ function appendCopyPreflight(output, raw) {
           receipt.append(element("p", "已创建「" + outcome.copy_name + "」。创建完成时未启用，本程序没有修改基底。"));
           if (outcome.backup_path) receipt.append(element("p", "基底备份：" + outcome.backup_path));
           await update();
+          if (outcome.activation === "verified") {
+            receipt.append(element("p", "已单独确认并启用过此副本。关闭后可查看当前计划和恢复入口。"));
+          } else if (outcome.activation) {
+            receipt.append(element("p", "请查看刷新后的当前计划，不要重复提交启用。"));
+          } else if (api.activate_local_draft_copy && planStatus === "ready" &&
+                     plans.some(plan => plan.id === outcome.plan_id && !plan.active)) {
+            const enable = actionButton("单独确认启用此副本", async () => {
+              enable.disabled = true;
+              let result;
+              try {
+                result = await api.activate_local_draft_copy(resultId);
+              } catch (error) {
+                receipt.append(element("p", error?.message || "启用未返回，请查询结果。"));
+                await window.workspace?.sync();
+                return "";
+              }
+              if (result?.status === "verified") {
+                await showOutcome({...outcome, activation: "verified"});
+              } else if (result?.status === "cancelled") {
+                enable.disabled = false;
+                return "已取消，本程序没有切换计划。";
+              }
+              return "";
+            });
+            const resultId = result.review_id;
+            receipt.append(enable);
+          }
         } else {
           receipt.append(element("p", outcome.status === "partial" ?
             "副本未完整创建，本程序没有启用它。请在计划列表中核对。" : (outcome.message || "没有创建计划。")));

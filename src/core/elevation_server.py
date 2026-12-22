@@ -608,15 +608,15 @@ def _execute(session: elevation.SessionConfig, command: str,
         plan_id = values["PlanId"]
         _current_plan(plan_id)
         active = _active_plan()
-        # A save re-applies the active scheme so its newly persisted values
-        # take effect. Ordinary activation remains an idempotent no-op.
-        if active == plan_id and session.operation != "save":
-            return {"Changed": False, "PlanId": plan_id}
         if active != values["ExpectedActive"]:
             raise elevation.PrimitiveDenied(
                 "当前启用的计划在授权前已改变，已停止写入。",
                 code="state_changed",
             )
+        # Refuse stale ownership even when another program selected our
+        # target. Only a true no-op with matching expected state is allowed.
+        if active == plan_id and session.operation != "save":
+            return {"Changed": False, "PlanId": plan_id}
         _run_powercfg("/setactive", plan_id)
         if _post_read(
                 _active_plan, "切换后无法读回活动计划，结果未确认。"

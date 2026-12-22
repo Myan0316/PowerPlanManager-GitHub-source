@@ -859,8 +859,10 @@ class Acceptance:
                 "unknown_guard_and_recovery_verified": unknown}
 
     def draft_copy_case(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
         from core.draft_copy_apply import create_inactive
-        from desktop.draft_copy_preflight import CopyPreflight
+        from desktop import api as desktop_api
 
         base = self.original_active
         original = self.original[base]["values"]
@@ -872,7 +874,7 @@ class Acceptance:
             "group_id": group, "setting_id": setting_id, "value": target, "unit": "s",
         }]})
         name, identifier = "PPM 辅助副本 " + uuid.uuid4().hex[:8], str(uuid.uuid4())
-        preflight = CopyPreflight()
+        preflight = self.api._copy_preflight
         checked = preflight.preview(raw, name)
         ticket = checked["review_id"]
         calls = []
@@ -900,10 +902,48 @@ class Acceptance:
         require(backup.is_file() and backup.stat().st_size, "No baseline backup was saved before the reviewed copy.")
         self.plans.assert_plan_file(backup)
         backup_hash = digest(backup.read_bytes())
+
+        # Exercise the production desktop route and actual Windows writes on
+        # registered plans. The dialog response is a test seam, not UI/UAC evidence.
+        consent = []
+        def confirm(title, _text):
+            consent.append(title)
+            return len(consent) > 1
+
+        window = SimpleNamespace(create_confirmation_dialog=confirm)
+        with patch.object(desktop_api.webview, "windows", [window]):
+            cancelled = self.api.activate_local_draft_copy(ticket)
+            require(cancelled["status"] == "cancelled" and self.power.get_active_plan_id() == base,
+                    "Declining the separate activation changed the active plan.")
+            applied = self.api.activate_local_draft_copy(ticket)
+            require(applied["status"] == "verified" and applied["previous_id"] == base
+                    and self.power.get_active_plan_id() == identifier,
+                    "Separately confirmed activation did not read back the expected copy.")
+            require(self.api.local_draft_copy_result(ticket).get("activation") == "verified",
+                    "The activation was not recorded on the original receipt.")
+            self.api.restore_previous(identifier, base)
+            require(self.power.get_active_plan_id() == base and self.verify_values(identifier, expected, [key]) == values_hash,
+                    "Restoration did not preserve the independent copy.")
+
+        # B6: real external switch to C invalidates the application's
+        # previous B->A record for writes, even before the UI refreshes.
+        external = self.own_plan("draft-switch-external")["id"]
+        self.api.activate(identifier, expected_active=base)
+        self.power.activate(external, expected_active=identifier)
+        try:
+            self.api.restore_previous(identifier, base)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Stale restoration did not reject external plan C.")
+        require(self.power.get_active_plan_id() == external, "Stale restoration covered external plan C.")
+        self.restore_active()
+        self.delete_owned(external)
         self.delete_owned(identifier)
         return {"copy_count": 1, "activated": False, "base_unchanged": True, "side": "ac",
                 "values_sha256": values_hash, "backup_sha256": backup_hash,
-                "confirmation_coverage": "backend only; this check does not model a native consent dialog"}
+                "separate_activation_and_restore": True, "external_plan_preserved": True,
+                "confirmation_coverage": "simulated dialog decisions; actual Windows plan operations; not native dialog/UAC"}
 
     def partial_preset_case(self):
         base = self.original_active
