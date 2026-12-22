@@ -25,11 +25,25 @@ fs.mkdirSync(out,{recursive:true});
         {name:'NVIDIA GPU · NVIDIA 读数',temperature:45,note:'身份未关联，可能与 Windows 读数重复'},
         {name:'GPU 1 · Windows 读数',usage:25,note:'身份未关联，可能与 NVIDIA 读数重复'}
       ]};
-      window.testState={fail:true,saves:[]};
+      const preferences={CloseAction:'exit',StartInTray:false,ExternalReadOnly:false};
+      window.testState={fail:true,saves:[],preferenceWrites:[],previewReads:[]};
       window.pywebview={api:{list_plans:async()=>plans,system_accent:async()=>'#16805d',mark_draft:()=>{},
         begin_hardware:async()=>1,
         hardware_status:async()=>structuredClone(telemetry),
         pause_hardware:async()=>{},
+        preferences:async()=>({settings:structuredClone(preferences),login:{state:'off'},tray:true}),
+        authorization_status:async()=>({available:false}),
+        read_agent_preview:async(name)=>{
+          if (!preferences.ExternalReadOnly) return {status:'denied'};
+          window.testState.previewReads.push(name);
+          return {query:name,result:{status:'fixture'}};
+        },
+        save_preference:async(field,value)=>{
+          if(field!=='ExternalReadOnly' || typeof value!=='boolean') throw Error('Unexpected preference');
+          window.testState.preferenceWrites.push([field,value]);
+          preferences[field]=value;
+          return structuredClone(preferences);
+        },
         operation:async(action,values)=>{
         if(action==='appearance')return {value:{Mode:'Light',Accent:'Forest'}};
         if(action==='snapshot')return {value:{PlanId:values.id,Settings:structuredClone(settings)}};
@@ -187,6 +201,36 @@ fs.mkdirSync(out,{recursive:true});
     assert.deepEqual(batch.items.map(item=>item.target),[{ac:11},{dc:23}]);
     assert.ok(await page.locator('#save-all').isDisabled());
     report.checks.push('editor layout, pagination, read-only row, hidden-item navigation preserves drafts, filtered drafts, cancelled batch, single and batch save, forced colors and keyboard navigation');
+    await page.setViewportSize({width:1000,height:700});
+    await page.locator('#settings-button').click();
+    await page.locator('#settings-nav [data-tab=permission]').click();
+    const external=page.getByRole('switch',{name:'允许本机工具只读查询'});
+    await external.waitFor({state:'visible'});
+    assert.equal(await external.isChecked(),false);
+    const previewShared=page.getByRole('button',{name:'预览可共享数据'});
+    assert.equal(await previewShared.isDisabled(),true);
+    page.once('dialog',dialog=>dialog.dismiss());
+    await external.click();
+    assert.equal(await external.isChecked(),false);
+    assert.deepEqual(await page.evaluate(()=>window.testState.preferenceWrites),[]);
+    page.once('dialog',dialog=>dialog.accept());
+    await external.click();
+    await page.waitForFunction(()=>window.testState.preferenceWrites.length===1 &&
+      !document.querySelector('#settings').hasAttribute('aria-busy'));
+    assert.equal(await external.isChecked(),true);
+    await previewShared.click();
+    await page.locator('.shared-query-preview').waitFor({state:'visible'});
+    const shared=JSON.parse(await page.locator('.shared-query-preview').textContent());
+    assert.deepEqual(shared.map(row=>row.query),['get_capabilities','get_power_state','get_sensor_snapshot']);
+    await external.click();
+    await page.waitForFunction(()=>window.testState.preferenceWrites.length===2 &&
+      !document.querySelector('#settings').hasAttribute('aria-busy'));
+    assert.equal(await external.isChecked(),false);
+    assert.deepEqual(await page.evaluate(()=>window.testState.preferenceWrites),
+      [['ExternalReadOnly',true],['ExternalReadOnly',false]]);
+    assert.equal(await previewShared.isDisabled(),true);
+    assert.equal(await page.locator('.shared-query-preview').textContent(),'');
+    report.checks.push('read-only access defaults off, cancellation does not save, explicit preview, enable and revoke');
     assert.deepEqual(report.errors,[]);report.passed=true;
   } catch(e){report.passed=false;report.failure=e.stack;process.exitCode=1;}
   finally{fs.writeFileSync(path.join(out,'results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));await browser.close();}

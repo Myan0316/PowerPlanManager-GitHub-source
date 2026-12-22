@@ -175,6 +175,11 @@ class PlanApi:
                 self._end_grant()
             return self._settings
 
+    def read_agent_preview(self, name):
+        """Show the same permission-checked result as the source adapters."""
+        from query_cli import execute
+        return execute([name])[1]
+
     def application_file(self, action, names):
         from desktop import app_files
         with self._exclusive():

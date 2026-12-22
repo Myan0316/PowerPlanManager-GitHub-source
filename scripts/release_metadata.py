@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 from core.version import VERSION
 PUBLIC_ROOT = ('LICENSE', '.gitignore', '.gitattributes', '.editorconfig',
-               'requirements.txt', 'requirements-build.txt', 'README.md',
+               'requirements.txt', 'requirements-build.txt', 'requirements-agent.txt', 'README.md',
                '.github/workflows/ci.yml', 'docs/USER_GUIDE.md',
                'docs/RELEASE_NOTES_v0.3.1.md', 'docs/RELEASE_NOTES_v0.3.2.md',
                f'docs/RELEASE_NOTES_v{VERSION}.md',

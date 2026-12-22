@@ -105,3 +105,5 @@
   .swatches input:checked + span { border: 2px solid Highlight; }
 }
 
+
+#preferences .shared-query-preview { max-height: 13rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }

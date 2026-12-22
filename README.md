@@ -55,6 +55,18 @@ if ($LASTEXITCODE -ne 0) { throw '环境预检未通过' }
 
 直接用浏览器打开 `src/web/index.html` 不能读取 Windows 计划。查看模拟场景和截图可运行下方 Chrome 回归。模拟接口只由测试注入。
 
+### 试验中的只读查询（仅源码）
+
+在普通权限的 Windows 桌面应用中，打开 **设置 → 权限 → 允许本机工具只读查询** 并确认。可先点击「预览可共享数据」查看这三项查询的实际返回。默认关闭；关闭后，同一 MCP 会话的后续查询也会被拒绝。命令不会启动窗口、切换计划、安装驱动或开启后台采样。在项目目录运行：
+
+```powershell
+& $python src/query_cli.py get_capabilities
+& $python src/query_cli.py get_power_state
+& $python src/query_cli.py get_sensor_snapshot
+```
+
+如需接入支持 stdio 的 MCP 客户端，在独立开发虚拟环境安装 `requirements-agent.txt`，将客户端的启动命令设为该环境的 Python 可执行文件，参数为 `src/query_mcp.py` 的绝对路径。没有网络端口，不自动改客户端配置。客户端可能把返回数据交给它使用的模型。当前不共享自定义计划名、运行中的规则或历史；单次采样缺少历史时显示不可用，不代填 CPU 利用率、热区或 CPU 封装温度。源码适配器不随便携 EXE 安装，真实 Windows 读数和具体客户端仍需验收。
+
 ### 测试与打包
 
 ```powershell
