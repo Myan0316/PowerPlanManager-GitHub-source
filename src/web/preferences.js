@@ -567,6 +567,32 @@ const preferences = (() => {
     const summary = element("p", "", "rule-summary");
     summary.id = "rule-preview";
     root.append(grid, create, advanced, summary);
+    if (api.list_auto_rule_drafts && api.save_auto_rule_draft) {
+      const library = element("details");
+      library.append(element("summary", "独立规则草稿（不会运行）"),
+        element("p", "将当前编辑内容另存为本机草稿，不替换运行中的规则。"));
+      const draftName = field(library, "独立草稿名称", element("input"));
+      draftName.type = "text";
+      draftName.maxLength = 64;
+      const drafts = element("ul");
+      drafts.setAttribute("aria-label", "已保存的独立规则草稿");
+      function renderDrafts(book) {
+        drafts.replaceChildren(...book.rules.map(rule => {
+          const targetName = plans.find(plan => plan.id === rule.target)?.name || "目标待核对";
+          return element("li", rule.name + " · " + targetName + " · " + rule.matches.length + " 个匹配项");
+        }));
+      }
+      library.append(button("另存为独立草稿", () => work(async () => {
+        renderDrafts(await api.save_auto_rule_draft(draftName.value, current()));
+        draftName.value = "";
+        return "已另存为停用草稿，当前规则未改变。";
+      })), button("查看已存草稿", () => work(async () => {
+        const book = await api.list_auto_rule_drafts();
+        renderDrafts(book);
+        return book.rules.length ? "" : "尚无独立规则草稿。";
+      })), drafts);
+      root.append(library);
+    }
     body().append(root);
     function current() {
       return {Enabled: enabled.checked, Processes: names, TargetPlan: target.value || null,

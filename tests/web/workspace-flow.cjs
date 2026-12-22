@@ -29,7 +29,7 @@ function fixture() {
       Restore: "previous", RestorePlan: null, CooldownSeconds: 8, IntervalSeconds: 4}},
     copies: {}, writes: [], scans: [], samples: 0, pauses: 0, controls: [], reads: [],
     active: 1, overview: "ready", history: [], mark: false, previewDelay: 0,
-    rules: [], snapshots: Array.from({length: 26}, (_, i) => ({
+    rules: [], ruleDrafts: [], snapshots: Array.from({length: 26}, (_, i) => ({
       Name: ["关闭显示器时间", "睡眠时间", "最大处理器状态"][i] || "设置选项 " + (i + 1),
       GroupName: ["显示", "睡眠", "处理器"][i] || "其他设置", GroupId: key(15 + Math.min(i, 3)),
       SettingId: key(100 + i), AcValue: 20, DcValue: 10, Min: 0, Max: 100,
@@ -150,6 +150,11 @@ function fixture() {
         target:draft.TargetPlan,restore_target:draft.Restore==="plan" ? draft.RestorePlan : base,
         restore_basis:draft.Restore,cooldown_seconds:draft.CooldownSeconds,
         states:[{matched_names:matched}],simulated_enable:!draft.Enabled};
+    },
+    list_auto_rule_drafts:async()=>({rules:copy(test.ruleDrafts)}),
+    save_auto_rule_draft:async(name,draft)=>{
+      test.ruleDrafts.push({name,target:draft.TargetPlan,enabled:false,matches:draft.Processes});
+      return {rules:copy(test.ruleDrafts)};
     },
     preview_processes: async (existing, incoming) => {
       const names = [...new Set([...existing,...incoming.map(name=>name.toLowerCase())])];
@@ -532,6 +537,17 @@ function geometry(scale) {
     await settingsDialog.getByText(/最终恢复到「.+」；冷却 8 秒/).waitFor();
     assert.deepEqual(await read("writes"),beforeTrial);
     assert.deepEqual(await read("rules"),[]);
+    const drafts = settingsDialog.getByText("独立规则草稿（不会运行）",{exact:true});
+    await drafts.click();
+    await settingsDialog.getByRole("textbox",{name:"独立草稿名称"}).fill("晚间游戏");
+    await settingsDialog.getByRole("button",{name:"另存为独立草稿"}).click();
+    await settingsIdle();
+    await settingsDialog.getByText("已另存为停用草稿，当前规则未改变。",{exact:true}).waitFor();
+    await settingsDialog.getByRole("list",{name:"已保存的独立规则草稿"}).getByText(/晚间游戏/).waitFor();
+    assert.equal((await read("ruleDrafts"))[0].enabled,false);
+    assert.deepEqual(await read("writes"),beforeTrial);
+    assert.deepEqual(await read("rules"),[]);
+    await drafts.click();
     await click("#rule-enabled");
     assert.match(await p.locator("#rule-preview").textContent(),/全部退出 8 秒后恢复上一个计划/);
     await shot("rule-wizard");

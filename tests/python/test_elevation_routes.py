@@ -81,6 +81,30 @@ class PlanApiTests(unittest.TestCase):
             save.assert_not_called()
             self.assertFalse(self.api._settings["AutoSwitch"]["Enabled"])
 
+    def test_saving_named_independent_draft_never_updates_live_rule(self):
+        draft = {"Enabled": True, "Processes": ["game.exe"], "TargetPlan": es.PLAN_B,
+                 "Restore": "previous", "IntervalSeconds": 5}
+        active_before = self.api._settings["AutoSwitch"].copy()
+        live_file = api_module.app_settings.settings_file()
+        live_file.parent.mkdir(parents=True, exist_ok=True)
+        original = b'{ "AutoSwitch": { "Enabled": false } }\n'
+        live_file.write_bytes(original)
+        with patch.object(api_module.power_plans, "activate") as activate, \
+                patch.object(api_module.app_settings, "save_settings") as save:
+            saved = self.api.save_auto_rule_draft("游戏测试", draft)
+            self.assertFalse(saved["rules"][0]["enabled"])
+            self.assertEqual(saved["rules"][0]["target"], es.PLAN_B)
+            self.assertEqual(saved, self.api.list_auto_rule_drafts())
+            with self.assertRaisesRegex(ValueError, "同名"):
+                self.api.save_auto_rule_draft(" 游戏测试 ", draft)
+            with self.assertRaisesRegex(ValueError, "共用"):
+                self.api.save_auto_rule_draft("另一条", {**draft, "IntervalSeconds": 4})
+            self.assertEqual(saved, self.api.list_auto_rule_drafts())
+            self.assertEqual(self.api._settings["AutoSwitch"], active_before)
+            self.assertEqual(live_file.read_bytes(), original)
+            activate.assert_not_called()
+            save.assert_not_called()
+
     def test_auto_rule_preview_stops_on_inventory_drift_and_failed_process_snapshot(self):
         first = [{"id": es.PLAN_A, "name": "基底", "active": True},
                  {"id": es.PLAN_B, "name": "游戏", "active": False}]

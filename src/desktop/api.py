@@ -352,6 +352,45 @@ class PlanApi:
         result = preview_rules([replace(rule, enabled=True)], after, observed, running_round=context)
         return {**result, "simulated_enable": not rule.enabled, "paused": runtime["paused"]}
 
+    def list_auto_rule_drafts(self):
+        from core.rule_book import DraftRuleStore, to_object
+        from core.paths import data_directory
+
+        _, book = DraftRuleStore(data_directory() / "auto-rule-drafts.json").read()
+        return to_object(book)
+
+    def save_auto_rule_draft(self, name, draft):
+        """Append a disabled, independent draft; never update live AutoSwitch state."""
+        from core.rule_book import DraftRuleStore, MAX_RULES, migrate_legacy, parse_book, to_object
+        from core.paths import data_directory
+
+        if type(name) is not str:
+            raise ValueError("请填写规则草稿名称。")
+        with self._exclusive():
+            store = DraftRuleStore(data_directory() / "auto-rule-drafts.json")
+            seen, book = store.read()
+            saved = to_object(book)
+            if any(row["name"].casefold() == name.strip().casefold() for row in saved["rules"]):
+                raise ValueError("已有同名的规则草稿，请使用另一个名称。")
+            used = {row["order"] for row in saved["rules"]}
+            order = next((i for i in range(1, MAX_RULES + 1) if i not in used), None)
+            if order is None:
+                raise ValueError("规则草稿数量已达上限。")
+            candidate = app_settings.validate_autoswitch(draft)
+            if not candidate["Processes"] or not candidate["TargetPlan"]:
+                raise ValueError("另存前请填写应用及目标计划。")
+            if candidate["Restore"] == "plan" and not candidate["RestorePlan"]:
+                raise ValueError("另存前请选择恢复计划。")
+            copy = to_object(migrate_legacy({**candidate, "Enabled": False}, str(uuid.uuid4())))
+            row = {**copy["rules"][0], "order": order, "name": name}
+            if not saved["rules"]:
+                saved["interval_seconds"] = copy["interval_seconds"]
+            elif saved["interval_seconds"] != copy["interval_seconds"]:
+                raise ValueError(f"独立草稿共用 {saved['interval_seconds']} 秒扫描间隔，请在另存前核对。")
+            saved["rules"].append(row)
+            _, stored = store.save(parse_book(saved), expected=seen)
+            return to_object(stored)
+
     def behavior(self):
         result = {"settings": self._settings, "status": self._switcher.status()}
         try:
