@@ -12,7 +12,7 @@ import webview
 
 from core import (app_list, app_settings, appearance, batch_protocol, elevation, hardware, home_presets,
                   power_plans, processes, presets)
-from core.switch_explanation import TimelineReportPreview, explain
+from core.switch_explanation import TimelineReportPreview, explain, possible_plan_conflict
 from core.version import VERSION
 from desktop.authorization import ParameterGrant
 from desktop.autoswitch import AutoSwitcher
@@ -223,11 +223,13 @@ class PlanApi:
     def home_status(self):
         # No process enumeration, powercfg, round transitions or auto-resume.
         status = self._switcher.status()
+        history = list(self._history.copy())
+        conflict = possible_plan_conflict(history, now_ms=int(datetime.now(timezone.utc).timestamp() * 1000))
         return {"settings": self._settings, "status": status, "issue": self._config_issue,
                 "summary": self._summary(status), "unknown": self._unknown_state,
                 "explanation": explain(status, unknown=self._unknown_state, config_issue=self._config_issue),
                 "previous": self._previous, "copies": self._copies,
-                "history": list(reversed(self._history.copy()))}
+                "planConflict": conflict, "history": list(reversed(history))}
 
     def preview_switch_timeline(self):
         return self._timeline_report.preview(lambda: list(self._history.copy()), version=VERSION)

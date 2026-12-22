@@ -478,6 +478,11 @@ window.workspace = (() => {
         body.append(element("p", "仍在等待：" + matched.join("、")));
       }
     }
+    if (planStatus === "ready" && !home.unknown && home.planConflict?.status === "possible_conflict") {
+      body.append(element("h3", "可能存在切换冲突"),
+        element("p", "最近一分钟记录到两个计划来回变化，其中有一次来源未确认。无法据此判断是哪个程序操作；这条提示不会触发切换。"),
+        element("p", "可回到主窗口暂停自动切换，再检查其他电源管理工具。"));
+    }
     const rule = home.settings?.AutoSwitch;
     if (rule?.TargetPlan) {
       body.append(element("p", "规则目标 · " + (find(rule.TargetPlan)?.name || "待核对") +

@@ -34,7 +34,8 @@ fs.mkdirSync(out,{recursive:true});
         explanation:{state:'cooling',basis:'all_matches_exited',restore:'recheck_after_cooldown',remaining_seconds:3}};
       window.pywebview={api:{list_plans:async()=>plans,system_accent:async()=>'#16805d',mark_draft:()=>{},
         home_status:async()=>({status:{enabled:false,matchedProcesses:window.testState.matchedProcesses || []},unknown:false,
-          explanation:structuredClone(window.testState.explanation)}),
+          explanation:structuredClone(window.testState.explanation),
+          planConflict:window.testState.conflict}),
         preview_switch_timeline:async()=>({app_version:'fixture',preview_id:'test-only-token',events:[
           {event:'本轮让位',evidence:'来源未确认',observed_plan:'计划 1'}]}),
         save_switch_timeline:async id=>{window.testState.reportSaves.push(id);return true;},
@@ -291,10 +292,13 @@ fs.mkdirSync(out,{recursive:true});
     await page.evaluate(async()=>{
       window.testState.explanation={state:'matched',basis:'app_switched_to_target',restore:'after_all_matches_exit'};
       window.testState.matchedProcesses=['studio.exe'];
+      window.testState.conflict={status:'possible_conflict',origin_confirmed:false};
       await workspace.sync();
     });
     await page.locator('#live-plan').click();
     assert.match(await explanation.textContent(),/仍在等待：studio\.exe/);
+    await explanation.getByRole('heading',{name:'可能存在切换冲突'}).waitFor();
+    assert.match(await explanation.textContent(),/无法据此判断是哪个程序操作/);
     await page.locator('#close-panel').click();
     report.checks.push('switch explanation displays cooldown and preserves uncertainty about the actor');
     await page.locator('#settings-button').click();

@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 import support
-from core.switch_explanation import TimelineReportPreview, explain, timeline_preview
+from core.switch_explanation import TimelineReportPreview, explain, possible_plan_conflict, timeline_preview
 
 
 class SwitchExplanationTests(unittest.TestCase):
@@ -109,3 +109,24 @@ class SwitchExplanationTests(unittest.TestCase):
                 model.save(token, pick)
             self.assertFalse(target.exists())
             self.assertIsNone(model.preview(lambda: observed, version="test")["preview_id"])
+
+    def test_alternation_needs_external_evidence_without_exposing_ids(self):
+        a, b = support.PLAN_A, support.PLAN_B
+        first = {"type": "engaged", "previous": a, "plan": b, "switched": True, "observed_at_ms": 10_000}
+        external = {"type": "override", "expected": b, "plan": a, "origin": "unconfirmed_external",
+                    "observed_at_ms": 20_000}
+        last = {**first, "observed_at_ms": 30_000}
+        match = possible_plan_conflict([first, external, last], now_ms=40_000)
+        self.assertEqual(match["status"], "possible_conflict")
+        self.assertFalse(match["origin_confirmed"])
+        self.assertNotIn(a, json.dumps(match))
+        self.assertNotIn(b, json.dumps(match))
+        same = {**external, "plan": b}
+        self.assertIsNone(possible_plan_conflict([first, same, last], now_ms=40_000))
+        owned = {"type": "restored", "previous": b, "plan": a, "switched": True, "observed_at_ms": 20_000}
+        self.assertIsNone(possible_plan_conflict([first, owned, last], now_ms=40_000))
+        self.assertIsNone(possible_plan_conflict([first, external, last], now_ms=70_001))
+        unknown = {"type": "paused", "unconfirmed": True, "observed_at_ms": 25_000}
+        self.assertIsNone(possible_plan_conflict([first, external, unknown, last], now_ms=40_000))
+        future = {**unknown, "observed_at_ms": 50_000}
+        self.assertIsNone(possible_plan_conflict([first, external, future, last], now_ms=40_000))

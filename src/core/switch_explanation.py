@@ -58,6 +58,48 @@ _EVIDENCE = {
 }
 
 
+def possible_plan_conflict(history, *, now_ms):
+    """Observe a recent alternating pattern, without assigning blame or changing plans."""
+    if type(now_ms) is not int or now_ms < 0:
+        return None
+    sequence = []
+    for entry in history[-20:]:
+        if not isinstance(entry, Mapping):
+            continue
+        when = entry.get("observed_at_ms")
+        if type(when) is not int or when > now_ms:
+            sequence.clear()
+            continue
+        if now_ms - when > 60_000:
+            continue
+        if entry.get("unconfirmed") is True or entry.get("type") == "unavailable":
+            sequence.clear()
+            continue
+        external = (entry.get("type") in ("override", "released")
+                    and entry.get("origin") == "unconfirmed_external")
+        own = entry.get("type") in ("engaged", "restored") and entry.get("switched") is True
+        if not own and not external:
+            continue
+        try:
+            old = resolve_guid(entry.get("expected") if external else entry.get("previous"))
+            new = resolve_guid(entry.get("plan"))
+        except ValueError:
+            sequence.clear()
+            continue
+        if old == new:
+            continue
+        if sequence and (when < sequence[-1][0] or old != sequence[-1][2]):
+            sequence.clear()
+        sequence.append((when, old, new, external))
+    if len(sequence) >= 3:
+        first, second, third = sequence[-3:]
+        pair = first[1:3]
+        if second[1:3] == pair[::-1] and third[1:3] == pair and any(e[3] for e in (first, second, third)):
+            return {"status": "possible_conflict", "observations": 3, "window_seconds": 60,
+                    "source": "desktop_session_history", "origin_confirmed": False}
+    return None
+
+
 def timeline_preview(history, *, version):
     """Last 20 observations; no system names, IDs, paths or free-form messages."""
     plans = {}
