@@ -314,20 +314,36 @@ class PlanApi:
     @staticmethod
     def _rule_preview_snapshot():
         """Read process names once, between two complete plan inventories."""
+        def fingerprint(rows):
+            if not isinstance(rows, (list, tuple)):
+                return None
+            found = {}
+            for row in rows:
+                if (not isinstance(row, dict) or type(row.get("id")) is not str
+                        or type(row.get("name")) is not str or type(row.get("active")) is not bool
+                        or row["id"] in found):
+                    return None
+                found[row["id"]] = row["name"], row["active"]
+            return found
+
         try:
-            before = power_plans.list_plans()
+            before = fingerprint(power_plans.list_plans())
+            if before is None:
+                return [], None, True
             try:
-                observed = [{"name": name} for name in processes.process_names()]
+                names = processes.process_names()
+                observed = ([{"name": name} for name in names]
+                            if isinstance(names, (list, tuple, set, frozenset))
+                            and all(type(name) is str for name in names) else None)
             except (OSError, RuntimeError, ValueError):
                 observed = None
             after = power_plans.list_plans()
+            final = fingerprint(after)
         except (OSError, RuntimeError, ValueError):
-            after = before = []
-
-        def fingerprint(rows):
-            return {row["id"]: (row["name"], row["active"]) for row in rows}
-
-        return after, observed, fingerprint(before) == fingerprint(after)
+            return [], None, True
+        if final is None:
+            return [], None, True
+        return after, observed, before == final
 
     def preview_auto_rule(self, draft):
         """Read one Windows snapshot; do not save, set active, or change round state."""

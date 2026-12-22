@@ -577,6 +577,18 @@ function geometry(scale) {
     assert.deepEqual(await read("ruleDrafts"),draftsBeforeSimulation);
     assert.deepEqual(await read("writes"),beforeTrial);
     assert.deepEqual(await read("rules"),[]);
+    await settingsDialog.getByText("本次快照 · 假设开启新一轮",{exact:true}).waitFor();
+    await settingsDialog.getByRole("button",{name:"查看已存草稿"}).click();
+    await settingsIdle();
+    assert.equal(await settingsDialog.getByText("本次快照 · 假设开启新一轮",{exact:true}).count(),0);
+    await settingsDialog.getByRole("button",{name:"假设启用全部草稿并预演"}).click();
+    await settingsIdle();
+    await settingsDialog.getByText("本次快照 · 假设开启新一轮",{exact:true}).waitFor();
+    await settingsDialog.getByRole("textbox",{name:"独立草稿名称"}).fill("第三份草稿");
+    await settingsDialog.getByRole("button",{name:"另存为独立草稿"}).click();
+    await settingsIdle();
+    assert.equal(await settingsDialog.getByText("本次快照 · 假设开启新一轮",{exact:true}).count(),0);
+    assert.deepEqual(await read("draftSimulations"),[true,true]);
     dismissNext.add(p);
     await settingsDialog.getByRole("button",{name:"载入编辑 晚间游戏"}).click();
     assert.equal(await settingsDialog.getByRole("textbox",{name:"独立草稿名称"}).inputValue(),"");

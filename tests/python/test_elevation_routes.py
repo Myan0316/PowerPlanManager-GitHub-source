@@ -158,6 +158,39 @@ class PlanApiTests(unittest.TestCase):
             inventory.assert_not_called()
             names.assert_not_called()
 
+    def test_rule_preview_snapshots_fail_closed_on_malformed_rows(self):
+        self.api.save_auto_rule_draft("游戏", {"Enabled": False, "Processes": ["game.exe"], "TargetPlan": es.PLAN_B})
+        active = {"id": es.PLAN_A, "active": True, "name": "日常"}
+        target = {"id": es.PLAN_B, "active": False, "name": "游戏"}
+        for initial, final, scans in (([active, {}], [], 0),
+                                     ([active, target], [active, target, target], 1)):
+            with self.subTest(initial=initial, final=final), \
+                    patch.object(api_module.power_plans, "list_plans", side_effect=[initial, final]), \
+                    patch.object(api_module.processes, "process_names", return_value={"game.exe"}) as names:
+                result = self.api.preview_saved_auto_rule_drafts(True)
+                self.assertEqual(result["reason"], "inventory_unverified")
+                self.assertEqual(names.call_count, scans)
+        with patch.object(api_module.power_plans, "list_plans", return_value=[active, target]), \
+                patch.object(api_module.processes, "process_names", return_value="game.exe"):
+            self.assertEqual(self.api.preview_saved_auto_rule_drafts(True)["reason"], "higher_priority_unverified")
+
+    def test_rule_preview_inventory_errors_block_without_dispatching_writes(self):
+        game = {"Enabled": False, "Processes": ["game.exe"], "TargetPlan": es.PLAN_B}
+        self.api.save_auto_rule_draft("游戏", game)
+        plans = [{"id": es.PLAN_A, "active": True, "name": "日常"},
+                 {"id": es.PLAN_B, "active": False, "name": "游戏"}]
+        for route in (lambda: self.api.preview_saved_auto_rule_drafts(True), lambda: self.api.preview_auto_rule(game)):
+            for observations, scans in (([OSError("first read")], 0), ([plans, OSError("second read")], 1)):
+                with self.subTest(observations=observations), \
+                        patch.object(api_module.power_plans, "list_plans", side_effect=observations), \
+                        patch.object(api_module.processes, "process_names", return_value={"game.exe"}) as names, \
+                        patch.object(api_module.power_plans, "activate") as switch, \
+                        patch.object(api_module.app_settings, "save_settings") as save:
+                    self.assertEqual(route()["reason"], "inventory_unverified")
+                    self.assertEqual(names.call_count, scans)
+                    switch.assert_not_called()
+                    save.assert_not_called()
+
     def test_auto_rule_preview_stops_on_inventory_drift_and_failed_process_snapshot(self):
         first = [{"id": es.PLAN_A, "name": "基底", "active": True},
                  {"id": es.PLAN_B, "name": "游戏", "active": False}]

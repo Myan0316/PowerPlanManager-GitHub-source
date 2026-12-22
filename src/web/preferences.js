@@ -576,7 +576,10 @@ const preferences = (() => {
       draftName.maxLength = 64;
       const drafts = element("ul");
       drafts.setAttribute("aria-label", "已保存的独立规则草稿");
+      const simulation = element("section");
+      simulation.setAttribute("role", "status");
       function renderDrafts(book) {
+        simulation.replaceChildren();
         drafts.replaceChildren(...book.rules.map(rule => {
           const targetName = plans.find(plan => plan.id === rule.target)?.name || "目标待核对";
           const item = element("li", rule.name + " · " + targetName + " · " + rule.matches.length + " 个匹配项");
@@ -611,12 +614,11 @@ const preferences = (() => {
         return book.rules.length ? "" : "尚无独立规则草稿。";
       })), drafts);
       if (api.preview_saved_auto_rule_drafts) {
-        const simulation = element("section");
-        simulation.setAttribute("role", "status");
         library.append(element("p", "可假设全部草稿从当前计划开始新一轮；不会启用草稿、影响运行中的规则或切换计划。"),
           button("假设启用全部草稿并预演", () => work(async () => {
             simulation.replaceChildren();
             const result = await api.preview_saved_auto_rule_drafts(true);
+            simulation.append(element("p", "本次快照 · 假设开启新一轮"));
             const labels = {
               write_unconfirmed: "上次写入结果未确认，请先刷新核对。",
               no_saved_drafts: "没有已保存的规则草稿。",
@@ -634,7 +636,7 @@ const preferences = (() => {
               const decision = result.status === "switch" ? "预计切换到" : "已经在目标计划";
               simulation.append(element("p", `优先采用「${winner.name}」：${decision}「${planName(result.target)}」。`));
               const basis = result.restore_basis === "explicit" ? "该草稿指定的计划" : "新一轮开始前的计划";
-              simulation.append(element("p", `全部退出后冷却 ${result.cooldown_seconds} 秒，预计恢复到「${planName(result.restore_target)}」（${basis}）。`));
+              simulation.append(element("p", `若此时开启新一轮，将沿用首胜草稿的恢复策略。所有匹配应用退出后冷却 ${result.cooldown_seconds} 秒，预计恢复到「${planName(result.restore_target)}」（${basis}）。`));
             } else simulation.append(element("p", labels[result.reason] || "无法核对草稿预演。"));
             if (states.length) {
               const order = element("ol");
