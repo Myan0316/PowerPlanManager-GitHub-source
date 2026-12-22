@@ -19,6 +19,7 @@ class Tray:
         self.suspended = False
         self.events = None
         self.exiting = False
+        self._hide_prompt_open = False
         self.visible = None
 
     def start(self):
@@ -157,14 +158,31 @@ class Tray:
         # Hiding keeps the in-memory drafts, a full exit discards them.
         if args.Cancel:
             return
+        if self._hide_prompt_open:
+            # A WinForms modal pumps messages. Ignore any reentrant close so
+            # repeated gestures cannot hide or exit ahead of this decision.
+            args.Cancel = True
+            return
         if (not self.exiting and args.CloseReason == CloseReason.UserClosing
                 and self.api._settings["CloseAction"] == "tray"):
             args.Cancel = True
-            if not self.available or not self.icon.Visible or not self._shell_ready():
-                self._show()
-                self._send({"type": "tray-error", "message":
-                            "系统托盘不可用，窗口已保留。可在设置中改为关闭时退出。"})
+            if not self._tray_can_hide():
+                self._keep_visible_without_tray()
                 return
+            if self.api._draft_summary:
+                self._hide_prompt_open = True
+                try:
+                    if not self._confirm_hide():
+                        return
+                except Exception:
+                    self._show()
+                    self._send({"type": "tray-error", "message": "无法确认收入托盘，窗口和草稿已保留。"})
+                    return
+                finally:
+                    self._hide_prompt_open = False
+                if not self._tray_can_hide():
+                    self._keep_visible_without_tray()
+                    return
             self.form.Hide()
             return
         try:
@@ -183,6 +201,23 @@ class Tray:
             if not self.api._can_close():
                 self._send({"type": "close-busy", "message":
                             "电源操作仍在进行，窗口尚未退出。请等待操作完成后再次关闭。"})
+
+    def _tray_can_hide(self):
+        return bool(self.available and self.icon is not None and self.icon.Visible and self._shell_ready())
+
+    def _keep_visible_without_tray(self):
+        self._show()
+        self._send({"type": "tray-error", "message":
+                    "系统托盘不可用，窗口已保留。可在设置中改为关闭时退出。"})
+
+    def _confirm_hide(self):
+        from System.Windows.Forms import (DialogResult, MessageBox, MessageBoxButtons,
+                                          MessageBoxDefaultButton, MessageBoxIcon)
+        result = MessageBox.Show(
+            self.form, "收入托盘后，这些修改会保留。是否隐藏窗口？",
+            "未保存的修改", MessageBoxButtons.OKCancel, MessageBoxIcon.Information,
+            MessageBoxDefaultButton.Button2)
+        return result == DialogResult.OK
 
     def _confirm_drafts(self):
         from System.Windows.Forms import (DialogResult, MessageBox, MessageBoxButtons,

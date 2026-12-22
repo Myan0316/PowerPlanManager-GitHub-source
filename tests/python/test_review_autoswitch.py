@@ -250,6 +250,53 @@ class DesktopLifecycleTests(unittest.TestCase):
         self.switch.tick()
         self.switch._set_active.assert_called_once_with(B)
 
+    def test_draft_hide_cancels_then_preserves_draft_when_confirmed(self):
+        self.api._settings["CloseAction"] = "tray"
+        self.api._draft_summary = ["unsaved draft"]
+        self.tray.available = True
+        self.tray.icon = SimpleNamespace(Visible=True)
+        first, second = self.arguments(), self.arguments()
+        with patch.object(self.tray, "_shell_ready", return_value=True) as shell, \
+                patch.object(self.tray, "_confirm_hide", side_effect=[False, True]) as prompt, \
+                patch.object(self.api, "_begin_close", wraps=self.api._begin_close) as begin:
+            self.tray._closing(None, first)
+            self.tray.form.Hide.assert_not_called()
+            self.tray._closing(None, second)
+        self.assertTrue(first.Cancel and second.Cancel)
+        self.assertEqual(prompt.call_count, 2)
+        self.assertEqual(shell.call_count, 3)
+        self.tray.form.Hide.assert_called_once_with()
+        self.tray._confirm_drafts.assert_not_called()
+        begin.assert_not_called()
+        self.assertEqual(["unsaved draft"], self.api._draft_summary)
+        self.assertFalse(self.api._closing)
+
+    def test_reentrant_exit_is_ignored_and_tray_is_rechecked_after_prompt(self):
+        self.api._settings["CloseAction"] = "tray"
+        self.api._draft_summary = ["unsaved draft"]
+        self.tray.available = True
+        self.tray.icon = SimpleNamespace(Visible=True)
+        nested = self.arguments()
+
+        def confirm():
+            self.tray.exiting = True
+            try:
+                self.tray._closing(None, nested)
+            finally:
+                self.tray.exiting = False
+            return True
+
+        with patch.object(self.tray, "_shell_ready", side_effect=[True, False]), \
+                patch.object(self.tray, "_show") as show, \
+                patch.object(self.tray, "_confirm_hide", side_effect=confirm):
+            self.tray._closing(None, self.arguments())
+        show.assert_called_once_with()
+        self.tray.form.Hide.assert_not_called()
+        self.tray._confirm_drafts.assert_not_called()
+        self.assertTrue(nested.Cancel)
+        self.assertFalse(self.tray._hide_prompt_open)
+        self.assertEqual(["unsaved draft"], self.api._draft_summary)
+
     def test_unregistered_tray_keeps_window_and_drafts(self):
         self.api._settings["CloseAction"] = "tray"
         self.api._draft_summary = ["unsaved draft"]
