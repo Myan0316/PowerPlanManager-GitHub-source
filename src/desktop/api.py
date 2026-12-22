@@ -191,6 +191,12 @@ class PlanApi:
 
         return ReadOnlyQueries().review_plan(plan_id)
 
+    def preview_pasted_draft(self, payload):
+        from core.preset_draft import preview_draft
+        from core.read_queries import ReadOnlyQueries
+
+        return preview_draft(payload, ReadOnlyQueries().list_power_settings)
+
     def application_file(self, action, names):
         from desktop import app_files
         with self._exclusive():

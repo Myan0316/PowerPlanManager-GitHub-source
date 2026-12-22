@@ -34,6 +34,11 @@ fs.mkdirSync(out,{recursive:true});
         preview_switch_timeline:async()=>({app_version:'fixture',preview_id:'test-only-token',events:[
           {event:'本轮让位',evidence:'来源未确认',observed_plan:'计划 1'}]}),
         save_switch_timeline:async id=>{window.testState.reportSaves.push(id);return true;},
+        preview_pasted_draft:async raw=>{
+          const input=JSON.parse(raw);
+          return {status:'preview_only',plan_id:input.plan_id,supply:input.supply,
+            changes:[{name:'最大处理器状态',before:90,after:input.changes[0].value,unit:'%'}],issues:[]};
+        },
         review_plan_locally:async id=>({status:'available',plan_id:id,
           conflicts:[{message:'接通电源：处理器最低值高于最高值。',values:{minimum:90,maximum:85,unit:'%'}}],
           tradeoffs:[],limitations:['没有实测温度、噪声或性能。']}),
@@ -294,6 +299,22 @@ fs.mkdirSync(out,{recursive:true});
     await tools.waitFor({state:'hidden'});
     assert.equal(await page.locator('#more-tools').isVisible(),true);
     report.checks.push('tools remain reachable from the single-pane plan list');
+    await page.locator('#mode-normal').click();
+    await page.getByRole('button',{name:'辅助定制'}).click();
+    const paste=page.getByRole('textbox',{name:'草案 JSON'});
+    const checkDraft=page.getByRole('button',{name:'核对并预览'});
+    assert.equal(await checkDraft.isDisabled(),true);
+    const sample=await page.locator('#panel-body details pre').textContent();
+    await paste.fill(sample);
+    await checkDraft.click();
+    await page.getByRole('heading',{name:'草案可预览，未应用'}).waitFor();
+    const diff=page.locator('.draft-assistant-result');
+    assert.match(await diff.textContent(),/仅接通电源.*90 → 99%/);
+    assert.equal(await diff.getByRole('button').count(),0);
+    await paste.fill(sample.replace('99','95'));
+    assert.equal(await diff.textContent(),'');
+    await page.locator('#close-panel').click();
+    report.checks.push('assistant draft gives a local AC-only preview without an apply control');
     assert.deepEqual(report.errors,[]);report.passed=true;
   } catch(e){report.passed=false;report.failure=e.stack;process.exitCode=1;}
   finally{fs.writeFileSync(path.join(out,'results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));await browser.close();}

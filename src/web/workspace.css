@@ -473,3 +473,16 @@ footer::before { content: ""; position: absolute; inset: 0 calc(50% - 50vw); z-i
   max-height: 35vh;
   overflow: auto;
 }
+
+.draft-assistant-json {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  max-height: 35vh;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 6px;
+  color: var(--ink);
+  background: var(--surface);
+}
+.draft-assistant-result { overflow-wrap: anywhere; }

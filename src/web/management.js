@@ -215,6 +215,45 @@ async function planFile(action) {
   return "已创建新计划：" + result.value.Name;
 }
 
+function pastedDraftPanel(plan) {
+  const body = openPanel("辅助定制 · 只预览草案");
+  body.append(element("p", "粘贴外部助手生成的 JSON 草案。本机会重新核对基底和参数，只预览差异，不保存、不启用计划，也不会上传。"));
+  const example = element("details");
+  const snippet = element("pre", JSON.stringify({schema_version: 1, plan_id: plan.id, supply: "ac", changes: [{
+    group_id: "54533251-82be-4824-96c1-47b60b740d00", setting_id: "bc5038f7-23e0-4960-96da-33abaf5935ec",
+    value: 99, unit: "%"
+  }]}, null, 2));
+  snippet.className = "draft-assistant-json";
+  example.append(element("summary", "查看草案格式示例（不是调节建议）"), snippet);
+  const input = field(body, "草案 JSON", element("textarea"));
+  input.className = "draft-assistant-json";
+  input.rows = 4;
+  input.maxLength = 8192;
+  input.placeholder = "粘贴以 { 开头的 JSON 对象";
+  const output = element("section", "", "draft-assistant-result");
+  output.setAttribute("aria-live", "polite");
+  const preview = actionButton("核对并预览", async () => {
+    output.replaceChildren();
+    const result = await api.preview_pasted_draft(input.value.trim());
+    const base = plans.find(item => item.id === result.plan_id);
+    output.append(element("h3", result.status === "preview_only" ? "草案可预览，未应用" : "草案需要修改"));
+    output.append(element("p", "基底：" + (base?.name || "待核对") + " · " + (result.supply === "ac" ? "仅接通电源" : "仅使用电池")));
+    const list = element("ul");
+    for (const row of result.changes) {
+      list.append(element("li", row.name + "：" + row.before + " → " + row.after + (row.unit || "")));
+    }
+    for (const issue of result.issues) list.append(element("li", issue));
+    output.append(list);
+    return "没有创建或启用电源计划。";
+  });
+  preview.disabled = true;
+  input.oninput = () => {
+    output.replaceChildren();
+    preview.disabled = !input.value.trim();
+  };
+  body.append(example, preview, output);
+}
+
 async function tool(action) {
   if (working || (busy && action !== "settings")) return;
   if (el("management")?.open) el("management").close();
@@ -269,6 +308,7 @@ async function tool(action) {
       return "";
     });
   }
+  if (action === "draft-assistant" && api?.preview_pasted_draft) return pastedDraftPanel(plan);
   if (action === "technical") {
     const body = openPanel(plan.name + " · 技术详情");
     const pre = document.createElement("pre");
@@ -298,6 +338,7 @@ async function tool(action) {
 function updateTools(plan) {
   for (const button of document.querySelectorAll("[data-tool]")) {
     const action = button.dataset.tool;
+    if (action === "draft-assistant") button.hidden = !api?.preview_pasted_draft;
     const missingCommon = ["display", "sleep"].includes(action) &&
       (plan?.timeouts[action]?.ac == null && plan?.timeouts[action]?.dc == null);
     button.disabled = missingCommon || !api?.operation || busy ||
