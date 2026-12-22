@@ -228,13 +228,12 @@ function pastedDraftPanel(plan) {
   const input = field(body, "草案 JSON", element("textarea"));
   input.className = "draft-assistant-json";
   input.rows = 4;
-  input.maxLength = 8192;
   input.placeholder = "粘贴以 { 开头的 JSON 对象";
   const output = element("section", "", "draft-assistant-result");
   output.setAttribute("aria-live", "polite");
   const preview = actionButton("核对并预览", async () => {
     output.replaceChildren();
-    const result = await api.preview_pasted_draft(input.value.trim());
+    const result = await api.preview_pasted_draft(input.value);
     const base = plans.find(item => item.id === result.plan_id);
     output.append(element("h3", result.status === "preview_only" ? "草案可预览，未应用" : "草案需要修改"));
     output.append(element("p", "基底：" + (base?.name || "待核对") + " · " + (result.supply === "ac" ? "仅接通电源" : "仅使用电池")));
@@ -249,7 +248,9 @@ function pastedDraftPanel(plan) {
   preview.disabled = true;
   input.oninput = () => {
     output.replaceChildren();
-    preview.disabled = !input.value.trim();
+    const oversized = input.value.length > 8192;
+    preview.disabled = oversized || !input.value.trim();
+    if (oversized) output.append(element("p", "草案超过 8192 字符。没有截断或送去核对。"));
   };
   body.append(example, preview, output);
 }

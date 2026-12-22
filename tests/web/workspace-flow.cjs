@@ -101,6 +101,8 @@ function fixture() {
     },
     preferences: async () => ({settings: copy(test.settings), login: {state:"off",message:"登录启动未启用"}, tray:true}),
     system_accent: async () => "#2563eb",
+    preview_pasted_draft: async raw => ({status:"preview_only",plan_id:JSON.parse(raw).plan_id,
+      supply:"ac",changes:[],issues:[]}),
     set_workspace: async value => { test.preferences.Workspace = value; },
     plan_overview: async () => {
       test.unknown = false;
