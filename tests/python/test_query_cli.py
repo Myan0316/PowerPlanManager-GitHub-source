@@ -87,12 +87,23 @@ class QueryCliTests(unittest.TestCase):
         self.assertEqual((code, result["result"]["scope"]), (0, "selected_plan_allowlist"))
         provider.return_value.list_power_settings.assert_called_once_with(base.lower())
 
+    def test_plan_review_obeys_same_permission_and_only_dispatches_optional_guid(self):
+        provider = Mock()
+        base = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
+        self.assertEqual(query_cli.execute(["review_plan"], allowed=lambda: False, make_queries=provider)[0], 3)
+        self.assertEqual(query_cli.execute(["review_plan", "--confirmed"],
+                                           allowed=lambda: True, make_queries=provider)[0], 2)
+        provider.assert_not_called()
+        code, _ = query_cli.execute(["review_plan", base], allowed=lambda: True, make_queries=provider)
+        self.assertEqual(code, 0)
+        provider.return_value.review_plan.assert_called_once_with(base.lower())
+
     def test_help_has_machine_readable_output(self):
         out = StringIO()
         self.assertEqual(query_cli.main(["--help"], out), 0)
         self.assertEqual(len(out.getvalue().splitlines()), 1)
         self.assertEqual(set(json.loads(out.getvalue())["queries"]), {
-            "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings"})
+            "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings", "review_plan"})
 
 
 if __name__ == "__main__":

@@ -11,6 +11,9 @@ from core.read_queries import QUERY_NAMES, ReadOnlyQueries
 from core.validation import resolve_guid
 
 
+PLAN_QUERIES = ("list_power_settings", "review_plan")
+
+
 def _allowed():
     try:
         return app_settings.read_settings(strict=True)["ExternalReadOnly"] is True
@@ -22,8 +25,8 @@ def execute(arguments, *, allowed=_allowed, make_queries=ReadOnlyQueries):
     arguments = list(arguments)
     if arguments == ["--help"]:
         return 0, {"command": "python src/query_cli.py <query>", "queries": list(QUERY_NAMES),
-                   "optional_arguments": {"list_power_settings": ["plan_id"]}}
-    selected_base = len(arguments) == 2 and arguments[0] == "list_power_settings"
+                   "optional_arguments": {name: ["plan_id"] for name in PLAN_QUERIES}}
+    selected_base = len(arguments) == 2 and arguments[0] in PLAN_QUERIES
     if not selected_base and (len(arguments) != 1 or arguments[0] not in QUERY_NAMES):
         return 2, {"status": "error", "reason": "unknown_query_or_arguments"}
     if not allowed():
@@ -40,7 +43,8 @@ def execute(arguments, *, allowed=_allowed, make_queries=ReadOnlyQueries):
     handlers = {"get_capabilities": reader.get_capabilities,
                 "get_power_state": reader.get_power_state,
                 "get_sensor_snapshot": reader.get_sensor_snapshot,
-                "list_power_settings": reader.list_power_settings}
+                "list_power_settings": reader.list_power_settings,
+                "review_plan": reader.review_plan}
     result = handlers[query](base) if selected_base else handlers[query]()
     if not allowed():
         return 3, {"status": "denied", "reason": "external_read_not_enabled"}

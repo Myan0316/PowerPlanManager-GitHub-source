@@ -30,7 +30,7 @@ class ReadQueryTests(unittest.TestCase):
     def test_capabilities_has_no_side_effects(self):
         caps = self.reader.get_capabilities()
         self.assertEqual(set(caps["queries"]), {
-            "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings"})
+            "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings", "review_plan"})
         self.assertEqual(caps["permission"], "read_only")
         self.assertEqual(caps["external_access"], "not_enabled")
         self.inventory.assert_not_called()
@@ -152,6 +152,31 @@ class ReadQueryTests(unittest.TestCase):
         result = reader.list_power_settings(INACTIVE)
         self.assertEqual(result["reason"], "selected_plan_disappeared_or_unverified")
         self.assertEqual(result["settings"], [])
+
+    def test_review_distinguishes_verified_conflict_tradeoff_and_evidence_gap(self):
+        rows = []
+        for (group, setting), (_, _, unit, choices) in read_power_settings.CATALOG.items():
+            if choices is not None:
+                continue
+            ac, dc = ((90, 20) if setting.startswith("893dee8e") else
+                      (85, 95) if setting.startswith("bc5038f7") else
+                      (300, 0) if setting.startswith("3c0bc021") else (120, 180))
+            rows.append({"GroupId": group, "SettingId": setting, "AcValue": ac, "DcValue": dc,
+                         "Choices": [], "Min": 0, "Max": 100 if unit == "%" else 1000, "Increment": 1})
+        reader, snapshot = self.settings_reader(rows)
+        report = reader.review_plan()
+        self.assertEqual(report["plan_id"], ACTIVE)
+        self.assertEqual([(entry["code"], entry["side"]) for entry in report["conflicts"]],
+                         [("processor_min_above_max", "ac")])
+        self.assertEqual(report["conflicts"][0]["values"], {"minimum": 90, "maximum": 85, "unit": "%"})
+        self.assertEqual([(entry["code"], entry["side"]) for entry in report["tradeoffs"]],
+                         [("sleep_timer_shorter_than_display", "ac")])
+        self.assertIn("噪声", "".join(report["limitations"]))
+        self.assertNotIn("private raw", json.dumps(report))
+        snapshot.return_value["Settings"] = rows[1:]
+        missing = reader.review_plan()
+        self.assertEqual(missing["conflicts"], [])
+        self.assertIn("缺少可核对的处理器上下限", "".join(missing["limitations"]))
 
     def test_settings_reject_wrong_plan_or_duplicate_rows(self):
         group, setting = next(iter(read_power_settings.CATALOG))

@@ -35,7 +35,7 @@ class QueryMcpTests(unittest.IsolatedAsyncioTestCase):
                 async with Client(child) as client:
                     listed = await client.list_tools()
                     self.assertEqual({tool.name for tool in listed.tools}, {
-                        "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings"})
+                        "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings", "review_plan"})
                     for tool in listed.tools:
                         self.assertTrue(tool.annotations.read_only_hint)
                     self.assertEqual(text_payload(await client.call_tool("get_power_state", {})),
@@ -67,7 +67,8 @@ class QueryMcpTests(unittest.IsolatedAsyncioTestCase):
         async with Client(build_server(call)) as client:
             for name, params in (("get_power_state", {"unexpected": True}),
                                  ("activate", {}),
-                                 ("list_power_settings", {"plan_id": "unknown"})):
+                                 ("list_power_settings", {"plan_id": "unknown"}),
+                                 ("review_plan", {"confirmed": True})):
                 with self.subTest(name=name):
                     try:
                         response = await client.call_tool(name, params)
@@ -81,8 +82,9 @@ class QueryMcpTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((await client.call_tool("list_power_settings", {})).is_error)
             base = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
             self.assertFalse((await client.call_tool("list_power_settings", {"plan_id": base})).is_error)
+            self.assertFalse((await client.call_tool("review_plan", {"plan_id": base})).is_error)
             self.assertEqual(dispatched, [["get_power_state"], ["list_power_settings"],
-                                          ["list_power_settings", base.lower()]])
+                                          ["list_power_settings", base.lower()], ["review_plan", base.lower()]])
 
 
 if __name__ == "__main__":

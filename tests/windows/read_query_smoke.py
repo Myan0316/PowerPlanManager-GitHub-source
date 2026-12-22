@@ -52,6 +52,10 @@ def main():
         selected = call("list_power_settings", first["active_plan_id"])["result"]
         check(selected["scope"] == "selected_plan_allowlist" and selected["settings"] == metadata["settings"],
               "Explicit plan read did not match the same active plan")
+        review = call("review_plan", first["active_plan_id"])["result"]
+        check(review["plan_id"] == first["active_plan_id"] and review["status"] == selected["status"] and
+              review["limitations"] and isinstance(review["conflicts"], list),
+              "Read-only configuration review did not use the verified plan snapshot")
         after = call("get_power_state")["result"]
         check(after["complete"] and first["active_plan_id"] == after["active_plan_id"],
               "Active plan differed after read-only queries")

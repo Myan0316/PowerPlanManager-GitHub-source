@@ -3,7 +3,7 @@
 import json
 import sys
 
-from query_cli import execute
+from query_cli import PLAN_QUERIES, execute
 from core.validation import GUID_TEXT, resolve_guid
 
 
@@ -17,6 +17,7 @@ def build_server(run_query=execute):
         "get_power_state": "Read verified Windows power-plan state without reconciling app writes.",
         "get_sensor_snapshot": "Take one basic sensor snapshot without starting background polling.",
         "list_power_settings": "Read allowlisted settings and AC/DC values of a verified plan; default: active plan.",
+        "review_plan": "Check verified plan settings for known conflicts, possible tradeoffs and missing evidence.",
     }
     empty_schema = {"type": "object", "properties": {}, "additionalProperties": False}
     plan_schema = {"type": "object", "properties": {
@@ -24,7 +25,7 @@ def build_server(run_query=execute):
     }, "additionalProperties": False}
 
     def schema(name):
-        if name == "list_power_settings":
+        if name in PLAN_QUERIES:
             return plan_schema
         return empty_schema if name in descriptions else None
 
@@ -42,7 +43,7 @@ def build_server(run_query=execute):
         args = [params.name]
         options = params.arguments
         valid = params.name in descriptions and options in (None, {})
-        if params.name == "list_power_settings" and isinstance(options, dict) and set(options) == {"plan_id"}:
+        if params.name in PLAN_QUERIES and isinstance(options, dict) and set(options) == {"plan_id"}:
             try:
                 args.append(resolve_guid(options["plan_id"]))
                 valid = True

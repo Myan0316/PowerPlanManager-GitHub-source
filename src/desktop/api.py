@@ -186,6 +186,11 @@ class PlanApi:
         from query_cli import execute
         return execute([name])[1]
 
+    def review_plan_locally(self, plan_id):
+        from core.read_queries import ReadOnlyQueries
+
+        return ReadOnlyQueries().review_plan(plan_id)
+
     def application_file(self, action, names):
         from desktop import app_files
         with self._exclusive():

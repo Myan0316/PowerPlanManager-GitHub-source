@@ -240,6 +240,35 @@ async function tool(action) {
     return;
   }
   if (!plan) return;
+  if (action === "review-plan" && api?.review_plan_locally) {
+    const body = openPanel("检查当前配置 · " + plan.name);
+    return runAction(async () => {
+      const result = await api.review_plan_locally(plan.id);
+      if (!body.isConnected || !el("panel").open) return "";
+      body.append(element("p", "仅检查配置，不会写入或启用任何计划。"));
+      if (!result || result.plan_id !== plan.id || !["available", "partial"].includes(result.status)) {
+        body.append(element("p", "暂时无法核对这份计划。请刷新后重试。"));
+        return "";
+      }
+      for (const [label, items, fallback] of [
+        ["已确认的配置冲突", result.conflicts, "在可核对的参数里未发现冲突。"],
+        ["可能的取舍", result.tradeoffs, "在可核对的参数里未发现已知取舍。"],
+        ["缺少的证据", result.limitations, "没有额外的实测数据。"],
+      ]) {
+        body.append(element("h3", label));
+        const list = element("ul");
+        for (const item of items?.length ? items : [fallback]) {
+          const message = typeof item === "string" ? item : item.message;
+          const numbers = item?.values;
+          const detail = !numbers ? "" : numbers.unit === "%" ? `（${numbers.minimum}% / ${numbers.maximum}%）` :
+            `（熄屏 ${numbers.display} 秒 / 睡眠 ${numbers.sleep} 秒）`;
+          list.append(element("li", message + detail));
+        }
+        body.append(list);
+      }
+      return "";
+    });
+  }
   if (action === "technical") {
     const body = openPanel(plan.name + " · 技术详情");
     const pre = document.createElement("pre");
@@ -275,6 +304,7 @@ function updateTools(plan) {
       (planStatus !== "ready" && !["settings", "diagnostics", "behavior"].includes(action)) ||
       (!plan && !["files","settings","diagnostics","behavior"].includes(action))
       || (action === "compare" && plans.length < 2)
+      || (action === "review-plan" && !api?.review_plan_locally)
       || (action === "delete" && (plan?.active || plans.length <= 1));
     if (!api?.operation) button.title = "请打开桌面版使用此功能";
     else button.removeAttribute("title");

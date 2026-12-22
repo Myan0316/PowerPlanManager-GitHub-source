@@ -34,6 +34,9 @@ fs.mkdirSync(out,{recursive:true});
         preview_switch_timeline:async()=>({app_version:'fixture',preview_id:'test-only-token',events:[
           {event:'本轮让位',evidence:'来源未确认',observed_plan:'计划 1'}]}),
         save_switch_timeline:async id=>{window.testState.reportSaves.push(id);return true;},
+        review_plan_locally:async id=>({status:'available',plan_id:id,
+          conflicts:[{message:'接通电源：处理器最低值高于最高值。',values:{minimum:90,maximum:85,unit:'%'}}],
+          tradeoffs:[],limitations:['没有实测温度、噪声或性能。']}),
         begin_hardware:async()=>1,
         hardware_status:async()=>structuredClone(telemetry),
         pause_hardware:async()=>{},
@@ -252,7 +255,7 @@ fs.mkdirSync(out,{recursive:true});
     await previewShared.click();
     await page.locator('.shared-query-preview').waitFor({state:'visible'});
     const shared=JSON.parse(await page.locator('.shared-query-preview').textContent());
-    assert.deepEqual(shared.map(row=>row.query),['get_capabilities','get_power_state','get_sensor_snapshot','list_power_settings']);
+    assert.deepEqual(shared.map(row=>row.query),['get_capabilities','get_power_state','get_sensor_snapshot','list_power_settings','review_plan']);
     await external.click();
     await page.waitForFunction(()=>window.testState.preferenceWrites.length===2 &&
       !document.querySelector('#settings').hasAttribute('aria-busy'));
@@ -265,6 +268,14 @@ fs.mkdirSync(out,{recursive:true});
     await page.locator('#settings-close').click();
     await page.setViewportSize({width:420,height:460});
     await page.locator('#back-editor').click();
+    await page.locator('#manage-plan').click();
+    await page.getByRole('button',{name:'检查当前配置'}).click();
+    const reviewPlan=page.locator('#panel-body');
+    await reviewPlan.getByRole('heading',{name:'已确认的配置冲突'}).waitFor();
+    assert.match(await reviewPlan.textContent(),/最低值高于最高值.*90% \/ 85%.*没有实测/);
+    assert.deepEqual(await page.evaluate(()=>window.testState.preferenceWrites),[['ExternalReadOnly',true],['ExternalReadOnly',false]]);
+    await page.locator('#close-panel').click();
+    report.checks.push('professional plan review works locally with external access disabled');
     await page.locator('#browse-plans').click();
     assert.equal(await page.locator('#pro-view article').isVisible(),false);
     await page.locator('#more-tools').click();

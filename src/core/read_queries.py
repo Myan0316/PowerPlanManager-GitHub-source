@@ -6,11 +6,12 @@ import math
 import os
 import time
 
+from core.plan_review import review_snapshot
 from core.read_power_settings import project
 from core.validation import resolve_guid
 
 
-QUERY_NAMES = ("get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings")
+QUERY_NAMES = ("get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings", "review_plan")
 _MAX_SAMPLE_AGE_MS = 5000
 
 # These outputs are deliberately allowlisted. Do not add plan names, process
@@ -183,6 +184,9 @@ class ReadOnlyQueries:
         status = "available" if verified and verified == len(rows) else "partial" if verified else "unavailable"
         reason = {"available": None, "partial": "some_values_unverified", "unavailable": "no_verified_values"}[status]
         return result(status, reason, plan_id, observed_at, rows, omitted)
+
+    def review_plan(self, base_plan_id=None):
+        return review_snapshot(self.list_power_settings(base_plan_id))
 
     def get_sensor_snapshot(self):
         def result(status, reason, observed_at=None, metrics=()):

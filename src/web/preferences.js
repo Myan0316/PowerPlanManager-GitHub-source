@@ -187,7 +187,7 @@ const preferences = (() => {
     sample.hidden = true;
     const preview = button("预览可共享数据", () => work(async () => {
       const responses = [];
-      for (const name of ["get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings"]) {
+      for (const name of ["get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings", "review_plan"]) {
         const value = await api.read_agent_preview(name);
         if (!value?.result) {
           sample.hidden = true;
