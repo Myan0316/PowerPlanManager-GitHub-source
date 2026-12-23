@@ -757,6 +757,43 @@ jobs:
           if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
           python -X utf8 tests/windows/power_acceptance.py --zip $archives[0].FullName --output-dir "$env:RUNNER_TEMP/ppm-power-evidence" --allow-disposable-ci-writes
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise the isolated native multi-rule transaction
+        if: ${{ !cancelled() && steps.power_acceptance.outcome == 'success' }}
+        timeout-minutes: 4
+        env:
+          PPM_CI_OWNED_RULE_TRANSACTION: '1'
+        run: |
+          $raw = @(python -E -B -X utf8 tests/windows/rule_transaction_acceptance.py --allow-disposable-ci-rule-transaction)
+          $code = $LASTEXITCODE
+          if ($raw.Count -ne 1) { throw 'Missing native rule transaction evidence.' }
+          $evidence = $raw[0] | ConvertFrom-Json
+          if ($evidence.marker -cne 'PPM_NATIVE_OWNED_RULE_TRANSACTION_EVIDENCE' -or
+              $evidence.scope -cne 'hosted_owned_native_transaction' -or
+              $evidence.production_factory -cne 'BLOCKED' -or $evidence.ordinary_gui -cne 'NOT_TESTED') {
+            throw 'The evidence did not identify the expected isolated scope.'
+          }
+          $raw[0] | Set-Content -LiteralPath "$env:RUNNER_TEMP/ppm-multi-rule-evidence.json" -Encoding utf8
+          if ($code -eq 2 -and $evidence.status -ceq 'BLOCKED' -and
+              ($evidence.restoration.status -ceq 'PASS' -or
+               ($evidence.restoration.status -ceq 'NOT_STARTED' -and $evidence.created.Count -eq 0))) {
+            Write-Warning "Native multi-rule transaction BLOCKED on this host: $($evidence.reason)"
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY 'Multi-rule transaction **BLOCKED** on this host; ordinary GUI and the production factory were not verified.'
+            exit 0
+          }
+          if ($code -ne 0 -or $evidence.status -cne 'PASS' -or
+              $evidence.restoration.status -cne 'PASS' -or -not $evidence.restoration.original_active_read_back -or
+              -not $evidence.restoration.original_plan_values_unchanged -or $evidence.original_native_ac_dc_pairs -lt 1 -or
+              -not $evidence.workers_and_children_drained -or -not $evidence.fixture_provenance_durable -or
+              -not $evidence.restored_after_all_exit -or -not $evidence.external_takeover_preserved -or
+              -not $evidence.external_override_with_two_live_triggers -or
+              -not $evidence.one_trigger_exit_override_retained -or -not $evidence.both_trigger_exits_override_retained -or
+              ($evidence.scripted_confirmations -join ',') -cne 'select,enable,stop_keep' -or
+              ($evidence.created -join ',') -cne 'A,B,C' -or ($evidence.restoration.deleted_copies -join ',') -cne 'A,B,C' -or
+              (($evidence.writes | ForEach-Object { "$($_.from)>$($_.to)" }) -join ',') -cne 'A>B,B>C,C>B,B>A,A>B,B>C' -or
+              @($evidence.writes | Where-Object { -not ($_.durable_pending -and $_.native_readback -and $_.journal_confirmed) }).Count -ne 0) {
+            throw "Native multi-rule transaction or independent restoration not verified: $($evidence.stage) / $($evidence.restoration.status)"
+          }
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY 'Multi-rule: isolated native transaction, restored active plan and deleted all three owned copies. Confirmations were scripted; ordinary GUI and the production factory remain unverified.'
       - name: Download this build through real Chrome
         if: ${{ !cancelled() && steps.portable.outcome == 'success' }}
         continue-on-error: true
@@ -789,6 +826,7 @@ jobs:
           name: Native-acceptance-evidence
           path: |
             ${{ runner.temp }}/ppm-power-evidence/power-acceptance.json
+            ${{ runner.temp }}/ppm-multi-rule-evidence.json
             ${{ runner.temp }}/ppm-distribution-evidence/distribution-acceptance.json
             ${{ runner.temp }}/ppm-distribution-evidence/browser-download.json
             ${{ runner.temp }}/ppm-distribution-evidence/*.png
