@@ -1,5 +1,5 @@
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from collections import deque
 from datetime import datetime, timezone
@@ -1434,14 +1434,50 @@ class PlanApi:
             return review_rule_recovery(observation)
 
     def save_auto_rule_draft(self, name, draft):
-        """Append a disabled, independent draft; never update live AutoSwitch state."""
-        from core.rule_book import DraftRuleStore, MAX_RULES, draft_book_view, migrate_legacy, parse_book, to_object
-        from core.paths import data_directory
+        """Append a disabled filename draft; never update live AutoSwitch."""
+        candidate = app_settings.validate_autoswitch(draft)
+        matches = [{"kind": "name", "value": item} for item in candidate["Processes"]]
+        return self._append_auto_rule_draft(name, candidate, matches)
+
+    def save_auto_rule_path_draft(self, name, draft):
+        """Save exact path text as an inactive local draft, without opening any EXE."""
+        from core.rule_preview import Match
+
+        epoch = self._rule_backup_visibility_epoch()
+        if epoch is None:
+            raise ValueError("请在可见的本机窗口另存草稿。")
+        settings = {"TargetPlan", "Restore", "RestorePlan", "CooldownSeconds", "IntervalSeconds"}
+        if type(draft) is not dict or set(draft) != settings | {"Paths", "FileNames"}:
+            raise ValueError("完整路径草稿字段无效。")
+        paths, names = draft["Paths"], draft["FileNames"]
+        if (type(paths) is not list or type(names) is not list
+                or not paths or len(paths) + len(names) > app_settings.MAX_PROCESSES):
+            raise ValueError("请至少填写一个完整路径，应用总数不得超过 64 个。")
+        matches = [{"kind": "path", "value": Match.exact(value).path} for value in paths]
+        matches.extend({"kind": "name", "value": Match.filename(value).name} for value in names)
+        candidate = app_settings.validate_autoswitch({key: draft[key] for key in settings})
+
+        @contextmanager
+        def visible_publication():
+            with self._rule_backup_visibility_guard(epoch) as visible:
+                if not visible:
+                    raise ValueError("窗口状态已变化，未另存草稿。")
+                yield
+
+        saved = self._append_auto_rule_draft(name, candidate, matches, publish_guard=visible_publication)
+        return {**saved, "status": "saved", "activation_available": False}
+
+    def _append_auto_rule_draft(self, name, candidate, matches, *, publish_guard=nullcontext):
+        from core.rule_book import DraftRuleStore, MAX_RULES, draft_book_view, parse_book, to_object
 
         if type(name) is not str:
             raise ValueError("请填写规则草稿名称。")
+        if not matches or not candidate["TargetPlan"]:
+            raise ValueError("另存前请填写应用及目标计划。")
+        if candidate["Restore"] == "plan" and not candidate["RestorePlan"]:
+            raise ValueError("另存前请选择恢复计划。")
         with self._exclusive():
-            store = DraftRuleStore(data_directory() / "auto-rule-drafts.json")
+            store = DraftRuleStore(self._rule_backup_source())
             seen, book = store.read()
             saved = to_object(book)
             if any(row["name"].casefold() == name.strip().casefold() for row in saved["rules"]):
@@ -1450,24 +1486,20 @@ class PlanApi:
                 raise ValueError("规则草稿数量已达上限。")
             order = max((row["order"] for row in saved["rules"]), default=0) + 1
             if order > MAX_RULES:
-                # A legacy sparse rank list can use up the last numeric slot.
-                # Compact it without changing relative priority before appending.
+                # Compact sparse ranks without changing their relative priority.
                 for rank, item in enumerate(saved["rules"], 1):
                     item["order"] = rank
                 order = len(saved["rules"]) + 1
-            candidate = app_settings.validate_autoswitch(draft)
-            if not candidate["Processes"] or not candidate["TargetPlan"]:
-                raise ValueError("另存前请填写应用及目标计划。")
-            if candidate["Restore"] == "plan" and not candidate["RestorePlan"]:
-                raise ValueError("另存前请选择恢复计划。")
-            copy = to_object(migrate_legacy({**candidate, "Enabled": False}, str(uuid.uuid4())))
-            row = {**copy["rules"][0], "order": order, "name": name}
             if not saved["rules"]:
-                saved["interval_seconds"] = copy["interval_seconds"]
-            elif saved["interval_seconds"] != copy["interval_seconds"]:
+                saved["interval_seconds"] = candidate["IntervalSeconds"]
+            elif saved["interval_seconds"] != candidate["IntervalSeconds"]:
                 raise ValueError(f"独立草稿共用 {saved['interval_seconds']} 秒扫描间隔，请在另存前核对。")
-            saved["rules"].append(row)
-            raw, stored = store.save(parse_book(saved), expected=seen)
+            saved["rules"].append({
+                "id": str(uuid.uuid4()), "order": order, "name": name, "enabled": False, "matches": matches,
+                "target": candidate["TargetPlan"], "restore": candidate["Restore"],
+                "restore_plan": candidate["RestorePlan"], "cooldown": candidate["CooldownSeconds"],
+            })
+            raw, stored = store.save(parse_book(saved), expected=seen, publish_guard=publish_guard)
             return draft_book_view(raw, stored)
 
     def behavior(self):

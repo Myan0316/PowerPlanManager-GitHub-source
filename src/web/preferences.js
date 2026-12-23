@@ -7,7 +7,16 @@ const preferences = (() => {
   const dialog = () => el("settings");
   const actions = () => el("settings-actions");
   let tab, data, running = false, dirty = false, trigger, ruleSessionPane, ruleMigrationPane;
+  let rulePathDraftPane, pathDraftDirty = false;
+  function markPathDraft(value) {
+    if (pathDraftDirty === value) return;
+    pathDraftDirty = value;
+    parameters.setRuleDirty(dirty || pathDraftDirty);
+  }
   function disposeRuleViews() {
+    markPathDraft(false);
+    rulePathDraftPane?.dispose();
+    rulePathDraftPane = undefined;
     ruleSessionPane?.dispose();
     ruleSessionPane = undefined;
     ruleMigrationPane?.dispose();
@@ -101,7 +110,7 @@ const preferences = (() => {
   function mark(changed) {
     if (dirty === changed) return;
     dirty = changed;
-    parameters.setRuleDirty(changed);
+    parameters.setRuleDirty(dirty || pathDraftDirty);
   }
 
   async function work(action) {
@@ -133,7 +142,7 @@ const preferences = (() => {
 
   function mayLeave() {
     if (running || pendingAppearance || working) return false;
-    if (dirty && !confirm("自动切换规则尚未保存，放弃这次修改？")) return false;
+    if ((dirty || pathDraftDirty) && !confirm("规则草稿尚未保存，放弃这次修改？")) return false;
     mark(false);
     return true;
   }
@@ -776,7 +785,7 @@ const preferences = (() => {
     root.append(grid, create, advanced, summary);
     if (api.list_auto_rule_drafts && api.save_auto_rule_draft) {
       const library = element("details");
-      let sequence;
+      let sequence, pathDraft;
       library.append(element("summary", "独立规则草稿（不会运行）"),
         element("p", "将当前编辑内容另存为本机草稿，不替换运行中的规则。优先级数字越小越优先；上移或下移会立即保存草稿顺序。"));
       const draftName = field(library, "独立草稿名称", element("input"));
@@ -848,6 +857,7 @@ const preferences = (() => {
       }
       function renderDrafts(book, movedId, direction) {
         sequence?.observeDrafts(book);
+        pathDraft?.observeBook(book);
         simulation.replaceChildren();
         configuration.replaceChildren();
         stagedSnapshot.replaceChildren();
@@ -858,7 +868,9 @@ const preferences = (() => {
         drafts.replaceChildren(...book.rules.map((rule, index) => {
           const targetName = plans.find(plan => plan.id === rule.target)?.name || "目标待核对";
           const item = element("li", "优先级 " + rule.order + " · " + rule.name + " · " + targetName + " · " + rule.matches.length + " 个匹配项");
-          const load = button("载入编辑", () => {
+          const hasPath = rule.matches.some(m => m.kind === "path");
+          const load = button(hasPath ? "载入路径副本" : "载入编辑", () => {
+            if (hasPath) return pathDraft?.load(rule, book);
             if (importedDraft) return note("请先另存或放弃已载入的备份草稿。当前编辑未改变。");
             if (dirty && !confirm("用这份草稿替换尚未保存的编辑内容？当前运行的规则不会改变。")) return;
             enabled.checked = false;
@@ -871,10 +883,10 @@ const preferences = (() => {
             updateNames(rule.matches.map(m => m.value));
             note("已载入为未启用的编辑草稿，当前规则未改变。");
           });
-          load.setAttribute("aria-label", "载入编辑 " + rule.name);
-          if (rule.matches.some(m => m.kind !== "name")) {
-            load.disabled = true;
-            item.append(element("span", " · 含完整路径，当前编辑器不支持，未改写。"));
+          load.setAttribute("aria-label", (hasPath ? "载入路径副本 " : "载入编辑 ") + rule.name);
+          if (hasPath) {
+            load.disabled = !pathDraft;
+            item.append(element("span", " · 含完整路径，当前版本不能启用。"));
           }
           item.append(load);
           if (api.move_auto_rule_draft && book.revision) {
@@ -955,6 +967,11 @@ const preferences = (() => {
         renderDrafts(book);
         return book.rules.length ? "" : "尚无独立规则草稿。";
       })), drafts);
+      if (typeof api.save_auto_rule_path_draft === "function") {
+        pathDraft = rulePathDraftPane = appendRulePathDraft(library, api, {
+          button, work, renderDrafts, markDirty: markPathDraft,
+        });
+      }
       if (api.preview_rule_draft_backup && api.export_rule_draft_backup) {
         const backup = element("details");
         backup.id = "rule-draft-backup";
@@ -1183,7 +1200,7 @@ const preferences = (() => {
           item.append(element("p", "目标：" + targetName + targetId + "；恢复：" + restoreName + restoreId +
             "；冷却 " + row.cooldown + " 秒。"));
           if (row.matches?.length) item.append(element("p", "匹配：" +
-            row.matches.map(match => (match.kind === "path" ? "完整路径 " : "文件名 ") + match.value).join("、")));
+            row.matches.map(match => match.kind === "path" ? "完整路径（在路径草稿中查看）" : "文件名 " + match.value).join("、")));
           for (const finding of row.findings || []) {
             item.append(element("p", findings[finding] || "此规则存在待核对项目。"));
           }

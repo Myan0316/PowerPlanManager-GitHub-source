@@ -2004,6 +2004,71 @@ function geometry(scale) {
     assert.equal(calls.length,15);
     assert.deepEqual(after,{writes:before.writes,scans:before.scans,enabled:before.enabled,drafts:before.drafts,plan:before.plan});
     report.checks.push("read-only rule sequence handles conditional foreground/supply, true exits and persistent takeover, rejects incomplete evidence, and retains two-argument legacy compatibility");
+    const savedPaths = dialog.getByRole("button",{name:"查看已存草稿",exact:true});
+    await savedPaths.click();
+    const copyPath = dialog.getByRole("button",{name:"载入路径副本 仅路径匹配",exact:true});
+    await copyPath.waitFor();
+    assert.equal(await copyPath.isDisabled(),true);
+    await seq.locator("#settings-close").click();
+    await seq.evaluate(() => {
+      fixture.pathSaves = [];
+      api.save_auto_rule_path_draft = async (name, draft) => {
+        fixture.pathSaves.push([name,draft]);
+        const rules = fixture.ruleDrafts;
+        rules.push({...rules.at(-1),name,id:fixture.plans[0].id,order:rules.length+1,
+          target:draft.TargetPlan,matches:draft.Paths.map(value=>({kind:"path",value}))});
+        fixture.draftRevision++;
+        return {...await api.list_auto_rule_drafts(),status:"saved",activation_available:false};
+      };
+    });
+    await openRule();
+    await savedPaths.click();
+    await copyPath.click();
+    const pathEditor = dialog.locator("#rule-path-draft");
+    const pathInput = pathEditor.getByRole("textbox",{name:"完整 EXE 路径（每行一个）",exact:true});
+    const savePath = pathEditor.getByRole("button",{name:"另存为完整路径草稿",exact:true});
+    assert.equal(await pathInput.inputValue(),"C:\\分类\\机密\\private.exe");
+    assert.equal(await seq.evaluate(()=>fixture.mark),true);
+    assert.equal(await seq.locator("#rule-target-plan").inputValue(),"");
+    await pathInput.fill("private.exe");
+    await savePath.click();
+    await dialog.getByText(/请填写本机 EXE 完整路径/).waitFor();
+    assert.deepEqual(await seq.evaluate(()=>fixture.pathSaves),[]);
+    await pathInput.fill("C:\\Games\\Other\\private.exe");
+    await savePath.click();
+    await dialog.getByText(/已另存为停用的完整路径草稿/).waitFor();
+    assert.equal(await seq.evaluate(()=>fixture.mark),false);
+    const [sent] = await seq.evaluate(()=>fixture.pathSaves);
+    assert.deepEqual(sent,["仅路径匹配 副本",{Paths:["C:\\Games\\Other\\private.exe"],FileNames:[],
+      TargetPlan:IDs.c,Restore:"previous",RestorePlan:null,CooldownSeconds:8,IntervalSeconds:4}]);
+    const pathAfter = await testState();
+    assert.deepEqual(pathAfter.drafts.slice(0,-1),before.drafts);
+    assert.deepEqual(pathAfter.scans,before.scans);
+    assert.deepEqual(pathAfter.writes,before.writes);
+    assert.equal(pathAfter.enabled,before.enabled);
+    assert.equal(pathAfter.plan,before.plan);
+    await copyPath.click();
+    await pathInput.fill("C:\\Games\\Late\\private.exe");
+    await seq.evaluate(() => {
+      api.save_auto_rule_path_draft = () => new Promise(resolve => {
+        fixture.latePathSave = async () => resolve({
+          ...await api.list_auto_rule_drafts(),status:"saved",activation_available:false,
+        });
+      });
+    });
+    await savePath.click();
+    await seq.waitForFunction(()=>typeof fixture.latePathSave==="function");
+    await seq.evaluate(async () => {
+      for (const visible of [false,true]) {
+        window.desktopVisible = visible;
+        window.dispatchEvent(new Event("ppm-desktop-visibility"));
+      }
+      await fixture.latePathSave();
+    });
+    await dialog.getByText(/请先查看已存草稿，不要直接重试/).waitFor();
+    assert.equal(await pathInput.inputValue(),"C:\\Games\\Late\\private.exe");
+    assert.equal(await seq.evaluate(()=>fixture.mark),true);
+    report.checks.push("local full-path draft copy retains path semantics and explicit disabled save without touching the live filename rule");
     await seq.close();
 
     // The shipped bridge can truthfully be present without an admitted runtime.

@@ -152,6 +152,49 @@ class PlanApiTests(unittest.TestCase):
             activate.assert_not_called()
             save.assert_not_called()
 
+    def test_local_path_draft_preserves_exact_kind_and_never_enters_runtime(self):
+        path = r"C:\Local\PrivateGames\GAME.exe"
+        draft = {"Paths": [path], "FileNames": [], "TargetPlan": es.PLAN_B,
+                 "Restore": "previous", "RestorePlan": None, "CooldownSeconds": 8, "IntervalSeconds": 4}
+        legacy = self.api.save_auto_rule_draft("文件名规则", {"Enabled": False, "Processes": ["game.exe"],
+                                                        "TargetPlan": es.PLAN_B})
+        live_before = self.api._settings["AutoSwitch"].copy()
+        store = self.api._rule_backup_source()
+        with patch.object(api_module.power_plans, "activate") as activate, \
+                patch.object(api_module.processes, "process_names") as scan, \
+                patch.object(api_module.app_settings, "save_settings") as save:
+            saved = self.api.save_auto_rule_path_draft("仅本地路径", draft)
+            self.assertEqual(saved["status"], "saved")
+            self.assertIs(saved["activation_available"], False)
+            self.assertEqual(saved["rules"][0], legacy["rules"][0])
+            self.assertEqual(saved["rules"][1]["matches"], [{"kind": "path", "value": path.lower()}])
+            self.assertIs(saved["rules"][1]["enabled"], False)
+            raw = store.read_bytes()
+            for invalid in ({**draft, "Paths": ["game.exe"]},
+                            {**draft, "Paths": [path, path.lower()]}, {**draft, "Enabled": True}):
+                with self.assertRaises(ValueError):
+                    self.api.save_auto_rule_path_draft("无效", invalid)
+                self.assertEqual(store.read_bytes(), raw)
+            flush = os.fsync
+
+            def hide_and_show(fd):
+                flush(fd)
+                self.api._display_changed(False)
+                self.api._display_changed(True)
+
+            with patch("core.rule_book.os.fsync", side_effect=hide_and_show):
+                with self.assertRaisesRegex(ValueError, "窗口状态已变化"):
+                    self.api.save_auto_rule_path_draft("迟到", draft)
+            self.assertEqual(store.read_bytes(), raw)
+            self.api._display_changed(False)
+            with self.assertRaisesRegex(ValueError, "可见"):
+                self.api.save_auto_rule_path_draft("隐藏", draft)
+            self.assertEqual(store.read_bytes(), raw)
+            self.assertEqual(self.api._settings["AutoSwitch"], live_before)
+            activate.assert_not_called()
+            scan.assert_not_called()
+            save.assert_not_called()
+
     def test_move_rule_priority_keeps_disabled_contents_and_rejects_stale_or_invalid_moves(self):
         game = {"Enabled": True, "Processes": ["game.exe"], "TargetPlan": es.PLAN_B,
                 "Restore": "plan", "RestorePlan": es.PLAN_C, "CooldownSeconds": 13}

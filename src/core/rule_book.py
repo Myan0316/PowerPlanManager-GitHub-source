@@ -285,7 +285,7 @@ class DraftRuleStore:
                 _claim_lock(handle)
                 yield
 
-    def save(self, book, *, expected):
+    def save(self, book, *, expected, publish_guard=nullcontext):
         book = parse_book(to_object(book))
         if any(rule.enabled for rule in book.rules):
             raise ValueError("只能保存停用的独立规则草稿。")
@@ -299,7 +299,7 @@ class DraftRuleStore:
                 raise ValueError("规则草稿已被修改，请重新读取后再保存。")
             if current == value:
                 return current, book
-            _write_reviewed_value(self.path, value, expected)
+            _write_reviewed_value(self.path, value, expected, publish_guard=publish_guard)
             return value, book
 
     def append_migration(self, rule, interval, *, expected, original_id, recheck, publish_guard):
