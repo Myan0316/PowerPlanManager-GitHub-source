@@ -60,8 +60,7 @@ function mockDesktop() {
     const web = path.resolve(__dirname, "../../src/web");
     await page.addInitScript(mockDesktop);
     await page.goto(pathToFileURL(path.join(web, "index.html")).href);
-    if (!await page.evaluate(() => typeof appendPersonalDraftPreview === "function"))
-      await page.addScriptTag({path: path.join(web, "personal-draft.js")});
+    assert.equal(await page.evaluate(() => typeof appendPersonalDraftPreview), "function", "shipped index must load draft export");
     const draftButton = page.getByRole("button", {name: "辅助定制", exact: true});
     const dialog = page.locator("#panel");
     const output = dialog.locator(".draft-assistant-result");
