@@ -233,6 +233,28 @@ class ManualAffinityLocalFlowTests(unittest.TestCase):
         self.assertEqual(self.native._set_mask.call_args_list, [call(1001, self.subset), call(1001, self.original)])
         self.native.close.assert_called_once_with(1001)
 
+    def test_preset_topology_rechecked_before_opening_writer(self):
+        from core import cpu_topology
+        from core.scheduling_presets import topology_key
+
+        numbers = [0, 2, 63]
+        self.topology = cpu_topology._response(groups=[{"group_id": 0, "logical_processor_count": 3,
+                                                        "processor_numbers": numbers}],
+                                              cores=[{"smt": False, "efficiency_class": 0}])
+        verified = topology_key(self.topology)[0]
+        arguments = {"restore": False, "original": numbers, "selected": [0, 63],
+                     "scope": self.scope, "allowed": self.allowed}
+        self.topology["cores"][0]["efficiency_class"] = 1
+        stale = self.inspect.change_affinity(self.view, 0, expected_topology=verified, **arguments)
+        self.assertEqual(stale, {"status": "unavailable"})
+        self.native.open.assert_not_called()
+        self.native.ask_affinity.assert_not_called()
+        self.native._set_mask.assert_not_called()
+        loaded = self.inspect.change_affinity(self.view, 0, expected_topology=topology_key(self.topology)[0],
+                                               **arguments)
+        self.assertEqual(loaded, {"status": "applied"})
+        self.native._set_mask.assert_called_once_with(1001, self.subset)
+
     def test_invalid_or_stale_selection_and_identity_during_confirm_never_write(self):
         for value in ((), (0, 2, 63), (0, 1), (True,), (63, 63)):
             self.assertEqual(self.act(value), {"status": "unavailable"})

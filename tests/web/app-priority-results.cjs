@@ -201,6 +201,78 @@ function fixture(affinityEnabled) {
       ["hard-mask","view3",1], ["hard-mask","view3",1], ["hard-mask","view4",0], ["priority","view5",0],
     ]);
     assert.equal(await page.evaluate(() => priorityResultsAudit.operations.some(([action]) => action !== "appearance")), false);
+    // A preset changes only the owned local collection; applying or restoring
+    // a process must still be a separate, admitted native action.
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({state:"hidden"});
+    await page.evaluate(() => {
+      const api = window.pywebview.api, audit = priorityResultsAudit;
+      audit.presetActions = [];
+      let preset, revision = "empty";
+      audit.externalPresetUpdate = (name, next) => { preset = {...preset, name}; revision = next; };
+      const snapshot = "2".repeat(64);
+      api.cpu_scheduling_preset_target_locally = async (view, index) => {
+        audit.presetActions.push(["target", view, index]);
+        return {status:"available", app:"same.exe", allowed:[0, 63], priority:"normal", snapshot};
+      };
+      api.list_cpu_scheduling_presets_locally = async () =>
+        ({status:"ready", revision, items:preset ? [preset] : []});
+      api.save_cpu_scheduling_preset_locally = async (view, index, seen, value) => {
+        audit.presetActions.push(["save", view, index, seen, value]);
+        if (seen !== revision) return {status:"changed"};
+        preset = {id:"a".repeat(32), app:"same.exe", name:value.name, kind:value.kind, processors:value.processors};
+        revision = "1".repeat(64);
+        return {status:"saved", revision};
+      };
+      api.remove_cpu_scheduling_preset_locally = async () => { throw Error("unexpected preset deletion"); };
+      api.review_cpu_scheduling_preset_locally = async (view, index, id, seen) => {
+        audit.presetActions.push(["review", view, index, id, seen]);
+        return {status:"reviewed", preset, allowed:[0, 63], selection:"manual_only"};
+      };
+    });
+    await open();
+    await dialog.locator("#priority-app").selectOption("1");
+    const library = dialog.locator("#cpu-scheduling-presets");
+    await library.getByText("CPU 调度预设（仅本机）", {exact:true}).click();
+    await library.getByRole("button", {name:"查看已存预设"}).click();
+    await library.getByRole("button", {name:"为所选应用新建预设"}).click();
+    await library.getByLabel("预设名称").fill("后台编译");
+    await library.getByRole("checkbox", {name:"63",exact:true}).check();
+    await library.getByRole("button", {name:"保存 CPU 调度预设"}).click();
+    await library.getByRole("button", {name:"核对并载入选择 后台编译"}).click();
+    await library.getByText(/已核对当前窗口与 CPU 拓扑：逻辑处理器 63/).waitFor();
+    assert.deepEqual(await page.evaluate(() => priorityResultsAudit.presetActions), [
+      ["target","view6",1], ["save","view6",1,"empty",
+        {id:null,name:"后台编译",kind:"affinity",processors:[63],snapshot:"2".repeat(64)}],
+      ["review","view6",1,"a".repeat(32),"1".repeat(64)],
+    ]);
+    // An explicit list refresh must not upgrade a stale editor's write
+    // revision, even when the same preset ID and process are still present.
+    const nameField = library.getByLabel("预设名称");
+    const savePreset = library.getByRole("button", {name:"保存 CPU 调度预设"});
+    await library.getByRole("button", {name:"编辑预设 后台编译"}).click();
+    await nameField.fill("本机未保存的修改");
+    await page.evaluate(() => priorityResultsAudit.externalPresetUpdate("另一个窗口的修改", "2".repeat(64)));
+    await library.getByRole("button", {name:"查看已存预设"}).click();
+    await library.locator("#cpu-scheduling-preset-status").getByText(/本次输入已保留，不能保存/).waitFor();
+    assert.equal(await nameField.inputValue(), "本机未保存的修改");
+    assert.equal(await savePreset.isDisabled(), true);
+    assert.equal(await page.evaluate(() => priorityResultsAudit.presetActions.filter(a => a[0] === "save").length), 1);
+
+    // A change not yet seen by explicit refresh is rejected by the writer,
+    // because reopening the new row bound revision 2, not later revision 3.
+    await library.getByRole("button", {name:"编辑预设 另一个窗口的修改"}).click();
+    await nameField.fill("第二次本机修改");
+    await page.evaluate(() => priorityResultsAudit.externalPresetUpdate("第三次独立保存", "3".repeat(64)));
+    await savePreset.click();
+    await library.locator("#cpu-scheduling-preset-status").getByText(/列表已变更/).waitFor();
+    assert.equal(await nameField.inputValue(), "第二次本机修改");
+    assert.equal(await savePreset.isDisabled(), true);
+    assert.deepEqual(await page.evaluate(() => priorityResultsAudit.presetActions.at(-1)), [
+      "save","view6",1,"2".repeat(64),
+      {id:"a".repeat(32),name:"第二次本机修改",kind:"affinity",processors:[63],snapshot:"2".repeat(64)},
+    ]);
+    assert.equal(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth), true);
     assert.deepEqual(errors, []);
     await page.close();
     const enabled = await browser.newPage({viewport:{width:364,height:490}});
@@ -253,6 +325,37 @@ function fixture(affinityEnabled) {
     await local.getByText("已读回确认恢复原默认 CPU Set。").waitFor();
     assert.deepEqual((await enabled.evaluate(() => priorityResultsAudit.calls)).slice(-3), [
       ["prepare-sets","view2",1], ["apply-sets","view2",1,witness,[63]], ["restore-sets","view2",1],
+    ]);
+    // The manual writer receives the preset proof only on a separate click.
+    // Loading and editing alone must not run any native operation.
+    await enabled.keyboard.press("Escape");
+    await local.waitFor({state:"hidden"});
+    await enabled.evaluate(() => {
+      const api = window.pywebview.api;
+      const preset = {id:"a".repeat(32), app:"same.exe", name:"后台编译", kind:"affinity", processors:[63]};
+      api.cpu_scheduling_preset_target_locally = async () => ({status:"unavailable"});
+      api.list_cpu_scheduling_presets_locally = async () => ({status:"ready", revision:"1".repeat(64), items:[preset]});
+      api.save_cpu_scheduling_preset_locally = api.remove_cpu_scheduling_preset_locally =
+        async () => { throw Error("unexpected preset file write"); };
+      api.review_cpu_scheduling_preset_locally = async () =>
+        ({status:"reviewed", preset, allowed:[0, 7, 63], selection:"manual_only"});
+    });
+    await enabled.getByRole("button", {name:"读取应用进程信息"}).click();
+    await local.locator("#priority-app").selectOption("0");
+    const presets = local.locator("#cpu-scheduling-presets");
+    await presets.getByText("CPU 调度预设（仅本机）", {exact:true}).click();
+    await presets.getByRole("button", {name:"查看已存预设"}).click();
+    await presets.getByRole("button", {name:"核对并载入选择 后台编译"}).click();
+    await local.getByText(/已载入预设的逻辑处理器/).waitFor();
+    assert.equal(await local.getByRole("checkbox", {name:"逻辑处理器 63"}).isChecked(), true);
+    assert.equal(await local.getByRole("checkbox", {name:"逻辑处理器 0"}).isChecked(), false);
+    await local.getByRole("checkbox", {name:"逻辑处理器 7"}).check();
+    assert.equal(await enabled.evaluate(() => priorityResultsAudit.calls.length), 6);
+    await apply.click();
+    await finish(6, {status:"cancelled"});
+    await local.getByText(/已取消，没有执行这次调整/).waitFor();
+    assert.deepEqual(await enabled.evaluate(() => priorityResultsAudit.calls.at(-1)), [
+      "restrict","view3",0,[0,7,63],[7,63],{id:"a".repeat(32),revision:"1".repeat(64)},
     ]);
     assert.deepEqual(errors, []);
     await enabled.close();

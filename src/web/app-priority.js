@@ -79,7 +79,7 @@
   affinityStatus.setAttribute("aria-live", "polite");
   affinity.append(affinityTitle, affinityHelp, affinityChoices, restrict, restoreAffinity, affinityStatus);
   manual.after(affinity);
-  let affinityCapability = "read_only", originalNumbers, affinityInputs = [];
+  let affinityCapability = "read_only", originalNumbers, affinityInputs = [], affinityPresetProof;
   let setsCapability = "read_only";
   const setsEditor = window.createLocalCpuSetsEditor?.(affinity, manualButton, updateManual,
                                                      loadCpuSets, runManual);
@@ -163,6 +163,7 @@
   }
 
   function showAffinityChoices(numbers) {
+    affinityPresetProof = undefined;
     originalNumbers = numbers;
     const legend = document.createElement("legend");
     legend.textContent = "当前允许的组 0 逻辑处理器";
@@ -251,7 +252,8 @@
     const view = currentView, index = Number(list.value), request = generation;
     const binding = adjustment ??= {view, index, kind, applied:false, ended:false,
       original:hard ? [...originalNumbers] : undefined,
-      selected:hard ? selectedAffinityNumbers() : undefined, ...chosen};
+      selected:hard ? selectedAffinityNumbers() : undefined,
+      preset:hard ? affinityPresetProof : undefined, ...chosen};
     if (binding.view !== view || binding.index !== index || binding.kind !== kind) return;
     const feedback = soft ? setsEditor.status : hard ? affinityStatus : manualStatus;
     const value = soft ? setsResult : hard ? affinityResult : priorityResult;
@@ -267,7 +269,7 @@
         : hard ? (restoring ? "restore_app_hard_affinity_locally" : "restrict_app_hard_affinity_locally")
         : (restoring ? "restore_app_priority_locally" : "lower_app_priority_locally");
       const options = restoring ? [] : soft ? [binding.signature, binding.selected]
-        : hard ? [binding.original, binding.selected] : [];
+        : hard ? [binding.original, binding.selected, ...(binding.preset ? [binding.preset] : [])] : [];
       const reply = await bridge()[method](view, index, ...options);
       if (manualHazards.has(reply?.status) || !messages.has(reply?.status)) { fenceManual(); return; }
       if (!current()) return;
@@ -523,13 +525,33 @@
   readAffinity.addEventListener("click", () => readSelected("read_app_hard_affinity", affinityResult, "正在读取硬亲和性…",
     "硬亲和性未能核对。窗口可能已关闭、受保护或权限不足，也可能是 CPU 拓扑已变化。可重新扫描后再读。", describeAffinity));
 
-  reload.addEventListener("click", refresh);
+  const schedulingPresets = window.attachSchedulingPresets?.({
+    dialog: panel, anchor: panel.querySelector("form[method=dialog]"), api: bridge, visible: local,
+    selection: () => !blocked && !manualPending && !readPending && currentView && list.value !== "" &&
+      !list.selectedOptions[0]?.disabled ? {view: currentView, index: Number(list.value), generation} : null,
+    focusPriority: () => { if (lower.hidden || lower.disabled) return false; lower.focus(); return true; },
+    loadAffinityChoice: (allowed, subset, proof) => {
+      if (!affinityAvailable() || blocked || manualBlocked || manualPending || readPending || adjustment ||
+          !local() || !currentView || list.value === "" || list.selectedOptions[0]?.disabled ||
+          subset.length >= allowed.length || subset.some(n => !allowed.includes(n))) return false;
+      showAffinityChoices(allowed);
+      affinityPresetProof = proof;
+      for (const {box} of affinityInputs) box.checked = subset.includes(Number(box.value));
+      affinityStatus.textContent = "已载入预设的逻辑处理器，可编辑。应用仍需单独点击并在本机确认。";
+      updateManual();
+      restrict.focus();
+      return true;
+    },
+  });
+  list.addEventListener("change", () => schedulingPresets?.invalidate());
+  reload.addEventListener("click", () => { schedulingPresets?.invalidate(); refresh(); });
   function open(fromMenu) {
     if (!locallyVisible() || panel.open) return;
     if (fromMenu ? !menu.open : document.querySelector("dialog[open]")) return;
     returnFocus = fromMenu ? el("more-tools") : processButton;
     if (fromMenu) menu.close();
     panel.showModal();
+    schedulingPresets?.refreshCapability();
     el("app-priority-title").focus();
     refresh();
   }

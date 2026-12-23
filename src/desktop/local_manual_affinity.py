@@ -76,7 +76,7 @@ class _HeldAffinity(manual._HeldWriter):
         return self._handle is not None and self.native._set_mask(self._handle, snapshot[0]) == 1
 
 
-def _open_one(native, held_read, row, identity, original, chosen, allowed):
+def _open_one(native, held_read, row, identity, original, chosen, allowed, *, expected_topology=None):
     if (type(identity) is not ProcessIdentity or not manual._owned(held_read)
             or type(row) is not tuple or len(row) != 5 or row[2] != identity.pid
             or not 0 < chosen < original or chosen & ~original
@@ -89,6 +89,13 @@ def _open_one(native, held_read, row, identity, original, chosen, allowed):
             or (snapshot := native.snapshot(held_read)) is None or snapshot[0] != original
             or allowed() is not True):
         return None
+    if expected_topology is not None:
+        from core.scheduling_presets import topology_key
+
+        # A saved preset does not grant permission. Check its topology against
+        # the exact fresh snapshot this native writer will carry to confirmation.
+        if topology_key(snapshot[2])[0] != expected_topology:
+            return None
     handle = native.open(manual._WRITE_ACCESS, False, identity.pid)
     if not manual._owned(handle) or handle == held_read:
         return None
@@ -106,7 +113,7 @@ def _open_one(native, held_read, row, identity, original, chosen, allowed):
     return None
 
 
-def _prepare_native_round(held_read, row, identity, original, chosen, allowed):
+def _prepare_native_round(held_read, row, identity, original, chosen, allowed, *, expected_topology=None):
     if (not _ENABLE_MANUAL_AFFINITY or manual._NATIVE_CLEANUP_UNCONFIRMED.is_set()
             or not manual._NATIVE_ROUND.acquire(blocking=False)):
         return None
@@ -114,7 +121,8 @@ def _prepare_native_round(held_read, row, identity, original, chosen, allowed):
     try:
         if manual._NATIVE_CLEANUP_UNCONFIRMED.is_set():
             return None
-        port = _open_one(_Native(), held_read, row, identity, original, chosen, allowed)
+        port = _open_one(_Native(), held_read, row, identity, original, chosen, allowed,
+                         expected_topology=expected_topology)
         if port is None:
             return None
         port._release_slot = manual._NATIVE_ROUND.release

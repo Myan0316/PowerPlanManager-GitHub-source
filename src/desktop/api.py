@@ -393,11 +393,23 @@ class PlanApi:
         result = self._priority_inspector.observe_hard_affinity(view, index, scope=epoch, allowed=allowed)
         return result if allowed() else {"status": "unavailable"}
 
-    def restrict_app_hard_affinity_locally(self, view, index, original, selected):
+    def restrict_app_hard_affinity_locally(self, view, index, original, selected, preset=None):
         """One narrowly scoped, native-confirmed process-mask restriction."""
         epoch, allowed = self._priority_view_gate()
+        reviewed = {}
+        if preset is not None:
+            from desktop.local_manual_affinity import _ENABLE_MANUAL_AFFINITY
+            from desktop.local_scheduling_presets import SchedulingPresets
+
+            if not _ENABLE_MANUAL_AFFINITY:
+                return {"status": "read_only"}
+            try:
+                topology = SchedulingPresets(self).affinity_source(view, index, original, selected, preset)
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+                return {"status": "changed_or_unavailable"}
+            reviewed = {"expected_topology": topology}
         return self._priority_inspector.change_affinity(
-            view, index, restore=False, original=original, selected=selected, scope=epoch, allowed=allowed)
+            view, index, restore=False, original=original, selected=selected, scope=epoch, allowed=allowed, **reviewed)
 
     def restore_app_hard_affinity_locally(self, view, index):
         epoch, allowed = self._priority_view_gate()
@@ -428,6 +440,26 @@ class PlanApi:
         """Release either local process adjustment, without restoring or writing."""
         epoch, _ = self._priority_view_gate()
         return self._priority_inspector.abandon_manual(view, index, scope=epoch)
+
+    def cpu_scheduling_preset_target_locally(self, view, index):
+        from desktop.local_scheduling_presets import call
+        return call(self, "target", view, index)
+
+    def list_cpu_scheduling_presets_locally(self):
+        from desktop.local_scheduling_presets import call
+        return call(self, "list")
+
+    def review_cpu_scheduling_preset_locally(self, view, index, key, revision):
+        from desktop.local_scheduling_presets import call
+        return call(self, "review", view, index, key, revision)
+
+    def save_cpu_scheduling_preset_locally(self, view, index, revision, request):
+        from desktop.local_scheduling_presets import call
+        return call(self, "save", view, index, revision, request)
+
+    def remove_cpu_scheduling_preset_locally(self, key, revision):
+        from desktop.local_scheduling_presets import call
+        return call(self, "remove", key, revision)
 
     def review_plan_locally(self, plan_id):
         from core.read_queries import ReadOnlyQueries

@@ -185,7 +185,8 @@ class DraftScratchCleanupUnconfirmed(OSError):
     """Scratch ownership or cleanup could not be confirmed."""
 
 
-def _write_reviewed_value(path, value, expected, *, publish_guard=nullcontext, recheck=None, stale_error=None):
+def _write_reviewed_value(path, value, expected, *, publish_guard=nullcontext, recheck=None,
+                          stale_error=None, read_current=None):
     tmp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
     parent_id = path.parent.stat(follow_symlinks=False)
     if (not stat.S_ISDIR(parent_id.st_mode) or parent_id.st_ino == 0
@@ -213,7 +214,7 @@ def _write_reviewed_value(path, value, expected, *, publish_guard=nullcontext, r
             os.fsync(stream.fileno())
         if recheck is not None:
             recheck()
-        if _read(path)[0] != expected:
+        if (_read(path)[0] if read_current is None else read_current()) != expected:
             raise (stale_error or ValueError("规则草稿已被修改，请重新读取后再保存。"))
         with publish_guard():
             if not same_scratch():

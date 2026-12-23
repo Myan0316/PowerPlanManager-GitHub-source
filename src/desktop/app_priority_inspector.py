@@ -239,7 +239,8 @@ class PriorityInspector:
         return self._change_manual(view, index, restore, scope, allowed, "priority", None,
                                    manual._prepare_native_round)
 
-    def change_affinity(self, view, index, *, restore, original=None, selected=None, scope=None, allowed=lambda: True):
+    def change_affinity(self, view, index, *, restore, original=None, selected=None, expected_topology=None,
+                        scope=None, allowed=lambda: True):
         """Consume coordinates, not a PID, raw handle, or caller-issued mask."""
         from desktop import local_manual_affinity as affinity
 
@@ -251,10 +252,13 @@ class PriorityInspector:
                 return dict(_UNKNOWN)
             if before == after or after & ~before:
                 return dict(_UNKNOWN)
-            request = before, after
+            request = before, after, expected_topology
 
         def prepare(handle, row, identity, gate):
-            return affinity._prepare_native_round(handle, row, identity, *request, gate)
+            if expected_topology is None:
+                return affinity._prepare_native_round(handle, row, identity, *request[:2], gate)
+            return affinity._prepare_native_round(handle, row, identity, *request[:2], gate,
+                                                  expected_topology=expected_topology)
 
         return self._change_manual(view, index, restore, scope, allowed, "affinity", request, prepare)
 
@@ -374,7 +378,30 @@ class PriorityInspector:
         return self._observe(view, index, lambda _api, handle: observe_hard_affinity(handle),
                              scope=scope, allowed=allowed)
 
-    def _observe(self, view, index, read, *, scope=None, allowed=lambda: True):
+    def observe_scheduling_preset_target(self, view, index, *, scope, allowed):
+        """Bind one read-only local preset to the native selected-window snapshot."""
+        from core.cpu_topology import get_cpu_topology
+        from core.process_hard_affinity import observe_hard_affinity
+        from core.scheduling_presets import topology_key
+
+        def snapshot(api, handle):
+            first = get_cpu_topology()
+            if first.get("status") != "available" or len(first["groups"]) != 1:
+                return dict(_UNKNOWN)
+            mask = observe_hard_affinity(handle)
+            priority = _PRIORITIES.get(api.priority(handle))
+            fresh = get_cpu_topology()
+            if first != fresh or mask.get("status") != "available":
+                return dict(_UNKNOWN)
+            topology, active = topology_key(fresh)
+            numbers = mask["allowed_logical_processors"]
+            if not numbers or not set(numbers) <= set(active):
+                return dict(_UNKNOWN)
+            return {"status": "available", "topology": topology, "allowed": numbers, "priority": priority}
+
+        return self._observe(view, index, snapshot, scope=scope, allowed=allowed, include_app=True)
+
+    def _observe(self, view, index, read, *, scope=None, allowed=lambda: True, include_app=False):
         with self._lock:
             if self._cleanup_unknown:
                 return self._unavailable()
@@ -402,7 +429,11 @@ class PriorityInspector:
                 self._clear()
                 return self._unavailable()
             if result is not None:
-                return result if allowed() else self._unavailable()
+                if not allowed():
+                    return self._unavailable()
+                if include_app and result.get("status") == "available":
+                    return {**result, "app": row[3]}
+                return result
             self._rows[index] = (api, None, row, None)
             self._release(api, handle)
             if self._cleanup_unknown:
