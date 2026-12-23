@@ -7,6 +7,66 @@ permissions:
   contents: read
   actions: read
 jobs:
+  system-volume-path-observation:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Observe the synthetic host app-data path on its system volume
+        timeout-minutes: 2
+        shell: pwsh
+        working-directory: tests/python
+        env:
+          PPM_CI_RULE_SYSTEM_PATH_READ: '1'
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') {
+            throw 'System-volume path observation requires a GitHub-hosted Windows x64 runner; not verified.'
+          }
+          $verify = @'
+          import contextlib
+          import io
+          import sys
+          import unittest
+
+          name = 'test_rule_profile_win_system_path.WindowsSystemProfilePathTests.test_reads_only_the_real_synthetic_hosts_app_directory'
+          marker = 'PPM_NATIVE_RULE_SYSTEM_PATH_PASS'
+          wanted = {f'{marker} scope=synthetic_host status={status} writes=none\n'
+                    for status in ('observed_directory', 'parent_only')}
+          loader = unittest.TestLoader()
+          prepare_out, prepare_errors = io.StringIO(), io.StringIO()
+          try:
+              with contextlib.redirect_stdout(prepare_out), contextlib.redirect_stderr(prepare_errors):
+                  suite = loader.loadTestsFromName(name)
+                  tests = list(suite)
+                  exact = len(tests) == 1 and isinstance(tests[0], unittest.TestCase) and tests[0].id() == name
+          except (Exception, SystemExit):
+              raise SystemExit('The exact native system-volume path test could not be loaded cleanly; not verified.') from None
+          if loader.errors or prepare_out.getvalue() or prepare_errors.getvalue() or not exact:
+              raise SystemExit('The exact native system-volume path test could not be loaded cleanly; not verified.')
+          observed, test_errors, diagnostics = io.StringIO(), io.StringIO(), io.StringIO()
+          runner = unittest.TextTestRunner(stream=diagnostics, verbosity=2)
+          try:
+              with contextlib.redirect_stdout(observed), contextlib.redirect_stderr(test_errors):
+                  result = runner.run(suite)
+          except (Exception, SystemExit):
+              raise SystemExit('The native system-volume path test could not finish; not verified.') from None
+          # Preserve real unittest diagnostics, but do not forward a trace or
+          # description containing a string that could masquerade as evidence.
+          if marker in diagnostics.getvalue():
+              raise SystemExit('The native test diagnostics contained evidence-like output; not verified.')
+          sys.stderr.write(diagnostics.getvalue())
+          if result.testsRun != 1 or result.skipped or result.expectedFailures or not result.wasSuccessful():
+              raise SystemExit('The native system-volume path observation did not pass; not verified.')
+          if observed.getvalue() not in wanted or test_errors.getvalue():
+              raise SystemExit('The native test did not emit a single exact expected evidence line; not verified.')
+          sys.stdout.write(observed.getvalue())
+          '@
+          python -B -X utf8 -c $verify
+          exit $LASTEXITCODE
   local-system-child-relative-read:
     runs-on: windows-latest
     timeout-minutes: 5
