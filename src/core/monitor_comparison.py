@@ -49,6 +49,22 @@ def _time(value):
     return type(value) is int and 0 <= value < 2**63
 
 
+def _sample_supply(rows, at):
+    if type(rows) is not list or len(rows) > _MAX_ROWS:
+        return None
+    supply = [row for row in rows if type(row) is dict and row.get("target") == "system.power"
+              and row.get("metric") == "power_source"]
+    if len(supply) != 1:
+        return None
+    row = supply[0]
+    if (row.get("status") != "available" or row.get("source") != "windows.power_status"
+            or "unit" not in row or row["unit"] is not None
+            or not _time(row.get("observed_at_ms")) or row["observed_at_ms"] != at
+            or row.get("value") not in ("ac", "battery")):
+        return None
+    return row["value"]
+
+
 @dataclass
 class _Window:
     start: int
@@ -99,19 +115,22 @@ class MonitorComparison:
         self._now = now_ms
         return True
 
-    def begin(self, *, now_ms, context):
-        """Open exactly one window, on explicit local start for each phase."""
+    def begin(self, *, now_ms, context, sample_started_at_ms=None):
+        """Open one explicit window. The receipt clock is not the sample marker."""
         if self._status not in _LIVE or not self._clock(now_ms) or self._status not in _READY:
             return self.report()
+        start = now_ms if sample_started_at_ms is None else sample_started_at_ms
         context = _context(context)
         if context is None:
             self._stop("not_comparable", "plan_or_supply_unverified")
         elif self._before and context[1] != self._before.context[1]:
             self._stop("not_comparable", "supply_changed")
-        elif not _time(now_ms + self._duration):
-            self._stop("not_comparable", "clock_unverified")
+        elif (not _time(start) or not now_ms - MAX_SAMPLE_AGE_MS <= start <= now_ms
+              or (self._before is not None and start < self._before.end)
+              or not _time(start + self._duration)):
+            self._stop("not_comparable", "window_start_unverified")
         else:
-            self._active = _Window(now_ms, now_ms + self._duration, context)
+            self._active = _Window(start, start + self._duration, context)
             self._status = "capturing_after" if self._before else "capturing_before"
         return self.report()
 
@@ -160,6 +179,27 @@ class MonitorComparison:
 
     def observe(self, snapshot, *, now_ms, context):
         """Consume an already-acquired trusted projection, without re-reading."""
+        window = self._active
+        if window is not None and _time(now_ms) and now_ms >= window.end:
+            # The receipt can close a window even if acquisition began just
+            # before the deadline. Its source must still be independently
+            # readable in that same projection; do not close successfully
+            # based only on the separately paired plan/supply context.
+            at = snapshot.get("observed_at_ms") if type(snapshot) is dict else None
+            if (not _time(at) or not window.start <= at <= now_ms
+                    or now_ms - at > MAX_SAMPLE_AGE_MS
+                    or (self._seen is not None and at <= self._seen)
+                    or snapshot.get("status") != "available"):
+                context = None
+            else:
+                supply = _sample_supply(snapshot.get("metrics"), at)
+                verified_context = _context(context)
+                if supply is None:
+                    context = None
+                elif verified_context is not None and supply != verified_context[1]:
+                    if self._clock(now_ms):
+                        self._stop("not_comparable", "supply_changed")
+                    return self.report()
         if not self._advance(now_ms, context):
             return self.report()
         window = self._active
@@ -184,14 +224,10 @@ class MonitorComparison:
         if (snapshot.get("status") != "available" or now_ms - at > MAX_SAMPLE_AGE_MS
                 or type(rows) is not list or len(rows) > _MAX_ROWS):
             return self.report() if repeated else missing()
-        supply = [row for row in rows if type(row) is dict and row.get("target") == "system.power"
-                  and row.get("metric") == "power_source"]
-        if (len(supply) != 1 or supply[0].get("status") != "available"
-                or supply[0].get("source") != "windows.power_status"
-                or not _time(supply[0].get("observed_at_ms")) or supply[0]["observed_at_ms"] != at
-                or supply[0].get("value") not in ("ac", "battery")):
+        supply = _sample_supply(rows, at)
+        if supply is None:
             return self.report() if repeated else missing()
-        if supply[0]["value"] != window.context[1]:
+        if supply != window.context[1]:
             self._stop("not_comparable", "supply_changed")
             return self.report()
 

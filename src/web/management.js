@@ -343,6 +343,107 @@ function appendCopyPreflight(output, raw, beginCopyAction) {
   output.append(details);
 }
 
+function appendAgentConfigCheck(setup, selectedConfig) {
+  if (typeof api.check_agent_setup_config_locally !== "function") {
+    setup.append(element("p", "当前版本无法离线核对粘贴的配置。仍可使用上面的配置预览。"));
+    return {reset() {}, dispose() {}};
+  }
+  const section = element("details");
+  section.append(element("summary", "离线核对已有配置"),
+    element("p", "只粘贴与本软件有关的配置，勿包含密钥。Codex 可粘贴对应 TOML 段；JSON 需保留 mcpServers 外层。仅检查本次粘贴，不读取配置文件或连接客户端。"));
+  const input = field(section, "粘贴已有配置（最多 128 KiB）", element("textarea"));
+  input.className = "draft-assistant-json";
+  input.rows = 4;
+  input.spellcheck = false;
+  input.setAttribute("autocomplete", "off");
+  input.setAttribute("autocapitalize", "off");
+  const check = element("button", "离线核对配置");
+  check.type = "button";
+  const status = element("p");
+  status.setAttribute("role", "status");
+  section.append(check, status);
+  setup.append(section);
+
+  const limit = 128 * 1024;
+  const messages = new Map([
+    ["entry_matches", "粘贴的配置项与预览一致。"],
+    ["missing_entry", "粘贴的配置里未找到这一项。请核对所选客户端和配置层。"],
+    ["snippet_only", "这是预览片段，不是带 mcpServers 外层的配置。请粘贴对应的条目和外层后重试。"],
+    ["marked_disabled", "粘贴的条目标明已禁用。请在客户端核对是否需要启用。"],
+    ["conflicting_entry", "粘贴的配置有同名项，但与预览不同。请先核对，不要覆盖。"],
+    ["needs_review", "粘贴的配置有额外选项或结构不明确。请在客户端手动核对，不要覆盖。"],
+    ["invalid_config", "无法解析粘贴的配置。请核对所选格式与重复项后重试。"],
+    ["invalid_request", "无法核对。请先填写有效的本机路径，再粘贴配置。"],
+    ["config_too_large", "配置超过 128 KiB。请只保留需要核对的部分后重试。"],
+  ]);
+  const unavailable = "暂时无法核对。可重新粘贴后重试。";
+  const tooLarge = () => input.value.length > limit || new TextEncoder().encode(input.value).length > limit;
+  const hidden = () => document.hidden || window.desktopVisible === false;
+  let generation = 0;
+  let waiting = false;
+  let disposed = false;
+  const visible = () => !disposed && section.isConnected && section.open && setup.open &&
+                        el("panel").open && !hidden();
+  function refresh() {
+    check.disabled = waiting || !selectedConfig() || !input.value.trim() || tooLarge();
+  }
+  function reset(clearText) {
+    generation++;
+    waiting = false;
+    if (clearText) input.value = "";
+    status.textContent = "";
+    refresh();
+  }
+  input.oninput = () => {
+    reset(false);
+    if (tooLarge()) status.textContent = messages.get("config_too_large");
+  };
+  section.addEventListener("toggle", () => { if (!section.open) reset(true); });
+  setup.addEventListener("toggle", () => { if (!setup.open) reset(true); });
+  function resetAgentCheckIfHidden() {
+    // Invalidate even if the bridge replies only after the window returns.
+    if (hidden()) reset(true);
+  }
+  document.addEventListener("visibilitychange", resetAgentCheckIfHidden);
+  window.addEventListener("ppm-desktop-visibility", resetAgentCheckIfHidden);
+  check.onclick = async () => {
+    // No background request or optimistic result: only this explicit button sends text.
+    if (check.disabled || !visible() || !selectedConfig() || tooLarge()) return;
+    const revision = ++generation;
+    const selected = selectedConfig();
+    const submitted = input.value;
+    input.value = "";
+    waiting = true;
+    status.textContent = "正在本机核对…";
+    refresh();
+    const current = () => revision === generation && visible();
+    try {
+      const result = await api.check_agent_setup_config_locally(...selected, submitted);
+      if (!current()) return;
+      const message = result?.connection === "not_checked" && messages.get(result.status);
+      status.textContent = (message || unavailable) + " 未验证客户端连通。";
+    } catch {
+      if (current()) status.textContent = unavailable + " 未验证客户端连通。";
+    } finally {
+      if (revision === generation) {
+        waiting = false;
+        refresh();
+      }
+    }
+  };
+  refresh();
+  return {
+    reset: () => reset(true),
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      document.removeEventListener("visibilitychange", resetAgentCheckIfHidden);
+      window.removeEventListener("ppm-desktop-visibility", resetAgentCheckIfHidden);
+      reset(true);
+    },
+  };
+}
+
 function appendAgentSetup(body) {
   const setup = element("details");
   setup.append(element("summary", "连接已有助手（可选）"),
@@ -367,14 +468,22 @@ function appendAgentSetup(body) {
       value.toLowerCase().endsWith("\\" + filename) &&
       value.slice(3).split("\\").every(part => part && !/[. ]$/.test(part));
   }
+  const selectedConfig = () => {
+    const python = executable.value.trim();
+    const entry = script.value.trim();
+    return isLocalPath(python, "python.exe") && isLocalPath(entry, "query_mcp.py") ?
+      [client.value, python, entry] : null;
+  };
+  let configCheck;
   function refreshConfig() {
+    configCheck?.reset();
     const python = executable.value.trim();
     const entry = script.value.trim();
     const codex = client.value === "codex";
     steps.textContent = codex ?
       "确认想接入的是哪个 Codex 配置，再手动追加这一段。不要替换整份 config.toml；如果已有同名段，请先核对，不要重复追加。" :
       "在支持 stdio 的客户端中新增 powerplanmanager：把 command 填作程序，args 的一项填作参数。使用 mcpServers 的 JSON 客户端只合并上面一项；如果已有同名项，不要覆盖。";
-    if (!isLocalPath(python, "python.exe") || !isLocalPath(entry, "query_mcp.py")) {
+    if (!selectedConfig()) {
       config.value = "";
       notice.textContent = "请输入本机完整路径；不接受相对路径或网络路径。";
       return;
@@ -392,7 +501,9 @@ function appendAgentSetup(body) {
     element("p", "在本软件“设置 → 权限”开启外部只读查询后，请在客户端调用 get_capabilities 自检。只有客户端返回有效结果才能确认连通。"),
     element("p", "客户端可读取计划标识、少量电源参数和基础监控，可能把结果发给它使用的模型；不能写系统。撤销时关闭外部只读开关，并在客户端只删除你添加的这一项。"),
     element("p", "对话示例：只改接通电源时的熄屏时间，先读本机允许值，再给我可粘贴的草案，不要应用。"));
+  configCheck = appendAgentConfigCheck(setup, selectedConfig);
   body.append(setup);
+  return configCheck.dispose;
 }
 
 function appendLastDraftCopyOutcome(body) {
@@ -457,11 +568,14 @@ function draftAdjustPanel(plan) {
     "先预览差异。只有在本机单独确认后才创建副本，不会启用计划或上传。" :
     "只预览差异，不会保存或启用计划，也不会上传。"));
   const beginCopyAction = appendLastDraftCopyOutcome(body);
-  appendAgentSetup(body);
+  const discardAgentConfig = appendAgentSetup(body);
   const mode = element("div", "", "actions");
   const content = element("section");
   body.append(mode, content);
-  discardDraftPanel = () => content.replaceChildren();
+  discardDraftPanel = () => {
+    discardAgentConfig();
+    content.replaceChildren();
+  };
   if (!api.list_draft_parameters_locally) return pastedDraftPanel(plan, content, beginCopyAction);
   const local = element("button", "在本机填写");
   const paste = element("button", "粘贴助手草案");

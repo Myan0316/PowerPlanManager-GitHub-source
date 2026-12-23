@@ -227,6 +227,22 @@ class PlanApi:
         from query_cli import execute
         return execute([name])[1]
 
+    def check_agent_setup_config_locally(self, kind, command, script, text):
+        """Check user-supplied text locally; no settings, client or file access."""
+        from agent_config_check import MAX_CONFIG_BYTES, inspect_config
+
+        if self._closing or not self._desktop_visible:
+            return {"status": "check_unavailable", "connection": "not_checked"}
+        if type(text) is not str or not text:
+            return {"status": "invalid_request", "connection": "not_checked"}
+        if len(text) > MAX_CONFIG_BYTES:
+            return {"status": "config_too_large", "connection": "not_checked"}
+        try:
+            raw = text.encode("utf-8")
+        except UnicodeError:
+            return {"status": "invalid_config", "connection": "not_checked"}
+        return inspect_config(raw, kind=kind, command=command, script=script)
+
     def get_cpu_topology(self):
         """Read one local topology snapshot without granting external access."""
         from core.read_queries import ReadOnlyQueries
