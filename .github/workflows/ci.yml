@@ -7,6 +7,36 @@ permissions:
   contents: read
   actions: read
 jobs:
+  owned-cpu-set-default-acceptance:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Verify one owned child's default CPU Set configuration
+        timeout-minutes: 2
+        shell: pwsh
+        working-directory: tests/python
+        env:
+          PPM_CI_OWNED_CPU_SET_TEST: '1'
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') {
+            throw 'Owned CPU Set test requires a GitHub-hosted Windows x64 runner; not verified.'
+          }
+          $verify = @'
+          import unittest
+
+          name = 'test_cpu_sets_soft_windows.WindowsOwnedCpuSetDefaultTests.test_owned_child_default_cpu_set_roundtrip'
+          suite = unittest.defaultTestLoader.loadTestsFromName(name)
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if result.testsRun != 1 or result.skipped or not result.wasSuccessful():
+              raise SystemExit('Owned CPU Set default configuration not verified; no affinity claim.')
+          '@
+          python -B -X utf8 -c $verify
+          exit $LASTEXITCODE
   read-only-agent-queries:
     runs-on: windows-latest
     timeout-minutes: 12
