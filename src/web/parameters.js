@@ -61,6 +61,15 @@ const parameterEditor = (() => {
     if (target && !target.disabled && target.getClientRects().length) {
       target.focus({preventScroll: true});
       if (saved?.start != null && target.setSelectionRange) target.setSelectionRange(saved.start, saved.end);
+      // Preserve the inner row scroll, but do not restore focus behind the
+      // compact editor's own scrollport when coming back from another page.
+      const editor = el("editor-view");
+      if (editor.scrollHeight > editor.clientHeight && getComputedStyle(editor).overflowY === "auto") {
+        const clip = editor.getBoundingClientRect();
+        const bounds = target.getBoundingClientRect();
+        if (bounds.top < clip.top) editor.scrollTop += bounds.top - clip.top - 4;
+        else if (bounds.bottom > clip.bottom) editor.scrollTop += bounds.bottom - clip.bottom + 4;
+      }
     } else if (fallback) el("search").focus();
   }
 

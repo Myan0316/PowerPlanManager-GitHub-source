@@ -435,6 +435,123 @@ function geometry(scale) {
     return page;
   };
   try {
+    // Use actual browser input: locator visibility alone does not catch a
+    // zero-height scrollport that leaves parameter controls behind the pager.
+    for (const [width,height,compact] of [[364,361,true],[604,301,true],[420,460,false],[924,581,false]]) {
+      const page = await testPage();
+      await page.setViewportSize({width,height});
+      await page.locator("#mode-pro").click();
+      await page.locator('#workspace-nav [data-workspace="overview"]').click();
+      await page.getByRole("button",{name:/按任务操作/}).click();
+      await page.locator("#task-open-editor").click();
+      const editor = page.locator("#editor-view");
+      const rows = page.locator("#setting-list");
+      const first = rows.locator(".parameter-row").first();
+      const label = first.locator(".parameter-name");
+      const next = page.locator("#setting-pages").getByRole("button",{name:"下一页"});
+      const save = page.locator("#save-all");
+      const pointer = async locator => {
+        const target = await locator.evaluate(n => {
+          const r = n.getBoundingClientRect();
+          const x = r.x + r.width / 2, y = r.y + r.height / 2;
+          return {x,y,hit:n.contains(document.elementFromPoint(x,y))};
+        });
+        assert.ok(target.hit, `pointer misses ${locator} at ${width}×${height}: ${target.x},${target.y}`);
+        return target;
+      };
+      const clickAt = async locator => {
+        const {x,y} = await pointer(locator);
+        await page.mouse.click(x,y);
+      };
+      const wheelEditor = async () => {
+        // Scroll over a visible bit of the header, filters, pager or footer,
+        // not over the nested row list, which has its own scroll position.
+        const point = await editor.evaluate(n => {
+          const r = n.getBoundingClientRect(), x = r.left + r.width / 2;
+          for (let y = r.top + 4; y < r.bottom - 3; y += 3) {
+            const hit = document.elementFromPoint(x,y);
+            if (hit?.closest(".editor-head,.editor-filters,#setting-pages,.editor-actions")) return {x,y};
+          }
+          return null;
+        });
+        assert.ok(point,`editor chrome is not exposed at ${width}×${height}`);
+        await page.mouse.move(point.x,point.y);
+        await page.mouse.wheel(0,600);
+      };
+      const checkFocus = async locator => {
+        assert.equal(await locator.evaluate(n=>n===document.activeElement && n.matches(":focus-visible")),true);
+        await pointer(locator);
+      };
+      await label.waitFor();
+      assert.match(await label.textContent(), /关闭显示器时间/);
+      const rowHeight = (await first.boundingBox()).height;
+      assert.ok(await rows.evaluate(n=>n.clientHeight) >= rowHeight,
+        `first row does not fit in the list at ${width}×${height}`);
+      if (compact) {
+        await clickAt(label);
+        assert.equal(await label.getAttribute("aria-expanded"),"true");
+        await page.keyboard.press("Tab");
+        const input = first.locator("[data-side=ac]");
+        await checkFocus(input);
+        await page.keyboard.press("Shift+Tab");
+        await checkFocus(label);
+        await page.keyboard.press("Enter");
+        assert.equal(await label.getAttribute("aria-expanded"),"false");
+        await checkFocus(label);
+        // Scroll over the editor (outside its nested row list) with a real wheel.
+        const before = await editor.evaluate(n=>n.scrollTop);
+        await wheelEditor();
+        await page.waitForFunction(prior => el("editor-view").scrollTop > prior, before);
+        await clickAt(next);
+        await page.locator("#setting-pages").getByText("2 / 3").waitFor();
+        assert.match(await label.textContent(), /设置选项 11/);
+        assert.equal(await rows.evaluate(n=>n===document.activeElement && n.scrollTop===0),true);
+        await page.keyboard.press("Tab");
+        await checkFocus(label);
+        await page.keyboard.press("Tab");
+        const secondPageInput = first.locator("[data-side=ac]");
+        await checkFocus(secondPageInput);
+        await page.keyboard.press("Control+a");
+        await page.keyboard.type("31");
+        assert.equal(await save.isEnabled(),true);
+        const prior = await editor.evaluate(n=>n.scrollTop);
+        await wheelEditor();
+        await page.waitForFunction(old => {
+          const n = el("editor-view");
+          return n.scrollTop > old && n.scrollTop >= n.scrollHeight - n.clientHeight - 1;
+        },prior);
+        await clickAt(save);
+        await page.locator("#draft-review[open]").waitFor();
+        assert.match(await page.locator("#draft-changes").textContent(),/设置选项 11.*31/);
+        assert.deepEqual(await page.evaluate(()=>fixture.writes),[]);
+        await page.locator("#cancel-drafts").click();
+        await pointer(save);
+        const reopen = async () => {
+          await page.locator('#workspace-nav [data-workspace="overview"]').click();
+          await page.getByRole("button",{name:/按任务操作/}).click();
+          await page.locator("#task-open-editor").click();
+          await page.waitForFunction(()=>!el("setting-list").hasAttribute("aria-busy"));
+        };
+        await reopen();
+        await checkFocus(secondPageInput);
+        assert.equal(await secondPageInput.inputValue(),"31");
+        await page.keyboard.press("Control+f");
+        await checkFocus(page.locator("#search"));
+        await wheelEditor();
+        await page.waitForFunction(()=>document.activeElement.getBoundingClientRect().bottom <
+          el("editor-view").getBoundingClientRect().top);
+        await reopen();
+        await checkFocus(page.locator("#search"));
+      } else {
+        assert.equal(await editor.evaluate(n=>getComputedStyle(n).overflowY),"visible");
+        await pointer(label);
+        await pointer(next);
+        await pointer(save);
+      }
+      await page.close();
+    }
+    report.checks.push("advanced parameters: real pointer, wheel, keyboard focus, paging and draft review in compact windows; standard actions stay fixed");
+
     const smoke = await testPage(1, true);
     assert.equal(await smoke.evaluate(() => fixture.smokeReads), 1);
     const refreshStarted = await smoke.evaluate(() => {
