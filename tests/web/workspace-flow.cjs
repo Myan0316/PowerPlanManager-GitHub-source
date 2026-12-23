@@ -276,7 +276,8 @@ function fixture() {
     apply_scenario: async (preset, token, choice) => {
       if (preset !== token) throw Error("错误的预览");
       test.writes.push(["scenario", preset, choice]);
-      await wait(70);
+      if (test.holdScenario) await new Promise(resolve => { test.releaseScenario = resolve; });
+      else await wait(70);
       if (test.partial) return {Complete:false, Name:"清凉静音", Failed:[{Name:"限制最高频率",Side:"Ac",Error:"权限不足"}]};
       const p = choice === "new" ? plan("清凉静音", test.plans.length + 1) : test.plans.find(p => p.id === choice);
       if (choice === "new") {
@@ -510,8 +511,21 @@ function geometry(scale) {
     await preview("quiet");
     await shot("home-preview");
     await checkFrame("preview");
-    await p.evaluate(() => { const button = document.querySelector("#apply-preview"); button.click(); button.click(); });
+    await p.evaluate(() => {
+      fixture.holdScenario = true;
+      const button = document.querySelector("#apply-preview");
+      button.click();
+      button.click();
+    });
+    await p.waitForFunction(() => typeof fixture.releaseScenario === "function");
     assert.equal(await p.locator("#active-plan").textContent(),"日常办公");
+    assert.equal((await read("writes")).length,1);
+    await p.evaluate(() => {
+      fixture.holdScenario = false;
+      const release = fixture.releaseScenario;
+      delete fixture.releaseScenario;
+      release();
+    });
     await idle();
     assert.equal((await read("writes")).length,1);
     assert.equal(await p.locator("#active-plan").textContent(),"清凉静音");
