@@ -240,7 +240,10 @@ class NvidiaIdentityTests(unittest.TestCase):
     def test_missing_metric_does_not_turn_into_zero(self):
         provider, dll = self.provider()
         dll.nvmlDeviceGetTemperature.side_effect = OSError("no reading")
-        self.assertEqual([], provider.read())
+        gpu, = provider.read()
+        self.assertNotIn("temperature", gpu)
+        self.assertNotIn("usage", gpu)
+        self.assertEqual(gpu["vram"], {"status": "unavailable", "reason": "unsupported"})
         provider.close()
 
 

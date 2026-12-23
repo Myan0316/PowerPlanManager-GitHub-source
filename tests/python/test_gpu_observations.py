@@ -66,6 +66,32 @@ class GpuObservationsTests(unittest.TestCase):
         self.assertIsNone(next(row for row in result["result"]["metrics"]
                                if row["target"] == "cpu.package")["value"])
 
+    def test_existing_authorized_single_sample_shares_anonymous_gpu_memory_with_desktop(self):
+        sampled = {"sampledAt": 10_000, "gpu": hardware.merge_gpus(
+            [{"_pci": PCI, "name": "private model", "vram": {"status": "available",
+               "total_bytes": 24 * 2**30, "used_bytes": 4 * 2**30, "free_bytes": 20 * 2**30}}], [])}
+        monitor = Mock()
+        monitor.sample.return_value = sampled
+        reader = ReadOnlyQueries(clock=lambda: 10_100, read_sample=monitor.sample, supported=True)
+        with (patch.object(hardware, "Monitor", return_value=monitor),
+                patch.object(app_settings, "read_settings", return_value=copy.deepcopy(app_settings.DEFAULT)),
+                patch("desktop.api.time.time_ns", return_value=10_100_000_000)):
+            api = PlanApi()
+            session = api.begin_hardware()
+            desktop = api.hardware_status(1, session)["sensorSnapshot"]
+            api.pause_hardware(2, session)
+        self.assertEqual(monitor.sample.call_count, 1)
+        denied = query_cli.execute(["get_sensor_snapshot"], allowed=lambda: False, make_queries=lambda: reader)
+        self.assertEqual(denied[0], 3)
+        self.assertEqual(monitor.sample.call_count, 1)
+        code, result = query_cli.execute(["get_sensor_snapshot"], allowed=lambda: True, make_queries=lambda: reader)
+        self.assertEqual(code, 0)
+        self.assertEqual(monitor.sample.call_count, 2)
+        self.assertEqual(desktop, result["result"])
+        self.assertEqual(result["result"]["gpu_memory"][0]["free_bytes"], 20 * 2**30)
+        self.assertNotIn("private model", json.dumps(result, allow_nan=False))
+        self.assertEqual(gpu_rows(desktop), [])
+
     def test_keep_zero_nvml_utilization_not_the_different_pdh_metric(self):
         reading = hardware.merge_gpus([{"_pci": PCI, "usage": 0}],
                                       [{"_adapter": PCI_LUID, "usage": 90}], {PCI_LUID: PCI})

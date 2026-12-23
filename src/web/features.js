@@ -399,6 +399,41 @@ function showHardware(data) {
     ["watts", "功耗 ", " W", "W", 1, 10000, [["power", nvidia, "NVIDIA NVML"]]],
   ];
   const gpus = Array.isArray(data.gpu) ? data.gpu : [];
+  function gpuMemory(gpu, slot) {
+    const raw = gpu.vram;
+    if (raw == null) return ["显存 ", "— · 当前没有 NVIDIA NVML 显存读数"];
+    const unavailable = text => ["显存 ", "— · " + text, "", 0, "", "NVIDIA NVML"];
+    const evidence = Array.isArray(snapshot.gpu_memory) && snapshot.gpu_memory.length <= 32
+      ? snapshot.gpu_memory.filter(row => row?.target === "gpu.observation." + slot) : [];
+    const row = evidence.length === 1 ? evidence[0] : null;
+    if (!row || gpu.sources?.vram !== nvidia || row.source !== nvidia || row.unit !== "B" ||
+        row.memory_scope !== "device_framebuffer" || row.used_includes_reserved !== true ||
+        row.free_is_application_budget !== false || row.observed_at_ms !== observed ||
+        row.time_basis !== "snapshot_read_start" || row.identity_scope !== "snapshot_only" ||
+        !Number.isSafeInteger(observed) || observed < 0 || data.expiresAt !== observed + 5000 ||
+        row.status !== raw.status || row.reason !== raw.reason) return unavailable("无法核对读数");
+    if (row.status === "unavailable" && [row.total_bytes, row.used_bytes, row.free_bytes,
+        raw.total_bytes, raw.used_bytes, raw.free_bytes].every(value => value === null)) {
+      return unavailable(new Map([
+        ["unsupported", "当前设备或驱动未提供显存读数"],
+        ["permission_denied", "当前权限无法读取显存"],
+        ["read_failed", "本次显存读取失败"],
+        ["ambiguous_device", "无法核对 GPU 身份"],
+      ]).get(row.reason) ?? "无法核对读数");
+    }
+    const {total_bytes: total, used_bytes: used, free_bytes: free} = row;
+    if (snapshot.status !== "available" || row.status !== "available" || row.reason !== null ||
+        ![total, used, free].every(value => Number.isSafeInteger(value) && value >= 0) ||
+        total <= 0 || free !== total - used || total !== raw.total_bytes ||
+        used !== raw.used_bytes || free !== raw.free_bytes) return unavailable("无法核对读数");
+    const inGiB = total >= 2 ** 30;
+    const unit = inGiB ? " GiB" : " MiB";
+    const scale = inGiB ? 2 ** 30 : 2 ** 20;
+    const size = bytes => bytes > 0 && bytes / scale < 0.01
+      ? "< 0.01" + unit : (bytes / scale).toFixed(2) + unit;
+    return ["显存 ", "已用 " + size(used) + " / 总计 " + size(total) + " · 可用 " + size(free), "", 0, "",
+      "NVIDIA NVML（已用含保留；可用不是应用配额）"];
+  }
   gpus.forEach((gpu, i) => {
     if (!gpu || typeof gpu !== "object") return;
     // The target is a slot in this sample only, not a stable hardware ID.
@@ -420,9 +455,11 @@ function showHardware(data) {
     });
     const duplicate = gpu.possibleDuplicate === true || group.some(row => row.possible_duplicate === true);
     const note = gpu.note || (duplicate ? "此批 GPU 读数可能重复" : null);
-    line(gpu.name || "GPU " + i, [...readings, ["", note, "", 0, "hardware-note"]], "hardware-gpu");
+    line(gpu.name || "GPU " + i, [...readings, gpuMemory(gpu, i + 1),
+      ["", note, "", 0, "hardware-note"]], "hardware-gpu");
   });
-  if (!gpus.length || data.gpuNote) line("GPU", [["", data.gpuNote || missing]]);
+  if (!gpus.length || data.gpuNote) line("GPU", [["", data.gpuNote || missing],
+    ["显存 ", !gpus.length ? "— · 当前没有 NVIDIA NVML 显存读数" : null]]);
   const zone = value("system.thermal_zone", "temperature");
   const cpuTemperature = value("cpu.package", "temperature");
   line("系统热区", [["", zone, " ℃", 1], ["", zone == null ? data.thermalNote || missing : "Windows 系统热区"]]);
