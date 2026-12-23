@@ -9,20 +9,35 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
 const source = fs.readFileSync(path.join(root, "src/web/features.js"), "utf8");
 const settle = async () => { await Promise.resolve(); await Promise.resolve(); };
 
-function fixture({session = 1, begin} = {}) {
+class ReadingNode {
+  children = [];
+  text = "";
+  title = "";
+  hidden = false;
+  append(...children) { this.children.push(...children); }
+  replaceChildren(...children) { this.text = ""; this.children = children; }
+  set textContent(text) { this.replaceChildren(); this.text = text; }
+  get textContent() { return this.text + this.children.map(child => child.textContent).join(""); }
+}
+
+function fixture({session = 1, begin, renderReadings = false} = {}) {
   const requests = [];
   const pauses = [];
   const draws = [];
   const timers = new Map();
-  const monitor = {hidden: false};
+  const monitor = new ReadingNode();
+  const stamp = new ReadingNode();
+  let now = 10000;
   let nextTimer = 0;
   let sessions = 0;
   let focused = true;
   const windowEvents = new Map();
   const context = vm.createContext({
     addEventListener(name, callback) { windowEvents.set(name, callback); },
-    document: {hidden: false, hasFocus: () => focused, addEventListener() {}},
-    el: () => monitor,
+    document: {hidden: false, hasFocus: () => focused, addEventListener() {},
+      createElement: () => new ReadingNode()},
+    Date: class extends Date { static now() { return now; } },
+    el: id => id === "sample-time" ? stamp : monitor,
     api: {
       begin_hardware() { sessions++; return begin ? begin() : Promise.resolve(session); },
       hardware_status(generation, currentSession) {
@@ -44,12 +59,13 @@ function fixture({session = 1, begin} = {}) {
   });
   context.window = context;
   vm.runInContext(source, context, {filename: "features.js"});
-  context.showHardware = data => { draws.push(data); monitor.hidden = false; };
+  if (!renderReadings) context.showHardware = data => { draws.push(data); monitor.hidden = false; };
   const visible = value => {
     context.document.hidden = !value;
     context.syncMonitor();
   };
-  return {context, requests, pauses, draws, timers, monitor, visible,
+  return {context, requests, pauses, draws, timers, monitor, stamp, visible,
+    setNow(value) { now = value; },
     get sessions() { return sessions; },
     focus(value) { focused = value; windowEvents.get(value ? "focus" : "blur")(); },
     runTimer() {
@@ -170,6 +186,50 @@ await test("blur stops sampling and focus waits for a new generation", async () 
   f.focus(true);
   assert.equal(f.requests.length, 2);
   assert.ok(f.requests[1].generation > before.generation);
+});
+
+await test("pausing a still-visible monitor clears readings and resumes with only fresh data", async () => {
+  const f = fixture({renderReadings: true});
+  const sample = (observed, temperature, gpuTemperature) => ({
+    gpu: [{name: "GPU", temperature: gpuTemperature}],
+    sampleMs: 20,
+    expiresAt: observed + 5000,
+    sensorSnapshot: {status: "available", observed_at_ms: observed, metrics: [
+      {target: "system.thermal_zone", metric: "temperature", status: "available", value: temperature}
+    ]}
+  });
+  // Supply the timing object used by the full desktop renderer, but retain
+  // production showHardware, focus handlers and expiry/poll timers.
+  f.context.sessionTimings = {};
+  await f.context.startMonitor();
+  f.requests[0].resolve(sample(10000, 55, 48));
+  await settle();
+  assert.match(f.monitor.textContent, /55\.0 ℃/);
+  assert.match(f.monitor.textContent, /48 ℃/);
+  assert.match(f.stamp.title, /20 ms/);
+  assert.equal(f.timers.size, 2);
+
+  f.focus(false);
+  assert.equal(f.context.document.hidden, false);
+  assert.equal(f.monitor.hidden, false);
+  assert.equal(f.stamp.textContent, "已暂停");
+  assert.doesNotMatch(f.monitor.textContent, /55\.0 ℃|48 ℃/);
+  assert.equal(f.stamp.title, "");
+  f.setNow(30000);
+  assert.doesNotMatch(f.monitor.textContent, /55\.0 ℃|48 ℃/);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.pauses.length, 1);
+  assert.equal(f.timers.size, 0);
+
+  f.focus(true);
+  assert.equal(f.requests.length, 2);
+  assert.match(f.monitor.textContent, /正在读取/);
+  f.requests[1].resolve(sample(30000, 62, 51));
+  await settle();
+  assert.match(f.monitor.textContent, /62\.0 ℃/);
+  assert.match(f.monitor.textContent, /51 ℃/);
+  assert.doesNotMatch(f.monitor.textContent, /55\.0 ℃|48 ℃/);
+  assert.equal(f.timers.size, 2);
 });
 
 await test("a reloaded renderer negotiates a new session with its own generation", async () => {

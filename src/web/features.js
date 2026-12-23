@@ -453,7 +453,12 @@ function syncMonitor() {
     el("monitor").textContent = "正在读取当前设备…";
     sampleHardware(monitorGeneration);
   } else {
-    el("sample-time").textContent = "已暂停";
+    const stamp = el("sample-time");
+    stamp.textContent = "已暂停";
+    stamp.title = "";
+    // The visible window may only have lost focus. With polling and the
+    // expiry timer suspended, don't leave the last numbers on screen.
+    el("monitor").textContent = "监控已暂停，继续查看时会读取新数据。";
     api?.pause_hardware?.(monitorGeneration, monitorSession).catch(() => {});
   }
 }
