@@ -855,15 +855,59 @@ const preferences = (() => {
           }));
         applyEditorConfig(result.draft);
       }
-      function renderDrafts(book, movedId, direction) {
-        sequence?.observeDrafts(book);
-        pathDraft?.observeBook(book);
+      function clearDraftResults() {
         simulation.replaceChildren();
         configuration.replaceChildren();
         stagedSnapshot.replaceChildren();
         runtime.replaceChildren();
         backupReview?.replaceChildren();
         ruleMigrationPane?.invalidate();
+      }
+      const validDraftRevision = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+      const draftListVisible = () => library.isConnected && library.open && dialog().open &&
+        !document.hidden && window.desktopVisible !== false;
+      async function removeDraft(rule, book) {
+        if (!draftListVisible()) return "请在可见的本机窗口确认删除。";
+        let changedVisibility = false, result;
+        const invalidate = () => { changedVisibility = true; };
+        const observer = new MutationObserver(invalidate);
+        observer.observe(library, {attributes:true, attributeFilter:["open"]});
+        document.addEventListener("visibilitychange", invalidate);
+        window.addEventListener("ppm-desktop-visibility", invalidate);
+        try {
+          result = await api.delete_auto_rule_draft_locally(rule.id, book.revision);
+        } catch {
+          // The local request may have reached publication. Never replay it.
+        } finally {
+          if (observer.takeRecords().length) invalidate();
+          observer.disconnect();
+          document.removeEventListener("visibilitychange", invalidate);
+          window.removeEventListener("ppm-desktop-visibility", invalidate);
+        }
+        if (!library.isConnected || !dialog().open) return "";
+        if (!changedVisibility && draftListVisible() && result?.status === "cancelled") {
+          return "已取消，未删除草稿。";
+        }
+        sequence?.beforeDraftEdit();
+        requestAnimationFrame(() => {
+          if (draftListVisible()) refreshDrafts.focus();
+        });
+        if (!changedVisibility && draftListVisible() && result?.status === "deleted" &&
+            result.deleted_id === rule.id && validDraftRevision(result.revision) && result.revision !== book.revision) {
+          renderDrafts({...book, revision:result.revision, rules:book.rules.filter(row => row.id !== rule.id)});
+          return "已删除停用草稿。正在运行的规则、待用配置和电源计划未变。";
+        }
+        clearDraftResults();
+        drafts.replaceChildren();
+        if (!changedVisibility && draftListVisible() && ["changed", "blocked"].includes(result?.status)) {
+          return "草稿列表或本机状态已变化，未删除。请重新查看已存草稿。";
+        }
+        return "未能核对删除结果。请先查看已存草稿，不要直接重试。";
+      }
+      function renderDrafts(book, movedId, direction) {
+        sequence?.observeDrafts(book);
+        pathDraft?.observeBook(book);
+        clearDraftResults();
         let refocus;
         drafts.replaceChildren(...book.rules.map((rule, index) => {
           const targetName = plans.find(plan => plan.id === rule.target)?.name || "目标待核对";
@@ -910,10 +954,21 @@ const preferences = (() => {
             item.append(up, down);
             if (rule.id === movedId) refocus = direction === "up" && !up.disabled || down.disabled ? up : down;
           }
+          if (typeof api.delete_auto_rule_draft_locally === "function" && validDraftRevision(book.revision) &&
+              rule.enabled === false) {
+            const remove = button("删除草稿", () => work(() => removeDraft(rule, book)));
+            remove.setAttribute("aria-label", "删除草稿 " + rule.name);
+            item.append(remove);
+          }
           return item;
         }));
         if (refocus) requestAnimationFrame(() => { if (refocus.isConnected) refocus.focus(); });
       }
+      const refreshDrafts = button("查看已存草稿", () => work(async () => {
+        const book = await api.list_auto_rule_drafts();
+        renderDrafts(book);
+        return book.rules.length ? "" : "尚无独立规则草稿。";
+      }));
       library.append(button("另存为独立草稿", () => work(async () => {
         sequence?.beforeDraftEdit();
         if (importedDraft) {
@@ -962,11 +1017,7 @@ const preferences = (() => {
           draftName.value = "";
         }
         return "已另存为停用草稿，当前规则未改变。";
-      })), button("查看已存草稿", () => work(async () => {
-        const book = await api.list_auto_rule_drafts();
-        renderDrafts(book);
-        return book.rules.length ? "" : "尚无独立规则草稿。";
-      })), drafts);
+      })), refreshDrafts, drafts);
       if (typeof api.save_auto_rule_path_draft === "function") {
         pathDraft = rulePathDraftPane = appendRulePathDraft(library, api, {
           button, work, renderDrafts, markDirty: markPathDraft,

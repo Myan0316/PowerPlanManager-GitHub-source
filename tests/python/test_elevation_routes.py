@@ -195,6 +195,63 @@ class PlanApiTests(unittest.TestCase):
             scan.assert_not_called()
             save.assert_not_called()
 
+    def test_delete_stopped_draft_requires_local_confirmation_exact_revision_and_visible_publication(self):
+        name_draft = {"Processes": ["game.exe"], "TargetPlan": es.PLAN_B}
+        path_draft = {"Paths": [r"C:\Local\Private\game.exe"], "FileNames": [], "TargetPlan": es.PLAN_B,
+                      "Restore": "previous", "RestorePlan": None, "CooldownSeconds": 8, "IntervalSeconds": 4}
+        self.api.save_auto_rule_draft("保留第一份", name_draft)
+        self.api.save_auto_rule_path_draft("删除路径草稿", path_draft)
+        view = self.api.save_auto_rule_draft("保留第三份", name_draft)
+        ident = view["rules"][1]["id"]
+        delete = lambda revision: self.api.delete_auto_rule_draft_locally(ident, revision)
+        store = self.api._rule_backup_source()
+        original = store.read_bytes()
+        staged = store.with_name("staged-auto-rules.json")
+        staged.write_bytes(b"existing staged configuration")
+        old_rule = self.api._settings["AutoSwitch"].copy()
+        self.assertEqual(delete("0" * 64), {"status": "changed"})
+        self.api._unknown_state = True
+        self.assertEqual(delete(view["revision"]), {"status": "blocked"})
+        self.api._unknown_state = False
+        self.assertEqual(self.window.dialogs, [])
+        self.window.confirm = False
+        self.assertEqual(delete(view["revision"]), {"status": "cancelled"})
+        self.assertNotIn("Private", self.window.dialogs[-1][1])
+        self.assertEqual(store.read_bytes(), original)
+        self.window.confirm = True
+
+        def externally_edit(_title, _text):
+            store.write_bytes(original + b"\n")
+            return True
+
+        with patch.object(self.window, "create_confirmation_dialog", side_effect=externally_edit):
+            self.assertEqual(delete(view["revision"]), {"status": "changed"})
+        self.assertEqual(store.read_bytes(), original + b"\n")
+        current = self.api.list_auto_rule_drafts()
+
+        flush = os.fsync
+
+        def hide_and_show(fd):
+            flush(fd)
+            self.api._display_changed(False)
+            self.api._display_changed(True)
+
+        with patch("core.rule_book.os.fsync", side_effect=hide_and_show):
+            self.assertEqual(delete(current["revision"]), {"status": "changed"})
+        self.assertEqual(store.read_bytes(), original + b"\n")
+        with patch.object(api_module.power_plans, "activate") as activate, \
+                patch.object(api_module.app_settings, "save_settings") as save, \
+                patch.object(self.api._switcher, "status") as runtime:
+            result = delete(current["revision"])
+            persisted = self.api.list_auto_rule_drafts()
+            self.assertEqual(result, {"status": "deleted", "deleted_id": ident, "revision": persisted["revision"]})
+            self.assertEqual(persisted["rules"], [view["rules"][0], view["rules"][2]])
+            self.assertEqual(staged.read_bytes(), b"existing staged configuration")
+            self.assertEqual(self.api._settings["AutoSwitch"], old_rule)
+            activate.assert_not_called()
+            save.assert_not_called()
+            runtime.assert_not_called()
+
     def test_move_rule_priority_keeps_disabled_contents_and_rejects_stale_or_invalid_moves(self):
         game = {"Enabled": True, "Processes": ["game.exe"], "TargetPlan": es.PLAN_B,
                 "Restore": "plan", "RestorePlan": es.PLAN_C, "CooldownSeconds": 13}

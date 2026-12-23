@@ -99,6 +99,9 @@ function appendRulePathDraft(parent, api, {button, work, renderDrafts, markDirty
         sharedInterval = book.interval_seconds;
         interval.value = String(sharedInterval);
         interval.disabled = true;
+      } else if (!book.rules.length) {
+        sharedInterval = null;
+        interval.disabled = false;
       }
     },
     load(rule, book) {

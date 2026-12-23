@@ -1046,6 +1046,61 @@ class PlanApi:
             raw, stored = store.save(updated, expected=raw)
             return draft_book_view(raw, stored)
 
+    def delete_auto_rule_draft_locally(self, rule_id, expected_revision):
+        """Remove one explicitly confirmed stopped draft, not a live or staged rule."""
+        from hashlib import sha256
+
+        from core.rule_book import DraftRuleStore, RuleBook
+        from core.validation import resolve_guid
+
+        with self._exclusive():
+            epoch = self._rule_backup_visibility_epoch()
+            if epoch is None or self._unknown_state is not False:
+                return {"status": "blocked"}
+            if (type(expected_revision) is not str or len(expected_revision) != 64
+                    or any(char not in "0123456789abcdef" for char in expected_revision)):
+                return {"status": "changed"}
+            try:
+                rule_id = resolve_guid(rule_id)
+                store = DraftRuleStore(self._rule_backup_source())
+                raw, book = store.read()
+            except (OSError, ValueError):
+                return {"status": "changed"}
+            row = next((rule for rule in book.rules if rule.id == rule_id), None)
+            if (raw is None or sha256(raw).hexdigest() != expected_revision
+                    or row is None or any(rule.enabled for rule in book.rules)):
+                return {"status": "changed"}
+            if self._rule_backup_visibility_epoch() != epoch:
+                return {"status": "blocked"}
+            try:
+                confirm = self._native_rule_session_confirmation(
+                    "删除停用的独立规则草稿",
+                    f"删除「{row.name}」这份本机草稿？不会更改运行中的规则、待用配置或电源计划。")
+            except (OSError, RuntimeError, ValueError):
+                return {"status": "blocked"}
+            if not confirm:
+                return {"status": "cancelled"}
+
+            @contextmanager
+            def visible_publication():
+                with self._rule_backup_visibility_guard(epoch) as visible:
+                    if not visible or self._unknown_state is not False:
+                        raise ValueError("本机窗口或操作状态已变化。")
+                    yield
+
+            if self._rule_backup_visibility_epoch() != epoch or self._unknown_state is not False:
+                return {"status": "blocked"}
+            remaining = RuleBook(book.interval_seconds, tuple(rule for rule in book.rules if rule.id != rule_id))
+            # Store rechecks the exact original bytes inside the writer lock
+            # and again immediately before publishing. Keep remaining ranks.
+            try:
+                raw, _ = store.save(remaining, expected=raw, publish_guard=visible_publication)
+            except ValueError:
+                return {"status": "changed"}
+            except OSError:
+                return {"status": "unconfirmed"}
+            return {"status": "deleted", "deleted_id": rule_id, "revision": sha256(raw).hexdigest()}
+
     def preview_saved_auto_rule_drafts(self, hypothetical):
         """Model a separate new round with all saved drafts hypothetically enabled."""
         from dataclasses import replace

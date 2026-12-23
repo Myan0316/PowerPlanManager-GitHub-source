@@ -2069,6 +2069,39 @@ function geometry(scale) {
     assert.equal(await pathInput.inputValue(),"C:\\Games\\Late\\private.exe");
     assert.equal(await seq.evaluate(()=>fixture.mark),true);
     report.checks.push("local full-path draft copy retains path semantics and explicit disabled save without touching the live filename rule");
+    const removeDraft = dialog.getByRole("button",{name:"删除草稿 仅路径匹配",exact:true});
+    const deletedId = pathAfter.drafts.find(row => row.name === "仅路径匹配").id;
+    assert.equal(await removeDraft.count(),0); // Older bridge cannot delete.
+    await seq.evaluate(() => {
+      fixture.deletions = [];
+      api.delete_auto_rule_draft_locally = async (id,revision) => {
+        fixture.deletions.push([id,revision]);
+        if (fixture.deleteDraftReply === "lost") throw Error("private local exception");
+        if (fixture.deleteDraftReply !== "deleted") return {status:"cancelled"};
+        fixture.ruleDrafts = fixture.ruleDrafts.filter(row => row.id !== id);
+        fixture.draftRevision++;
+        return {status:"deleted",deleted_id:id,revision:(await api.list_auto_rule_drafts()).revision};
+      };
+    });
+    await savedPaths.click();
+    await removeDraft.click();
+    await dialog.getByText("已取消，未删除草稿。",{exact:true}).waitFor();
+    assert.deepEqual((await testState()).drafts,pathAfter.drafts);
+    await seq.evaluate(()=>{fixture.deleteDraftReply="lost";});
+    await removeDraft.click();
+    await dialog.getByText("未能核对删除结果。请先查看已存草稿，不要直接重试。",{exact:true}).waitFor();
+    assert.equal(await removeDraft.count(),0);
+    assert.deepEqual((await testState()).drafts,pathAfter.drafts);
+    await savedPaths.click();
+    const revision = await seq.evaluate(async() => (await api.list_auto_rule_drafts()).revision);
+    await seq.evaluate(()=>{fixture.deleteDraftReply="deleted";});
+    await removeDraft.click();
+    await dialog.getByText("已删除停用草稿。正在运行的规则、待用配置和电源计划未变。",{exact:true}).waitFor();
+    assert.deepEqual(await seq.evaluate(()=>fixture.deletions.at(-1)),[deletedId,revision]);
+    assert.deepEqual(await testState(),{...pathAfter,drafts:pathAfter.drafts.filter(row=>row.id!==deletedId)});
+    assert.equal(await pathInput.inputValue(),"C:\\Games\\Late\\private.exe");
+    assert.equal(await seq.evaluate(()=>fixture.mark),true);
+    report.checks.push("delete confirms a single stopped draft, clears uncertain results without replay, and preserves live state, other ranks and local edits");
     await seq.close();
 
     // The shipped bridge can truthfully be present without an admitted runtime.
