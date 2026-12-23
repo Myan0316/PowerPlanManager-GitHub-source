@@ -2,6 +2,10 @@
 from contextlib import ExitStack
 import ctypes
 import os
+import sys
+import threading
+import types
+from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import MagicMock, Mock, patch
@@ -38,6 +42,7 @@ class HelperDrainTests(unittest.TestCase):
         process.close.assert_called_once_with()
         self.assertEqual([args.args for args in process.wait.call_args_list], [(2000,), (1000,), (0,), (0,)])
         self.assertTrue(elevation.helper_drain_confirmed())
+        self.assertTrue(client.close())  # Exact ownership token observed the reap.
 
     def test_native_wait_failure_or_ambiguous_values_never_count_as_proof(self):
         for error in (OSError("no wait access"), None, 1):
@@ -107,11 +112,12 @@ class HelperDrainTests(unittest.TestCase):
     def test_success_without_process_handle_is_not_cancellation_or_drained(self):
         with patch.object(elevation, "current_identity", return_value={"created": 1}), \
                 patch.object(elevation.ctypes, "set_last_error", create=True), \
-                patch.object(elevation.ctypes, "get_last_error", return_value=0, create=True), \
+                patch.object(elevation.ctypes, "get_last_error", return_value=elevation.ERROR_CANCELLED, create=True) as stale_error, \
                 patch.object(elevation._shell32, "ShellExecuteExW", return_value=True):
             with self.assertRaisesRegex(elevation.ElevationStartFailed, "有效句柄"):
                 self.client().start()
         self.assertFalse(elevation.helper_drain_confirmed())
+        stale_error.assert_not_called()
 
     def test_close_handle_failure_retries_the_same_signalled_handle(self):
         helper = elevation.HelperProcess(1234, 99)
@@ -182,3 +188,120 @@ class HelperDrainTests(unittest.TestCase):
             process.wait.return_value = True
             self.assertEqual(api.plan_overview()["status"], "ready")
             self.assertFalse(api.home_status()["unknown"])
+
+    def test_async_revocation_registers_before_pipe_close_and_wait(self):
+        from desktop.api import PlanApi
+        from desktop.authorization import ParameterGrant
+
+        in_pipe, release_pipe = threading.Event(), threading.Event()
+        in_wait, release_wait = threading.Event(), threading.Event()
+        grant = ParameterGrant()
+        process = Mock()
+        client = self.client(process)
+        client._pipe = 17
+        grant._client = client
+        grant.expires = 10**15
+
+        def closing_pipe(handle):
+            self.assertEqual(handle, 17)
+            in_pipe.set()
+            self.assertTrue(release_pipe.wait(2))
+
+        def initial_wait(timeout):
+            self.assertEqual(timeout, 2000)
+            in_wait.set()
+            self.assertTrue(release_wait.wait(2))
+            return True
+
+        api = PlanApi()
+        api._mark_unknown({"kind": "active"})
+        plans = [{"id": support.PLAN_A, "name": "Balanced", "active": True}]
+        process.wait.side_effect = initial_wait
+        with patch.object(elevation, "_close", side_effect=closing_pipe), \
+                patch.object(power_plans, "list_plans", return_value=plans), \
+                patch.object(power_plans, "get_active_plan_id", return_value=support.PLAN_A):
+            grant.revoke()
+            self.assertFalse(grant.active)
+            # The polling thread must neither call wait(0) on this owned
+            # closing record nor admit a refresh/foreground write.
+            try:
+                self.assertTrue(in_pipe.wait(2))
+                self.assertEqual(elevation.helper_drain_status(), "pending")
+                process.wait.assert_not_called()
+                self.assertEqual(api.plan_overview()["status"], "partial")
+                release_pipe.set()
+                self.assertTrue(in_wait.wait(2))
+                self.assertEqual(elevation.helper_drain_status(), "pending")
+                process.wait.assert_called_once_with(2000)
+                with self.assertRaisesRegex(RuntimeError, "授权进程"):
+                    api.activate(support.PLAN_A)
+                process.close.assert_not_called()
+            finally:
+                release_pipe.set()
+                release_wait.set()
+                grant.close()  # Wait for async grant lock; it cannot recreate a client.
+            self.assertTrue(elevation.helper_drain_confirmed())
+            self.assertTrue(client.close())
+            self.assertEqual(api.plan_overview()["status"], "ready")
+        process.close.assert_called_once_with()
+
+    def test_real_plan_api_and_tray_keep_window_until_existing_helper_signals(self):
+        from desktop.api import PlanApi
+        from desktop.tray import Tray
+
+        forms = types.ModuleType("System.Windows.Forms")
+        forms.CloseReason = SimpleNamespace(UserClosing="user")
+        api = PlanApi()
+        api._mark_unknown({"kind": "active"})
+        tray = Tray(None, api)
+        api._tray = tray
+        tray.attached = True
+        tray._confirm_drafts = Mock(return_value=True)
+        tray._confirm_exit = Mock(return_value="keep")
+        tray._show = Mock()
+        tray._send = Mock()
+        process = Mock()
+        process.wait.return_value = False
+        self.assertFalse(self.client(process).close())
+        with patch.dict(sys.modules, {"System.Windows.Forms": forms}):
+            first = SimpleNamespace(Cancel=False, CloseReason="user")
+            tray._closing(None, first)
+            self.assertTrue(first.Cancel)
+            self.assertFalse(api._closing)
+            tray._confirm_drafts.assert_not_called()
+            tray._confirm_exit.assert_not_called()
+            tray._show.assert_called_once()
+            self.assertIn("稍后再次关闭", tray._send.call_args.args[0]["message"])
+            process.close.assert_not_called()
+
+            process.wait.return_value = True
+            retry = SimpleNamespace(Cancel=False, CloseReason="user")
+            tray._closing(None, retry)
+            self.assertFalse(retry.Cancel)
+            self.assertTrue(api._closing)
+            self.assertTrue(api._shutdown())
+        tray._confirm_exit.assert_called_once_with(True)
+        self.assertEqual([call.args for call in process.wait.call_args_list if call.args == (0,)], [(0,), (0,)])
+        process.close.assert_called_once_with()
+
+    def test_plan_api_rechecks_close_after_exit_choice_or_restore(self):
+        from desktop.api import HelperCloseBlocked, PlanApi
+
+        api = PlanApi()
+        api._mark_unknown({"kind": "active"})
+        process = Mock()
+        process.wait.return_value = False
+
+        def finish_close_choice(unknown):
+            self.assertTrue(unknown)
+            self.assertFalse(self.client(process).close())
+            return "keep"
+
+        with self.assertRaisesRegex(HelperCloseBlocked, "稍后再次关闭"):
+            api._begin_close(finish_close_choice)
+        self.assertFalse(api._closing)
+        # The fallback closing hook (no live tray attached) must refuse too.
+        self.assertFalse(api._can_close())
+        process.wait.return_value = True
+        self.assertTrue(api._begin_close(lambda _: "keep"))
+        self.assertTrue(api._shutdown())

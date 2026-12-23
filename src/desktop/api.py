@@ -34,6 +34,10 @@ class OperationBusy(RuntimeError):
     """No operation was started. A later deliberate submission is safe."""
 
 
+class HelperCloseBlocked(RuntimeError):
+    """A desktop close cannot transfer an unconfirmed writer lease."""
+
+
 class PlanApi:
     def __init__(self):
         self._lock = threading.Lock()
@@ -938,20 +942,41 @@ class PlanApi:
             self._monitor_paused = True
             self._close_monitor()
 
+    @staticmethod
+    def _require_helper_close_ready():
+        state = elevation.helper_drain_status()
+        if state == "pending":
+            raise HelperCloseBlocked("Windows 授权进程还未确认退出，窗口已保留。请稍后再次关闭。")
+        if state != "drained":
+            raise HelperCloseBlocked("Windows 未返回可核对的授权进程句柄，无法确认退出，窗口已保留。")
+
     def _can_close(self):
-        return not self._lock.locked()
+        if self._lock.locked():
+            return False
+        # The attached WinForms close hook shows the exact retry reason.
+        # Before attachment, fail closed as a fallback without pumping UI.
+        if not getattr(self._tray, "attached", False):
+            try:
+                self._require_helper_close_ready()
+            except HelperCloseBlocked:
+                return False
+        return True
 
     def _begin_close(self, choose=None):
         """Reserve the final exit after the native draft prompt has accepted."""
         if not self._lock.acquire(blocking=False):
             return False
         try:
+            self._require_helper_close_ready()
             status = self._switcher.status()
             if self._unknown_state or (status["engaged"] and not status["overridden"]):
                 decision = choose(self._unknown_state) if choose else None
                 if decision not in ("restore", "keep"):
                     return False
                 self._finish_decision(decision, status["round"], skip=False)
+            # Restoration can itself launch a helper; recheck after it, not
+            # just before opening the exit dialog.
+            self._require_helper_close_ready()
             self._closing = True
             return True
         finally:

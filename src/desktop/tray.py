@@ -185,12 +185,20 @@ class Tray:
                     return
             self.form.Hide()
             return
+        from desktop.api import HelperCloseBlocked
+
         try:
+            self.api._require_helper_close_ready()
             if not self._confirm_drafts():
                 args.Cancel = True
                 self._show()
                 return
             closed = self.api._begin_close(self._confirm_exit)
+        except HelperCloseBlocked as error:
+            args.Cancel = True
+            self._show()
+            self._send({"type": "close-busy", "message": str(error)})
+            return
         except Exception as error:
             args.Cancel = True
             self._show()
