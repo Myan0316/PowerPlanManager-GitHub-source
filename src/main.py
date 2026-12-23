@@ -56,17 +56,15 @@ def main(argv=None):
             raise ValueError("写入租约测试模式只能单独使用或与 --login 一同使用。")
         from desktop.instance import Instance
         with Instance(login=launch_arguments == ["--login"]) as instance:
-            if leased and not instance.primary:
-                raise RuntimeError("此配置已有运行实例，无法接管它的写入租约。请先退出该实例再重试。")
             if instance.primary:
                 from desktop.startup import webview2_version
                 webview2_version()
                 timings["runtime"] = round((perf_counter() - started) * 1000, 1)
                 from desktop.window import run
-                # The opt-in must not silently change ordinary launches, login
-                # registrations, helper invocations, or the read-only smoke window.
-                options = {"require_writer_lease": True} if leased else {}
-                run(instance=instance, started=started, timings=timings, **options)
+                # Old explicit flags remain valid aliases. All live primaries
+                # now take the same lease. A same-profile secondary already
+                # signalled the existing UI (unless login) via Instance.
+                run(instance=instance, started=started, timings=timings)
         return 0
     except Exception as error:
         from desktop.startup import show_startup_error

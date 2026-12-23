@@ -462,8 +462,8 @@ class PlanApiTests(unittest.TestCase):
                     self.api.review_multi_rule_runtime_readiness(no)
             status = self.api.review_multi_rule_runtime_readiness(True)
             self.assertEqual((status["session_lease"], status["journal"], status["candidate"]),
-                             ("not_requested", "invalid_provenance", "absent"))
-            self.assertIn("all_launches_not_fenced", status["blockers"])
+                             ("not_held", "invalid_provenance", "absent"))
+            self.assertIn("session_lease_unverified", status["blockers"])
             self.assertIn("journal_provenance_unverified", status["blockers"])
             inventory.assert_not_called()
             activate.assert_not_called()
@@ -491,7 +491,7 @@ class PlanApiTests(unittest.TestCase):
                 patch.object(RuleWriteJournal, "initialize") as initialize:
             status = self.api.review_multi_rule_runtime_readiness(True)
             self.assertEqual((status["session_lease"], status["candidate_count"], status["candidate"]),
-                             ("opt_in_held", 1, "verified_snapshot"))
+                             ("desktop_held", 1, "verified_snapshot"))
             self.assertEqual(status["legacy"], "round_active")
             self.assertEqual(status["status"], "blocked")
             self.assertTrue(status["read_only"])
@@ -508,7 +508,7 @@ class PlanApiTests(unittest.TestCase):
             static_only = self.api.review_multi_rule_runtime_readiness(True)
             self.assertFalse(static_only["activation_available"])
             self.assertEqual(set(static_only["blockers"]), {
-                "all_launches_not_fenced", "runtime_not_connected", "journal_not_connected", "journal_provenance_unverified",
+                "runtime_not_connected", "journal_not_connected", "journal_provenance_unverified",
             })
             activate.assert_not_called()
             stop.assert_not_called()

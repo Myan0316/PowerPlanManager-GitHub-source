@@ -8,7 +8,6 @@ import subprocess
 import threading
 import time
 import uuid
-import winreg
 
 import webview
 
@@ -631,14 +630,14 @@ class PlanApi:
         if requested is not True:
             raise ValueError("请明确选择检查多规则运行条件。")
 
-        lease_status = "not_requested"
+        lease_status = "not_held"
         lease = self._session_writer_lease
         if lease is not None:
             lease_status = "unverified"
             try:
                 with lease.operation() as owned:
                     if owned is True:
-                        lease_status = "opt_in_held"
+                        lease_status = "desktop_held"
             except (OSError, RuntimeError, ValueError):
                 pass
 
@@ -686,10 +685,10 @@ class PlanApi:
         else:
             legacy_status = "disabled"
 
-        # An optional lifetime claim is not a global fence. These are real
-        # integration gaps, not options an external renderer can authorize.
-        blockers = ["all_launches_not_fenced", "runtime_not_connected", "journal_not_connected"]
-        if lease_status != "opt_in_held":
+        # Live launches of this build cooperate. The lifetime lease is still
+        # not a fence against older builds, other sessions or external tools.
+        blockers = ["runtime_not_connected", "journal_not_connected"]
+        if lease_status != "desktop_held":
             blockers.append("session_lease_unverified")
         if journal_status == "invalid_provenance":
             blockers.append("journal_provenance_unverified")
@@ -1079,12 +1078,7 @@ class PlanApi:
             webview.windows[0].confirm_close = bool(pending)
 
     def system_accent(self):
-        try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM") as key:
-                color, _ = winreg.QueryValueEx(key, "AccentColor")
-            return f"#{color & 255:02x}{color >> 8 & 255:02x}{color >> 16 & 255:02x}"
-        except OSError:
-            return "#2563eb"
+        return appearance.system_accent()
 
     def _activated(self, plan_id, previous):
         self._switcher.note_manual_switch(plan_id)

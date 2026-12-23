@@ -223,9 +223,9 @@ function fixture() {
     review_multi_rule_runtime_readiness:async confirmed=>{
       test.readinessChecks.push(confirmed);
       if(confirmed!==true) throw Error("Missing explicit readiness inspection");
-      return {status:"blocked",read_only:true,armed:false,activation_available:false,session_lease:"opt_in_held",
+      return {status:"blocked",read_only:true,armed:false,activation_available:false,session_lease:"desktop_held",
         candidate:"verified_snapshot",candidate_count:test.stagedCandidate.length,journal:"invalid_provenance",
-        legacy:"round_active",blockers:["all_launches_not_fenced","runtime_not_connected",
+        legacy:"round_active",blockers:["runtime_not_connected",
           "journal_not_connected","journal_provenance_unverified","legacy_round_active"]};
     },
     preview_processes: async (existing, incoming) => {
@@ -374,17 +374,50 @@ function geometry(scale) {
   const browser = await chromium.launch({channel:"chrome",headless:true});
   const report = {version:browser.version(), checks:[], errors:[], layout:[], failures:[]};
   const dismissNext = new WeakSet();
-  const testPage = async (density = 1) => {
+  const testPage = async (density = 1, smokeOnly = false) => {
     const page = await browser.newPage({viewport:{width:924,height:581}, deviceScaleFactor:density});
     page.setDefaultTimeout(4000);
     page.on("pageerror", e => report.errors.push(e.stack));
     page.on("dialog", d => dismissNext.delete(page) ? d.dismiss() : d.accept());
-    await page.addInitScript(fixture);
+    if (smokeOnly) {
+      // Mirror the packaged hidden startup bridge. The full dashboard must
+      // boot and refresh with no PlanApi, policy state or generic writer.
+      await page.addInitScript({content:`(${fixture.toString()})(); (() => {
+        const original = window.pywebview.api;
+        window.fixture.smokeReads = 0;
+        window.pywebview.api = {
+          operation: async (action, values) => {
+            if (action !== "appearance" || !values || Object.keys(values).length) throw Error("Read-only smoke");
+            return original.operation(action, values);
+          },
+          system_accent: original.system_accent,
+          plan_overview: async () => {
+            ++window.fixture.smokeReads;
+            return original.plan_overview();
+          },
+        };
+      })();`});
+    } else await page.addInitScript(fixture);
     await page.goto(url);
     await page.waitForFunction(() => document.querySelector("#plans").dataset.status === "ready" && !busy);
     return page;
   };
   try {
+    const smoke = await testPage(1, true);
+    assert.equal(await smoke.evaluate(() => fixture.smokeReads), 1);
+    const refreshStarted = await smoke.evaluate(() => {
+      const button = document.querySelector("#refresh");
+      button.click();
+      return busy === true && document.querySelector("#plans").dataset.status === "loading";
+    });
+    assert.equal(refreshStarted, true);
+    await smoke.waitForFunction(() => fixture.smokeReads === 2 &&
+        document.querySelector("#plans").dataset.status === "ready" && !busy);
+    assert.equal(await smoke.locator("#active-plan").textContent(), "日常办公");
+    assert.deepEqual(await smoke.evaluate(() => fixture.writes), []);
+    await smoke.close();
+    report.checks.push("packaged hidden read-only bridge supports dashboard boot and a fresh refresh");
+
     const p = await testPage();
     const click = selector => p.locator(selector).click();
     const idle = () => p.waitForFunction(() => !working && !busy);
@@ -705,9 +738,9 @@ function geometry(scale) {
     await settingsDialog.getByRole("button",{name:"检查多规则运行条件",exact:true}).click();
     await settingsIdle();
     await settingsDialog.getByRole("heading",{name:"多规则运行条件（只读）"}).waitFor();
-    await settingsDialog.getByText(/当前试验会话已取得写入租约；它不能约束普通启动/).waitFor();
+    await settingsDialog.getByText(/本版本普通启动和登录启动共用租约；旧版本、其他 Windows 会话和外部工具不受约束/).waitFor();
     const blockers=settingsDialog.getByRole("list",{name:"阻止多规则运行的条件"});
-    await blockers.getByText("写入日志尚未接入桌面启动恢复。",{exact:true}).waitFor();
+    await blockers.getByText("尚未接入多规则日志的本机恢复确认。",{exact:true}).waitFor();
     await blockers.getByText("必须先处理旧单规则正在运行或尚未结束的一轮。",{exact:true}).waitFor();
     assert.equal(await settingsDialog.getByRole("button",{name:"启用多规则",exact:true}).count(),0);
     assert.deepEqual(await read("readinessChecks"),[true]);

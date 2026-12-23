@@ -1,4 +1,4 @@
-"""Opt-in desktop lease routing and shutdown ordering; no native system writes."""
+"""Desktop lease routing and shutdown ordering; no native system writes."""
 
 import importlib.util
 from pathlib import Path
@@ -30,28 +30,24 @@ class LeaseDispatchTests(unittest.TestCase):
                                               webview2_version=Mock(), show_startup_error=self.error),
         }))
 
-    def test_opt_in_dispatch_same_for_source_and_packaged_launch(self):
+    def test_primary_dispatch_same_for_source_and_packaged_launch(self):
         for frozen in (False, True):
-            for flags in (["--session-writer-lease"], ["--login", "--session-writer-lease"],
-                          ["--session-writer-lease", "--login"]):
+            for flags in ([], ["--login"], ["--session-writer-lease"], ["--login", "--session-writer-lease"],
+                          ["--session-writer-lease", "--login"], ["--old-flag"]):
                 with self.subTest(frozen=frozen, flags=flags), patch.object(sys, "frozen", frozen, create=True), \
                         patch.object(sys, "argv", ["PowerPlanManager.exe" if frozen else "src/main.py", *flags]):
                     self.assertEqual(entry.main(), 0)
                 self.assertEqual(self.gateway.call_args.kwargs, {"login": "--login" in flags})
-                self.assertIs(self.run.call_args.kwargs["require_writer_lease"], True)
+                self.assertEqual(set(self.run.call_args.kwargs), {"instance", "started", "timings"})
+                self.assertIs(self.run.call_args.kwargs["instance"], self.instance.__enter__.return_value)
 
-    def test_existing_desktop_login_and_secondary_instance_paths_are_unchanged(self):
-        for flags in ([], ["--login"], ["--old-flag"]):
+    def test_same_profile_secondary_stops_at_instance_before_any_writer_lease(self):
+        self.instance.__enter__.return_value.primary = False
+        for flags in ([], ["--login"], ["--session-writer-lease"], ["--login", "--session-writer-lease"]):
             with self.subTest(flags=flags):
                 self.assertEqual(entry.main(flags), 0)
-                self.assertNotIn("require_writer_lease", self.run.call_args.kwargs)
-                self.assertEqual(self.gateway.call_args.kwargs, {"login": flags == ["--login"]})
-        self.run.reset_mock()
-        self.instance.__enter__.return_value.primary = False
-        self.assertEqual(entry.main([]), 0)
+                self.assertEqual(self.gateway.call_args.kwargs, {"login": "--login" in flags})
         self.error.assert_not_called()
-        self.assertEqual(entry.main(["--session-writer-lease"]), 1)
-        self.assertIn("已有运行实例", str(self.error.call_args.args[0]))
         self.run.assert_not_called()
 
     def test_helper_precedence_smoke_and_invalid_opt_in_have_no_desktop_writer(self):
@@ -111,24 +107,45 @@ class LeaseLifecycleTests(unittest.TestCase):
         self.events.append("release")
 
     def test_lease_claim_precedes_construction_and_releases_after_drain(self):
-        self.module.run(require_writer_lease=True)
+        self.module.run()
         self.assertEqual(self.events, ["acquire", "construct", "window", "start", "drain", "release"])
         self.assertIs(self.create.call_args.kwargs["api"]._session_writer_lease, self.lease)
 
-    def test_default_does_not_acquire_lease(self):
-        self.module.run()
-        self.claim.assert_not_called()
-        self.assertEqual(self.events, ["construct", "window", "start", "drain"])
-        self.assertIsNone(self.create.call_args.kwargs["api"]._session_writer_lease)
+    def test_real_entry_ordinary_and_login_contenders_show_error_without_writer(self):
+        self.claim.side_effect = None
+        self.claim.return_value = None
+        instance = MagicMock()
+        instance.__enter__.return_value = SimpleNamespace(primary=True)
+        gateway = Mock(return_value=instance)
+        error = Mock()
+        with patch.dict(sys.modules, {
+            "desktop.window": self.module,
+            "desktop.instance": SimpleNamespace(Instance=gateway),
+            "desktop.startup": SimpleNamespace(unblock_package=Mock(return_value={"failed": []}),
+                                               unblock_error_text=Mock(), webview2_version=Mock(),
+                                               show_startup_error=error),
+        }):
+            for args in ([], ["--login"], ["--session-writer-lease"]):
+                with self.subTest(args=args):
+                    self.assertEqual(entry.main(args), 1)
+                    self.assertEqual(gateway.call_args.kwargs, {"login": "--login" in args})
+                    self.assertRegex(str(error.call_args.args[0]), "已有.*写入租约")
+            instance.__enter__.return_value.primary = False
+            self.claim.reset_mock()
+            self.assertEqual(entry.main([]), 0)
+            self.claim.assert_not_called()
+        self.assertEqual(error.call_count, 3)
+        self.factory.assert_not_called()
+        self.webview.start.assert_not_called()
 
     def test_contention_or_native_failure_never_constructs_or_starts_a_writer(self):
         self.claim.side_effect = None
         self.claim.return_value = None
         with self.assertRaisesRegex(RuntimeError, "已有.*写入租约"):
-            self.module.run(require_writer_lease=True)
+            self.module.run()
         self.claim.side_effect = OSError("native unavailable")
         with self.assertRaisesRegex(RuntimeError, "无法确认写入租约"):
-            self.module.run(require_writer_lease=True)
+            self.module.run()
         self.factory.assert_not_called()
         self.webview.start.assert_not_called()
         self.lease.close_after_shutdown.assert_not_called()
@@ -136,9 +153,17 @@ class LeaseLifecycleTests(unittest.TestCase):
     def test_window_failure_still_drains_before_releasing_lease(self):
         self.create.side_effect = OSError("window failed")
         with self.assertRaisesRegex(OSError, "window failed"):
-            self.module.run(require_writer_lease=True)
+            self.module.run()
         self.assertEqual(self.events, ["acquire", "construct", "drain", "release"])
         self.webview.start.assert_not_called()
+
+    def test_constructor_failure_releases_lease_without_starting_webview(self):
+        self.factory.side_effect = OSError("cannot construct")
+        with self.assertRaisesRegex(OSError, "cannot construct"):
+            self.module.run()
+        self.assertEqual(self.events, ["acquire", "release"])
+        self.webview.start.assert_not_called()
+        self.api._shutdown.assert_not_called()
 
     def test_failed_or_unproven_drain_never_releases_lease(self):
         for drain in (False, None, RuntimeError("drain failed")):
@@ -146,7 +171,7 @@ class LeaseLifecycleTests(unittest.TestCase):
                 self.api._shutdown.side_effect = drain if isinstance(drain, RuntimeError) else None
                 self.api._shutdown.return_value = drain
                 with self.assertRaisesRegex(RuntimeError, "租约将保留|drain failed"):
-                    self.module.run(require_writer_lease=True)
+                    self.module.run()
         self.lease.close_after_shutdown.assert_not_called()
 
 

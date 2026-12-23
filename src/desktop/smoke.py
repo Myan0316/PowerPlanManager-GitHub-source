@@ -19,6 +19,40 @@ _START_REFRESH = """
 """
 
 
+class _ReadOnlySmokeApi:
+    """Only the bridge calls exercised by boot/refresh, no PlanApi delegate."""
+    def operation(self, action, values):
+        if type(action) is not str or action != "appearance" or type(values) is not dict or values:
+            raise ValueError("只读启动检查只支持读取外观。")
+        from core import appearance
+
+        return {"value": appearance.read_appearance(), "backup": None}
+
+    def system_accent(self):
+        from core import appearance
+
+        return appearance.system_accent()
+
+    def plan_overview(self, reconcile=True):
+        if type(reconcile) is not bool:
+            raise ValueError("启动检查的刷新标记无效。")
+        from core import power_plans
+
+        # The renderer's refresh flag is accepted for compatibility, but
+        # check mode has no write or pending recovery to reconcile.
+        try:
+            plans = power_plans.list_plans()
+        except power_plans.PlanListError as error:
+            return {"status": "partial" if error.plans else "failed", "plans": error.plans,
+                    "message": str(error)}
+        except (OSError, ValueError, RuntimeError) as error:
+            return {"status": "failed", "plans": [], "message": str(error)}
+        return {"status": "ready", "plans": plans, "message": ""}
+
+    def _can_close(self):
+        return True
+
+
 def _identity(rows):
     """Compare rendered names and IDs without exporting a user's plan list."""
     data = json.dumps(sorted(rows), ensure_ascii=True, separators=(",", ":"))
@@ -33,7 +67,7 @@ def run(output):
     result=diagnose()
     if not result['passed']:
         save_report(output,result); return 1
-    window=create_main_window(hidden=True)
+    window=create_main_window(hidden=True, api=_ReadOnlySmokeApi())
     def expired():
         result.update(passed=False,error='native startup timed out')
         save_report(output,result); os._exit(124)

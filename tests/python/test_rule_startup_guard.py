@@ -159,10 +159,14 @@ class StartupTests(unittest.TestCase):
             seen.append(api.plan_overview())
             self.assertTrue(api.home_status()["unknown"])
 
+        lease = Mock()
         with patch.object(window.webview, "start", side_effect=render, create=True), \
+                patch("desktop.rule_runtime_ports.DesktopWriterLease.acquire", return_value=lease) as acquire, \
                 patch("desktop.autoswitch.AutoSwitcher.start") as start:
             window.run()
         self.assertEqual(seen[0]["plans"], self.inventory)
+        acquire.assert_called_once_with()
+        lease.close_after_shutdown.assert_called_once_with()
         start.assert_not_called()
         self.active_write.assert_not_called()
 

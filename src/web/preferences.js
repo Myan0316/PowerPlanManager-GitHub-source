@@ -814,9 +814,9 @@ const preferences = (() => {
           const checked = await api.review_multi_rule_runtime_readiness(true);
           runtime.append(element("h4", "多规则运行条件（只读）"));
           const lease = {
-            opt_in_held: "当前试验会话已取得写入租约；它不能约束普通启动、旧版本或外部工具。",
-            not_requested: "本次为普通启动，没有取得试验写入租约。",
-            unverified: "本次会话的试验写入租约无法核对。",
+            desktop_held: "本次已取得桌面写入租约。本版本普通启动和登录启动共用租约；旧版本、其他 Windows 会话和外部工具不受约束。",
+            not_held: "本次没有桌面写入租约。",
+            unverified: "本次会话的桌面写入租约无法核对。",
           };
           const legacy = {
             round_active: "旧单规则仍有一轮未结束，本次检查不会停止或接管。",
@@ -837,12 +837,11 @@ const preferences = (() => {
           const candidate = candidates[checked.candidate] || "待用配置仍有项目无法核对。";
           runtime.append(element("p", (checked.candidate_count ? checked.candidate_count + " 条 · " : "") + candidate));
           const reasons = {
-            all_launches_not_fenced: "尚未把所有启动路径纳入同一写入互斥。",
             runtime_not_connected: "多规则运行器尚未接管旧规则。",
             journal_not_connected: "尚未接入多规则日志的本机恢复确认。",
             startup_recovery_required: "已触发启动写入保护，普通刷新不能解除。",
             journal_provenance_unverified: "无法确认过去是否启用过多规则；没有日志也不能视为安全。",
-            session_lease_unverified: "本次会话缺少已核对的试验租约。",
+            session_lease_unverified: "本次会话缺少已核对的桌面租约。",
             candidate_not_verified: "缺少已核对且仍停用的待用配置。",
             legacy_round_active: "必须先处理旧单规则正在运行或尚未结束的一轮。",
             power_write_unconfirmed: "有计划写入结果未确认；请先在现有页面刷新核对。",

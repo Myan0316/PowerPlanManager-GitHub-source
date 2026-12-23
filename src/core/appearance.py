@@ -15,6 +15,18 @@ WORKSPACES = ("normal", "pro")
 MAX_BYTES = 4096
 
 
+def system_accent():
+    """Read the Windows accent without constructing a desktop writer."""
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM") as key:
+            color, _ = winreg.QueryValueEx(key, "AccentColor")
+            return f"#{color & 255:02x}{color >> 8 & 255:02x}{color >> 16 & 255:02x}"
+    except OSError:
+        return "#2563eb"
+
+
 def read_appearance(path=None):
     target = Path(path) if path is not None else appearance_file()
     try:
