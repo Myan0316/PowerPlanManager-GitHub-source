@@ -5,15 +5,17 @@ user records or anchors are read. The production classifier has no writer.
 """
 
 from collections import ChainMap
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import ctypes as C
 from dataclasses import dataclass, replace
+from enum import Enum
+import io
 import os
 import re
 import subprocess
 import sys
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import support  # noqa: F401
@@ -29,6 +31,26 @@ _WORKER = "--ppm-hosted-existing-directory-fixture-worker"
 _NONCE = re.compile(r"ppm-system-path-[a-f0-9]{32}")
 _FLAG = "PPM_CI_RULE_SYSTEM_EXISTING_FIXTURE"
 _STATES = (path.SystemPathStatus.PARENT_ONLY, path.SystemPathStatus.OBSERVED_DIRECTORY)
+_DIRECT_DEVICE = re.compile(path._DEVICE, re.I | re.ASCII)
+
+
+class _Reason(Enum):
+    NOT_SYSTEM_VOLUME = "not_system_volume"
+    TEMP_UNVERIFIED = "temp_parent_unverified"
+    OWNER_MISMATCH = "owner_mismatch"
+    OWNER_UNVERIFIED = "owner_unverified"
+    ACTUAL_UNVERIFIED = "actual_app_data_unverified"
+    FIXTURE_NOT_OBSERVED = "fixture_not_observed"
+    CLEANUP_UNKNOWN = "cleanup_unknown"
+    WORKER_TIMEOUT = "worker_timeout"
+    NATIVE_PENDING = "native_pending"
+    OTHER = "other"
+
+
+class _Blocked(AssertionError):
+    def __init__(self, reason):
+        super().__init__(reason.value)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -121,7 +143,12 @@ def _fixture_ops(kernel, ntdll, advapi, pending_exit):
             if not 1 <= head[1] <= 15 or offset + nbytes > size:
                 return False
             token._require_no_thread_token(t, thread, (process, thread))
-            return _owner_sid(C.string_at(owner, nbytes)) == sid
+            owner_sid = _owner_sid(C.string_at(owner, nbytes))
+            if owner_sid is None:
+                return False
+            if owner_sid != sid:
+                raise _Blocked(_Reason.OWNER_MISMATCH)
+            return True
         finally:
             if free(descriptor):
                 raise AssertionError("fixture owner query could not release metadata")
@@ -143,6 +170,23 @@ def _at_path(ports, candidate):
                    configured=lambda: candidate + "\\PowerPlanManager")
 
 
+def _temp_inputs(ports, candidate, system_device=None):
+    if (type(candidate) is not str or len(candidate) >= path._MAX_CAPACITY or not _supported_spelling(candidate)):
+        raise _Blocked(_Reason.TEMP_UNVERIFIED)
+    if system_device is not None:
+        target = ports.dos_target(candidate[:2])
+        # Only positively identifying a *different direct disk-volume device*
+        # proves an off-system volume. Null, shares and aliases are unknown.
+        if type(target) is not str or not _DIRECT_DEVICE.fullmatch(target):
+            raise _Blocked(_Reason.TEMP_UNVERIFIED)
+        if target.translate(path._FOLD_ASCII) != system_device:
+            raise _Blocked(_Reason.NOT_SYSTEM_VOLUME)
+    try:
+        return path._inputs(_at_path(ports, candidate))
+    except path._Rejected:
+        raise _Blocked(_Reason.TEMP_UNVERIFIED) from None
+
+
 def _check_child(ports, handle, previous, name):
     value = path._inspect(ports, handle)
     if value[:3] != (previous[0], previous[1] + (name,), previous[2]) or value[3] == previous[3]:
@@ -156,7 +200,7 @@ def _opened(ports, opener, retained, stack, parent, name, optional=False):
 
 @contextmanager
 def _runner_parent(ports, ops, candidate):
-    inputs = path._inputs(_at_path(ports, candidate))
+    inputs = _temp_inputs(ports, candidate)
     _, _, device, parts = inputs
     retained = {}
     with ExitStack() as stack:
@@ -174,10 +218,11 @@ def _runner_parent(ports, ops, candidate):
             retained[child], parent = value, child
 
         def verify_parent():
-            if (path._inputs(_at_path(ports, candidate)) != inputs or not path._root_agrees(ports, root, device)
-                    or any(path._inspect(ports, handle) != prior for handle, prior in retained.items())
-                    or not ops.same_user_owner(parent)):
-                raise AssertionError("runner temporary parent ownership or identity not verified")
+            if (_temp_inputs(ports, candidate) != inputs or not path._root_agrees(ports, root, device)
+                    or any(path._inspect(ports, handle) != prior for handle, prior in retained.items())):
+                raise _Blocked(_Reason.TEMP_UNVERIFIED)
+            if ops.same_user_owner(parent) is not True:
+                raise _Blocked(_Reason.OWNER_UNVERIFIED)
 
         verify_parent()
         yield parent, retained, verify_parent
@@ -211,7 +256,7 @@ def _verify_fixture(ports, ops, candidate, nonce):
     if type(nonce) is not str or not _NONCE.fullmatch(nonce):
         raise AssertionError("invalid randomized fixture identity")
     _, _, app_device, app_parts = path._inputs(ports)
-    _, _, temp_device, temp_parts = path._inputs(_at_path(ports, candidate))
+    _, _, temp_device, temp_parts = _temp_inputs(ports, candidate, system_device=app_device)
     actual = tuple(part.translate(path._FOLD_ASCII) for part in app_parts)
     scratch = tuple(part.translate(path._FOLD_ASCII) for part in temp_parts[:-1])
     common = min(len(actual), len(scratch))
@@ -244,14 +289,19 @@ def _verify_fixture(ports, ops, candidate, nonce):
                     seen[handle], current = identity, handle
             local = candidate + "\\" + nonce + "\\Local"
             if path.classify_supplied_system_path(_at_path(ports, local)).classification is not path.SystemPathStatus.OBSERVED_DIRECTORY:
-                raise AssertionError("the directory classifier did not observe the complete fixture")
+                raise _Blocked(_Reason.FIXTURE_NOT_OBSERVED)
             check()
         finally:
             # A failed structural identity match isn't a cleanup license; only
             # recorded exact identities get considered even after a partial setup.
-            if records and not uncertain_close:
-                check()
-                _cleanup_owned(ports, ops, parent, retained, records)
+            if uncertain_close:
+                raise _Blocked(_Reason.CLEANUP_UNKNOWN) from None
+            if records:
+                try:
+                    check()
+                    _cleanup_owned(ports, ops, parent, retained, records)
+                except Exception:
+                    raise _Blocked(_Reason.CLEANUP_UNKNOWN) from None
 
 
 def _enabled(environ=os.environ):
@@ -268,32 +318,59 @@ def _evidence(status):
             f"status=observed_directory cleanup=confirmed real_app_data={status.value}\n")
 
 
+def _failure_line(reason):
+    return f"fixture_reason={reason.value}\n"
+
+
+def _failed_worker_reason(result):
+    if result.stdout == "" and result.returncode == 87 and result.stderr == "":
+        return _Reason.NATIVE_PENDING
+    if result.stdout == "" and result.returncode == 1:
+        return next((reason for reason in _Reason if result.stderr == _failure_line(reason)), _Reason.OTHER)
+    return _Reason.OTHER
+
+
+def _blocked(reason):
+    # Never relay paths, SIDs, arbitrary exception text, or a success marker.
+    sys.stderr.write(_failure_line(reason))
+    return 1
+
+
 @unittest.skipUnless(_enabled(), "requires separate opt-in for an isolated hosted Windows directory fixture")
 class WindowsExistingSystemDirectoryFixtureTests(unittest.TestCase):
     def test_isolated_complete_directory_and_actual_host_profile_separately(self):
-        result = subprocess.run(_command(), stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
-                                timeout=25, close_fds=True, check=False)
-        self.assertEqual(result.returncode, 0, "isolated directory fixture was blocked or not verified")
-        self.assertFalse(result.stderr, "isolated directory worker wrote to stderr")
-        self.assertTrue(result.stdout in {_evidence(status) for status in _STATES}, "no exact fixture evidence")
+        try:
+            result = subprocess.run(_command(), stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+                                    timeout=25, close_fds=True, check=False)
+        except subprocess.TimeoutExpired:
+            raise self.failureException(_failure_line(_Reason.WORKER_TIMEOUT).strip()) from None
+        except (OSError, UnicodeError):
+            raise self.failureException(_failure_line(_Reason.OTHER).strip()) from None
+        if result.returncode != 0 or result.stderr != "" or result.stdout not in {_evidence(status) for status in _STATES}:
+            self.fail(_failure_line(_failed_worker_reason(result)).strip())
         sys.stdout.write(result.stdout)
 
 
 def _worker():
     if __name__ != "__main__" or sys.argv[1:] != [_WORKER] or not _enabled():
         return 2
-    pending_exit = lambda: os._exit(87)
-    kernel = C.WinDLL("kernel32.dll", winmode=0x800)
-    ntdll = C.WinDLL("ntdll.dll", winmode=0x800)
-    advapi = C.WinDLL("advapi32.dll", winmode=0x800)
-    ports = source._native_ports_from_libraries(kernel, ntdll, pending_exit)
-    actual = path.classify_supplied_system_path(ports).classification
-    if actual not in _STATES:
-        return 1
-    _verify_fixture(ports, _fixture_ops(kernel, ntdll, advapi, pending_exit), os.environ.get("RUNNER_TEMP"),
-                    "ppm-system-path-" + uuid4().hex)
-    if path.classify_supplied_system_path(ports).classification is not actual:
-        return 1
+    try:
+        pending_exit = lambda: os._exit(87)
+        kernel = C.WinDLL("kernel32.dll", winmode=0x800)
+        ntdll = C.WinDLL("ntdll.dll", winmode=0x800)
+        advapi = C.WinDLL("advapi32.dll", winmode=0x800)
+        ports = source._native_ports_from_libraries(kernel, ntdll, pending_exit)
+        actual = path.classify_supplied_system_path(ports).classification
+        if actual not in _STATES:
+            return _blocked(_Reason.ACTUAL_UNVERIFIED)
+        _verify_fixture(ports, _fixture_ops(kernel, ntdll, advapi, pending_exit), os.environ.get("RUNNER_TEMP"),
+                        "ppm-system-path-" + uuid4().hex)
+        if path.classify_supplied_system_path(ports).classification is not actual:
+            return _blocked(_Reason.ACTUAL_UNVERIFIED)
+    except _Blocked as failure:
+        return _blocked(failure.reason)
+    except (Exception, SystemExit):
+        return _blocked(_Reason.OTHER)
     sys.stdout.write(_evidence(actual))
     return 0
 
@@ -400,6 +477,27 @@ class SystemDirectoryFixtureContractTests(unittest.TestCase):
                 _verify_fixture(v.ports, v.ops, candidate, self.nonce)
             self.assertFalse(v.created or v.deleted or v.handles)
 
+    def test_definite_other_volume_is_distinct_from_unknown_and_owner_mismatch(self):
+        for alias, expected in (("\\Device\\HarddiskVolume9", _Reason.NOT_SYSTEM_VOLUME),
+                                ("\\Device\\Mup\\outside\\share", _Reason.TEMP_UNVERIFIED),
+                                (None, _Reason.TEMP_UNVERIFIED)):
+            v = _MemoryVolume()
+            v.ports.dos_target.side_effect = lambda drive: v.device if drive == "C:" else alias
+            with self.assertRaises(_Blocked) as failure:
+                _verify_fixture(v.ports, v.ops, "D:\\scratch", self.nonce)
+            self.assertIs(failure.exception.reason, expected)
+            self.assertFalse(v.created or v.deleted or v.handles)
+        for outcome, expected in ((False, _Reason.OWNER_UNVERIFIED), (_Blocked(_Reason.OWNER_MISMATCH), _Reason.OWNER_MISMATCH)):
+            v = _MemoryVolume()
+            if isinstance(outcome, Exception):
+                v.ops.same_user_owner.side_effect = outcome
+            else:
+                v.ops.same_user_owner.return_value = outcome
+            with self.assertRaises(_Blocked) as failure:
+                _verify_fixture(v.ports, v.ops, v.temp, self.nonce)
+            self.assertIs(failure.exception.reason, expected)
+            self.assertFalse(v.created or v.deleted or v.handles)
+
     def test_collision_is_not_owned_and_changed_object_never_deleted(self):
         v = _MemoryVolume()
         colliding = ("runner", "scratch", self.nonce)
@@ -418,7 +516,7 @@ class SystemDirectoryFixtureContractTests(unittest.TestCase):
             return v.open_delete(parent, name)
 
         v.ops = replace(v.ops, open_delete=changed)
-        with self.assertRaisesRegex(AssertionError, "identity changed"):
+        with self.assertRaisesRegex(_Blocked, "^cleanup_unknown$"):
             _verify_fixture(v.ports, v.ops, v.temp, self.nonce)
         self.assertEqual(v.deleted, [])
         self.assertFalse(v.handles)
@@ -426,7 +524,7 @@ class SystemDirectoryFixtureContractTests(unittest.TestCase):
     def test_failed_disposition_never_attempts_parent_deletion(self):
         v = _MemoryVolume()
         v.remove_allowed = False
-        with self.assertRaisesRegex(AssertionError, "not confirmed empty and removed"):
+        with self.assertRaisesRegex(_Blocked, "^cleanup_unknown$"):
             _verify_fixture(v.ports, v.ops, v.temp, self.nonce)
         self.assertEqual(v.deleted, [v.created[-1]])
         self.assertFalse(v.handles)
@@ -434,7 +532,7 @@ class SystemDirectoryFixtureContractTests(unittest.TestCase):
     def test_owner_change_before_cleanup_stops_without_disposing_anything(self):
         v = _MemoryVolume()
         v.ops.same_user_owner.side_effect = [True, False, False]
-        with self.assertRaisesRegex(AssertionError, "ownership or identity"):
+        with self.assertRaisesRegex(_Blocked, "^cleanup_unknown$"):
             _verify_fixture(v.ports, v.ops, v.temp, self.nonce)
         self.assertEqual(len(v.created), 3)
         self.assertEqual(v.deleted, [])
@@ -470,6 +568,56 @@ class SystemDirectoryFixtureContractTests(unittest.TestCase):
         result = subprocess.run(_command(), stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
                                 timeout=20, close_fds=True, check=False, env=dict(os.environ, **{_FLAG: "0"}))
         self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "", ""))
+
+    def test_worker_reports_only_fixed_reason_for_known_and_unknown_exceptions(self):
+        v = _MemoryVolume()
+        actual = path.SuppliedPathSample(path.SystemPathStatus.PARENT_ONLY)
+        for problem, expected in ((_Blocked(_Reason.NOT_SYSTEM_VOLUME), _Reason.NOT_SYSTEM_VOLUME),
+                                  (_Blocked(_Reason.OWNER_MISMATCH), _Reason.OWNER_MISMATCH),
+                                  (_Blocked(_Reason.CLEANUP_UNKNOWN), _Reason.CLEANUP_UNKNOWN),
+                                  (RuntimeError("D:\\sensitive S-1-5-21-123\n" + _evidence(actual.classification)), _Reason.OTHER)):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch(__name__ + "._enabled", return_value=True), patch.object(sys, "argv", [__file__, _WORKER]), patch.object(
+                    C, "WinDLL", create=True, return_value=Mock()), patch.object(
+                    source, "_native_ports_from_libraries", return_value=v.ports), patch.object(
+                    path, "classify_supplied_system_path", return_value=actual), patch(
+                    __name__ + "._fixture_ops", return_value=v.ops), patch(__name__ + "._verify_fixture", side_effect=problem), patch.dict(
+                    globals(), {"__name__": "__main__"}), redirect_stdout(stdout), redirect_stderr(stderr):
+                self.assertEqual(_worker(), 1)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertEqual(stderr.getvalue(), _failure_line(expected))
+
+    def test_parent_keeps_red_failure_and_never_relays_arbitrary_worker_output(self):
+        test = WindowsExistingSystemDirectoryFixtureTests("test_isolated_complete_directory_and_actual_host_profile_separately")
+        marker = _evidence(path.SystemPathStatus.PARENT_ONLY)
+        for code, stdout, stderr, reason in (
+                (1, "", _failure_line(_Reason.NOT_SYSTEM_VOLUME), _Reason.NOT_SYSTEM_VOLUME),
+                (1, "", _failure_line(_Reason.OWNER_MISMATCH), _Reason.OWNER_MISMATCH),
+                (1, "", _failure_line(_Reason.CLEANUP_UNKNOWN), _Reason.CLEANUP_UNKNOWN),
+                (1, "", "D:\\private user-sid \n" + marker, _Reason.OTHER),
+                (1, "", _failure_line(_Reason.NOT_SYSTEM_VOLUME) * 2, _Reason.OTHER),
+                (1, marker, _failure_line(_Reason.OWNER_MISMATCH), _Reason.OTHER),
+                (0, marker, _failure_line(_Reason.OWNER_MISMATCH), _Reason.OTHER),
+                (87, "", "", _Reason.NATIVE_PENDING)):
+            capture = io.StringIO()
+            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], code, stdout, stderr)), redirect_stdout(capture):
+                with self.assertRaises(AssertionError) as failed:
+                    test.test_isolated_complete_directory_and_actual_host_profile_separately()
+            self.assertEqual(str(failed.exception), _failure_line(reason).strip())
+            self.assertEqual(capture.getvalue(), "")
+        capture = io.StringIO()
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, marker, "")), redirect_stdout(capture):
+            test.test_isolated_complete_directory_and_actual_host_profile_separately()
+        self.assertEqual(capture.getvalue(), marker)
+
+    def test_parent_timeout_and_launch_error_suppress_command_or_partial_evidence(self):
+        test = WindowsExistingSystemDirectoryFixtureTests("test_isolated_complete_directory_and_actual_host_profile_separately")
+        for error, reason in ((subprocess.TimeoutExpired("D:\\private-command", 25, output=b"private evidence"), _Reason.WORKER_TIMEOUT),
+                              (OSError("private command or path"), _Reason.OTHER)):
+            with patch.object(subprocess, "run", side_effect=error), self.assertRaises(AssertionError) as failed:
+                test.test_isolated_complete_directory_and_actual_host_profile_separately()
+            self.assertEqual(str(failed.exception), _failure_line(reason).strip())
+            self.assertTrue(failed.exception.__suppress_context__)
 
 
 if __name__ == "__main__":
