@@ -16,6 +16,7 @@ from core import power_plans, processes, system
 from core.rule_activation_review import _inventory
 from core.rule_driver import WriteRejectedBeforeEffect
 from core.rule_mode_change import LegacyRound, LiveEvidence
+from core.rule_preview import _observations
 from core.rule_write_journal import LocalJournalChoice, PlanObservation, RuleWriteJournal
 from desktop.autoswitch import activate_unprivileged
 from desktop.rule_mode_controller import RuleModeController, SessionSnapshot
@@ -110,6 +111,7 @@ class NativeRuleRuntimePorts:
         self._submit = submit or (lambda target, expected: activate_unprivileged(target, expected))
         self._operation_owner = None
         self._readback_target = None
+        self._process_evidence = None
         self._fault = False
         self._fingerprint = None
         self._inventory_generation = 0
@@ -136,6 +138,7 @@ class NativeRuleRuntimePorts:
                     yield True
                 finally:
                     self._operation_owner = None
+                    self._process_evidence = None
 
     def _assert_guard(self):
         if self._operation_owner != get_ident():
@@ -159,6 +162,21 @@ class NativeRuleRuntimePorts:
             self._fingerprint = None
             raise
 
+    @staticmethod
+    def _process_rows():
+        names = processes.process_names()
+        if type(names) is not set or any(type(name) is not str or not name for name in names):
+            raise ValueError("Complete process-name observation unavailable.")
+        return tuple({"name": name} for name in sorted(names))
+
+    def _verify_process_evidence(self):
+        self._assert_guard()
+        if self._process_evidence is None:
+            raise ValueError("Process membership for this decision is unavailable.")
+        watched, matched = self._process_evidence
+        if watched.intersection(_observations(self._process_rows())) != matched:
+            raise ValueError("Relevant process membership changed after the rule decision.")
+
     def _source(self):
         self._assert_guard()
         pending, unknown = self._flags()
@@ -171,9 +189,7 @@ class NativeRuleRuntimePorts:
         legacy_round = LegacyRound(seq, target, restore, overridden) if engaged else None
         _, before = self._plans()
         try:
-            names = processes.process_names()
-            running = tuple({"name": n} for n in sorted(names)) if (
-                type(names) is set and all(type(n) is str and n for n in names)) else None
+            running = self._process_rows()
         except (OSError, ValueError, RuntimeError):
             running = None
         rows, after = self._plans()
@@ -186,6 +202,15 @@ class NativeRuleRuntimePorts:
         if self._fingerprint != fingerprint:
             self._fingerprint = fingerprint
             self._inventory_generation += 1
+        # These are the exact decision rows, not a neighboring scan. The
+        # controller only accepts canonical disabled drafts and turns all
+        # their rules on in-memory; exact-path rules remain unsupported.
+        self._process_evidence = None
+        if running is not None and book is not None:
+            patterns = tuple(match for rule in book.rules for match in rule.matches)
+            if patterns and all(match.path is None for match in patterns):
+                watched = frozenset(match.name for match in patterns)
+                self._process_evidence = watched, watched.intersection(_observations(running))
         return SessionSnapshot(revision, book, rows, LiveEvidence(
             "legacy", self._legacy_generation, self._inventory_generation, unknown, legacy_round,
         ), running, self._clock(), pending)
@@ -242,16 +267,6 @@ class NativeRuleRuntimePorts:
 
 
 
-def _submit_journaled(target, expected_active):
-    # The port checked the full inventory before publishing the intent. A
-    # durable flush can take time: compare active again immediately before
-    # the command. At this boundary never discard an already-persisted
-    # intent on failure. No fallback helper/UAC and no native Windows CAS.
-    if power_plans.get_active_plan_id() != expected_active:
-        raise ValueError("Active plan changed during journal publication.")
-    system.powercfg("/setactive", target)
-
-
 class JournaledRuleRuntime:
     """Internal assembly owned by one desktop session, not a UI/API entry.
 
@@ -274,7 +289,7 @@ class JournaledRuleRuntime:
         self._ports = NativeRuleRuntimePorts(
             lease=lease, app_guard=app_guard, legacy=legacy, read_candidate=read_candidate,
             read_interlock=self._flags, begin=self._begin, confirmed=self._confirm,
-            unknown=self._unknown, clock=clock, submit=_submit_journaled,
+            unknown=self._unknown, clock=clock, submit=self._submit_journaled,
         )
         self.controller = self._ports.controller
 
@@ -339,6 +354,16 @@ class JournaledRuleRuntime:
         if history is not True or state.record is None or state.record.state != expected_state:
             raise ValueError("Journal publication could not be verified.")
         self._ready_revision = state.revision
+
+    def _submit_journaled(self, target, expected_active):
+        # The durable flush can take time. Recheck active GUID and the exact
+        # names relevant to the rule decision just before submission. These
+        # independent external reads do not constitute a Windows-wide CAS.
+        # Failure here leaves the already-published intent for reconciliation.
+        if power_plans.get_active_plan_id() != expected_active:
+            raise ValueError("Active plan changed during journal publication.")
+        self._ports._verify_process_evidence()
+        system.powercfg("/setactive", target)
 
     def _begin(self, target, expected):
         self._ports._assert_guard()

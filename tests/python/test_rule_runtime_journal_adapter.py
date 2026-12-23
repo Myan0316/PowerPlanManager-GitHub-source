@@ -1,6 +1,7 @@
 """Native rule assembly with actual journal files and fake power/Win32 ports."""
 from contextlib import contextmanager, ExitStack
 import ctypes
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -9,6 +10,8 @@ from unittest.mock import Mock, patch
 import support
 from core.rule_book import parse_book
 from core.rule_mode_change import LocalChoice
+from core.rule_preview import Match
+from core import rule_write_journal
 from core.rule_write_journal import FILENAME, LocalJournalChoice, RuleWriteJournal
 
 if not hasattr(ctypes, "WinDLL"):
@@ -29,6 +32,7 @@ class AdapterTests(unittest.TestCase):
         self.path = Path(self.stack.enter_context(TemporaryDirectory())) / FILENAME
         self.store = RuleWriteJournal(self.path)
         self.active = A
+        self.now = 0
         self.history = self.held = self.unknown = False
         self.mark = Mock(side_effect=lambda target: setattr(self, "unknown", True))
         self.scan = self.stack.enter_context(patch.object(ports.processes, "process_names", return_value={"game.exe"}))
@@ -49,7 +53,8 @@ class AdapterTests(unittest.TestCase):
         self.runtime = ports.JournaledRuleRuntime(
             journal_path=self.path, lease=lease, app_guard=self.guard, legacy=self.legacy,
             read_candidate=lambda: ("a" * 64, self.book), read_interlock=lambda: (False, self.unknown),
-            read_ever_armed=lambda: self.history, persist_ever_armed=self.arm, mark_unknown=self.mark)
+            read_ever_armed=lambda: self.history, persist_ever_armed=self.arm, mark_unknown=self.mark,
+            clock=lambda: self.now)
         self.controller = self.runtime.controller
 
     @contextmanager
@@ -178,3 +183,77 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(self.controller.tick().reason, "write_outcome_unknown")
         self.assertEqual(self.runtime.startup_status().record.state, "pending")
         self.command.assert_not_called()
+
+    def _after_durable_pending(self, change):
+        publish = rule_write_journal._publish
+
+        def changed(source, target, *, create):
+            publish(source, target, create=create)
+            saved = self.store.startup(known_active=True).record
+            if saved and saved.state == "pending":
+                change()
+
+        return patch.object(rule_write_journal, "_publish", side_effect=changed)
+
+    def _assert_frozen_no_replay(self):
+        result = self.controller.tick()
+        self.assertEqual(result.status, "frozen")
+        self.assertEqual(result.reason, "write_outcome_unknown")
+        self.assertEqual(self.runtime.startup_status().record.state, "pending")
+        self.assertEqual(self.controller.tick(), result)
+        self.command.assert_not_called()
+
+    def test_restore_reentry_during_durable_begin_never_submits_restore(self):
+        self.prepare()
+        self.select_enable()
+        self.assertEqual(self.controller.tick().status, "applied")
+        self.assertEqual(self.active, B)
+        self.command.reset_mock()
+        self.scan.return_value = set()
+        self.now = 1
+        self.assertEqual(self.controller.tick().status, "cooldown")
+        self.now = 9
+        with self._after_durable_pending(lambda: setattr(self.scan, "return_value", {"GAME.EXE"})):
+            self._assert_frozen_no_replay()
+        self.assertEqual(self.active, B)
+        self.mark.assert_called_once_with(A)
+
+    def test_higher_priority_arrives_during_lower_rule_durable_begin(self):
+        low, = self.book.rules
+        high = replace(low, id="5dddaf3f-8031-496f-bca5-d257c66efc60",
+                       name="Higher", order=1, matches=(Match.filename("priority.exe"),), target=C)
+        self.book = replace(self.book, rules=(high, replace(low, order=2)))
+        self.prepare()
+        self.select_enable()
+        with self._after_durable_pending(lambda: setattr(
+                self.scan, "return_value", {"game.exe", "priority.exe"})):
+            self._assert_frozen_no_replay()
+        self.assertEqual(self.active, A)
+        self.assertEqual(self.runtime.startup_status().record.target, B)
+        self.mark.assert_called_once_with(B)
+
+    def test_exit_or_failed_rescan_during_durable_begin_never_submits_switch(self):
+        for changed in ("exit", "failure"):
+            with self.subTest(changed=changed):
+                if self.path.exists():
+                    self.path.unlink()
+                self.history = False
+                self.scan.side_effect = None
+                self.scan.return_value = {"game.exe"}
+                self.fresh_runtime()
+                self.prepare()
+                self.select_enable()
+                attr, value = (("return_value", set()) if changed == "exit"
+                               else ("side_effect", OSError("Toolhelp unavailable")))
+                with self._after_durable_pending(lambda: setattr(self.scan, attr, value)):
+                    self._assert_frozen_no_replay()
+                self.assertEqual(self.active, A)
+
+    def test_unrelated_process_churn_and_name_case_do_not_change_decision(self):
+        self.prepare()
+        self.select_enable()
+        with self._after_durable_pending(lambda: setattr(
+                self.scan, "return_value", {"GAME.EXE", "unrelated.exe"})):
+            self.assertEqual(self.controller.tick().status, "applied")
+        self.command.assert_called_once_with("/setactive", B)
+        self.assertEqual(self.runtime.startup_status().record.state, "confirmed")
