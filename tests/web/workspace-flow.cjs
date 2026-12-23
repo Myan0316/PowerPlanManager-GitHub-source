@@ -457,6 +457,62 @@ function geometry(scale) {
     await smoke.close();
     report.checks.push("packaged hidden read-only bridge supports dashboard boot and a fresh refresh");
 
+    const motion = await testPage();
+    try {
+      await motion.setViewportSize({width:364,height:361});
+      const card = motion.locator("#scenarios [data-preset=quiet]");
+      const panel = motion.locator("#panel");
+      const planButton = motion.locator("#live-plan");
+      for (const [reducedMotion, forcedColors] of [
+        ["no-preference", "none"], ["reduce", "none"], ["no-preference", "active"],
+      ]) {
+        const enabled = reducedMotion === "no-preference" && forcedColors === "none";
+        await motion.emulateMedia({reducedMotion,forcedColors});
+        await card.hover();
+        const style = await card.evaluate(node => {
+          const css = getComputedStyle(node);
+          return [css.transitionProperty,css.transitionDuration.split(",")[0]];
+        });
+        assert.deepEqual(style,enabled ? ["background-color, border-color","0.14s"] : ["none","0s"]);
+        const before = await card.boundingBox();
+        await card.focus();
+        await motion.keyboard.press("Enter");
+        assert.equal(await card.getAttribute("aria-pressed"),"true");
+        assert.equal(await motion.locator("#scenario-preview").isHidden(),true);
+        assert.deepEqual(await card.boundingBox(),before);
+        if (forcedColors === "active") {
+          assert.deepEqual(await card.evaluate(node => {
+            const css = getComputedStyle(node);
+            return [css.outlineStyle,css.outlineWidth];
+          }),["dashed","3px"]);
+        }
+        await planButton.focus();
+        await motion.keyboard.press("Enter");
+        assert.deepEqual(await panel.evaluate(node => {
+          const css = getComputedStyle(node);
+          return [node.open,node.contains(document.activeElement),css.animationName,css.animationDuration,css.animationIterationCount];
+        }),[true,true,enabled ? "ppm-local-panel-enter" : "none",enabled ? "0.12s" : "0s","1"]);
+        await motion.keyboard.press("Escape");
+        await motion.waitForFunction(() => !el("panel").open && document.activeElement === el("live-plan"));
+      }
+      await motion.emulateMedia({reducedMotion:"no-preference",forcedColors:"none"});
+      await motion.locator("#mode-pro").focus();
+      await motion.keyboard.press("Enter");
+      await motion.locator("#pro-overview").waitFor();
+      assert.equal(await motion.locator("#mode-pro").getAttribute("aria-pressed"),"true");
+      for (const selector of ["#mode-pro","#workspace-nav button[aria-current=page]","#pro-overview .professional-feature"]) {
+        assert.equal(await motion.locator(selector).first().evaluate(node => getComputedStyle(node).transitionDuration.split(",")[0]),"0.14s");
+      }
+      await motion.locator('#pro-overview [data-workspace=tasks]').click();
+      const task = motion.locator("#pro-tasks [data-task-tool=compare]");
+      await task.waitFor();
+      assert.equal(await task.evaluate(node => getComputedStyle(node).transitionDuration.split(",")[0]),"0.14s");
+      assert.deepEqual(await motion.evaluate(() => [fixture.reads,fixture.writes,fixture.samples]),[[],[],0]);
+    } finally {
+      await motion.close();
+    }
+    report.checks.push("scoped short transitions and one-shot dialogs preserve focus, selection and geometry; disable under reduced motion and forced colors");
+
     const p = await testPage();
     const click = selector => p.locator(selector).click();
     const idle = () => p.waitForFunction(() => !working && !busy);

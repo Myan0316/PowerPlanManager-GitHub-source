@@ -18,16 +18,22 @@ class ComparisonSessionTests(unittest.TestCase):
     def setUp(self):
         self.session = MonitorComparisonSession()
         self.epoch = self.session.enter()
+        self.total = self.idle = 0
+
+    def counter(self, value):
+        self.total += 1000
+        self.idle += 1000 - value * 10
+        return self.total, self.idle
 
     def request(self, now=0, *, epoch=None, confirm=True):
         return self.session.request_before(self.epoch if epoch is None else epoch,
-                                           metric="utilization", duration_ms=4000,
+                                           metric="utilization", duration_ms=6000,
                                            same_workload_confirmed=confirm, now_ms=now)
 
     def feed(self, at, *, now=None, plan=A, after=None, power="ac", context_epoch=None, snapshot_at=None,
              value=10):
         evidence = NativeSampleContext(self.epoch if context_epoch is None else context_epoch,
-                                       at, plan, plan if after is None else after, power)
+                                       at, plan, plan if after is None else after, power, self.counter(value))
         return self.session.observe(self.epoch, sample(at if snapshot_at is None else snapshot_at, value, power),
                                     evidence=evidence, now_ms=at if now is None else now)
 
@@ -35,7 +41,8 @@ class ComparisonSessionTests(unittest.TestCase):
         self.request(now=100)
         self.feed(200, now=230)
         self.feed(2200, now=2220)
-        return self.feed(4200, now=4220)
+        self.feed(4200, now=4220)
+        return self.feed(6200, now=6220)
 
     def test_two_explicit_windows_existing_samples_no_auto_after(self):
         self.assertFalse(self.session.needs_context(self.epoch))
@@ -48,19 +55,20 @@ class ComparisonSessionTests(unittest.TestCase):
         self.assertFalse(self.session.needs_context(self.epoch))
         # The same old, now idle monitor may continue rendering its normal
         # views. Those frames cannot start comparison or need context.
-        waiting = self.session.observe(self.epoch, sample(5500, 99), now_ms=5500)
+        waiting = self.session.observe(self.epoch, sample(7500, 99), now_ms=7500)
         self.assertEqual(waiting, before)
         unconfirmed = self.session.request_after(
-            self.epoch, before["ticket"], same_workload_confirmed=False, now_ms=6000)
+            self.epoch, before["ticket"], same_workload_confirmed=False, now_ms=8000)
         self.assertEqual(unconfirmed, before)
         armed = self.session.request_after(
-            self.epoch, before["ticket"], same_workload_confirmed=True, now_ms=6000)
+            self.epoch, before["ticket"], same_workload_confirmed=True, now_ms=8000)
         self.assertEqual(armed["status"], "armed_after")
         self.assertTrue(self.session.needs_context(self.epoch))
-        self.assertEqual(self.feed(5980, now=6015, plan=B)["status"], "armed_after")
-        self.feed(6100, now=6120, plan=B, value=35)
-        self.feed(8100, now=8120, plan=B, value=25)
-        finished = self.feed(10100, now=10120, plan=B, value=99)
+        self.assertEqual(self.feed(7980, now=8015, plan=B)["status"], "armed_after")
+        self.feed(8100, now=8120, plan=B, value=90)  # anchor, never included
+        self.feed(10100, now=10120, plan=B, value=35)
+        self.feed(12100, now=12120, plan=B, value=25)
+        finished = self.feed(14100, now=14120, plan=B, value=99)
         self.assertEqual(finished["status"], "completed")
         self.assertEqual(finished["after"]["observations"], 2)
         self.assertEqual(finished["result"]["delta"], 20)
@@ -78,7 +86,7 @@ class ComparisonSessionTests(unittest.TestCase):
         current = self.feed(1100, now=1130)
         self.assertEqual(current["status"], "capturing_before")
         self.assertEqual(current["before"]["started_at_ms"], 1100)
-        self.assertEqual(current["before"]["observations"], 1)
+        self.assertEqual(current["before"]["observations"], 0)
         self.assertEqual(self.request(now=1200), current)
 
     def test_native_epoch_and_plan_supply_evidence_do_not_fall_back_to_snapshot(self):
@@ -119,29 +127,30 @@ class ComparisonSessionTests(unittest.TestCase):
                 self.setUp()
                 before = self.before()
                 self.session.request_after(self.epoch, before["ticket"],
-                                           same_workload_confirmed=True, now_ms=5900)
-                self.feed(6000, plan=B, value=25)
-                self.feed(8000, plan=B, value=30)
-                at = 8000 if damage == "replayed_frame" else 9999
+                                           same_workload_confirmed=True, now_ms=7900)
+                self.feed(8000, plan=B, value=90)
+                self.feed(10000, plan=B, value=25)
+                self.feed(12000, plan=B, value=30)
+                at = 12000 if damage == "replayed_frame" else 13999
                 packet = sample(at, source="battery" if damage == "battery" else "ac")
                 row = next(row for row in packet["metrics"] if row["target"] == "system.power")
                 if damage == "unavailable":
                     row.update(status="unavailable", value=None)
                 elif damage == "old_marker":
-                    row["observed_at_ms"] = 8000
+                    row["observed_at_ms"] = 12000
                 elif damage == "duplicate":
                     packet["metrics"].append(dict(row))
                 elif damage == "wrong_source":
                     row["source"] = "other"
                 elif damage == "wrong_unit":
                     row["unit"] = "%"
-                evidence = NativeSampleContext(self.epoch, at, B, B, "ac")
-                result = self.session.observe(self.epoch, packet, evidence=evidence, now_ms=10000)
+                evidence = NativeSampleContext(self.epoch, at, B, B, "ac", self.counter(10))
+                result = self.session.observe(self.epoch, packet, evidence=evidence, now_ms=14000)
                 self.assertEqual(result["reason"], reason)
                 if reason:
                     self.assertEqual(result["status"], "not_comparable")
                     self.assertIsNone(result["result"])
-                    self.assertEqual(self.feed(10_500, plan=B), result)
+                    self.assertEqual(self.feed(14_500, plan=B), result)
                 else:
                     self.assertEqual(result["status"], "completed")
                     self.assertEqual(result["after"]["observations"], 2)
@@ -153,7 +162,7 @@ class ComparisonSessionTests(unittest.TestCase):
         valid = self.feed(200, now=251)
         self.assertEqual(valid["status"], "capturing_before")
         self.assertEqual(valid["before"]["started_at_ms"], 200)
-        self.assertEqual(valid["before"]["observations"], 1)
+        self.assertEqual(valid["before"]["observations"], 0)
         rollback = self.feed(240, now=250)
         self.assertEqual(rollback["reason"], "clock_unverified")
         self.assertIsNone(rollback["result"])
@@ -162,11 +171,12 @@ class ComparisonSessionTests(unittest.TestCase):
     def test_invalid_context_at_final_tick_does_not_complete_even_after_good_observations(self):
         intermediate = self.before()
         self.session.request_after(self.epoch, intermediate["ticket"],
-                                   same_workload_confirmed=True, now_ms=5000)
-        self.feed(5100, plan=B, value=25)
-        self.feed(7100, plan=B, value=30)
+                                   same_workload_confirmed=True, now_ms=7000)
+        self.feed(7100, plan=B, value=90)
+        self.feed(9100, plan=B, value=25)
+        self.feed(11100, plan=B, value=30)
         # At deadline the last context is no longer a current confirmation.
-        stale = self.feed(9100, now=14101, plan=B)
+        stale = self.feed(13100, now=18101, plan=B)
         self.assertEqual(stale["status"], "not_comparable")
         self.assertEqual(stale["reason"], "plan_or_supply_unverified")
         self.assertIsNone(stale["result"])
@@ -200,11 +210,11 @@ class ComparisonSessionTests(unittest.TestCase):
                                                      same_workload_confirmed=True, now_ms=5000))
         self.epoch = self.session.enter()
         self.assertIsNone(self.session.report(self.epoch))
-        self.assertIsNone(self.session.observe(stale, sample(6000), now_ms=6000))
+        self.assertIsNone(self.session.observe(stale, sample(6000), now_ms=8000))
         current = self.request(now=6100)
         self.session.leave(stale)
         self.assertEqual(self.session.report(self.epoch), current)
-        self.assertEqual(self.session.request_before(stale, metric="utilization", duration_ms=4000,
+        self.assertEqual(self.session.request_before(stale, metric="utilization", duration_ms=6000,
                                                      same_workload_confirmed=True, now_ms=7000), None)
 
     def test_cancel_clears_capture_and_stale_commands_cannot_cancel_new_one(self):
@@ -220,15 +230,72 @@ class ComparisonSessionTests(unittest.TestCase):
         self.assertIsNone(self.session.cancel(self.epoch, True))
         self.assertEqual(self.session.report(self.epoch), next_run)
 
+    def test_old_frames_cannot_reanchor_a_window_to_pre_confirmation_busy_time(self):
+        for duplicate in (False, True):
+            with self.subTest(duplicate=duplicate):
+                self.setUp()
+                before = self.before()
+                self.session.request_after(self.epoch, before["ticket"],
+                                           same_workload_confirmed=True, now_ms=10000)
+                # Busy only before the new phase (9000–10000), then idle.
+                timeline = [(10000, 10000), (12000, 12000), (11999, 12001), (9000, 12002)]
+                if duplicate:
+                    timeline.append((12000, 12003))
+                timeline += [(13000, 13000), (15000, 15000), (16000, 16000)]
+                for at, received in timeline:
+                    counters = (at, at - 1000 if at >= 10000 else at)
+                    evidence = NativeSampleContext(self.epoch, at, B, B, "ac", counters)
+                    result = self.session.observe(self.epoch, sample(at, 99),
+                                                  evidence=evidence, now_ms=received)
+                self.assertEqual(result["status"], "completed")
+                self.assertEqual(result["after"]["observations"], 3)
+                self.assertEqual(result["result"]["after_sample_mean"], 0)
+
+    def test_newer_frame_without_utilization_fences_older_frames(self):
+        before = self.before()
+        self.session.request_after(self.epoch, before["ticket"], same_workload_confirmed=True, now_ms=10000)
+        timeline = [(10000, 10000, 9000), (12000, 12000, 10000), (11000, 12001, 10000),
+                    (13000, 13000, 11000), (14000, 14000, 12000), (15000, 15000, 13000),
+                    (16000, 16000, 14000)]
+        for at, received, idle in timeline:
+            packet = sample(at, 99)
+            if at == 12000:
+                packet["metrics"] = [row for row in packet["metrics"] if row["metric"] != "utilization"]
+            evidence = NativeSampleContext(self.epoch, at, B, B, "ac", (at, idle))
+            result = self.session.observe(self.epoch, packet, evidence=evidence, now_ms=received)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["after"]["observations"], 2)  # 13000 is a new anchor, not a delta
+        self.assertEqual(result["result"]["after_sample_mean"], 0)
+
+    def test_missing_failed_and_rolled_back_cpu_counts_never_bridge_to_a_new_delta(self):
+        self.session.request_before(self.epoch, metric="utilization", duration_ms=12000,
+                                    same_workload_confirmed=True, now_ms=0)
+        points = [(100, (1000, 0)), (1100, (2000, 500)), (2100, None),
+                  (3100, (8000, 6000)), (4100, (7500, 6500)), (5100, (9000, 7000))]
+        points.extend((at, (9000 + i * 1000, 7000 + i * 500))
+                      for i, at in enumerate(range(6100, 12101, 1000), 1))
+        for at, times in points:
+            evidence = NativeSampleContext(self.epoch, at, A, A, "ac", times)
+            progress = self.session.observe(self.epoch, sample(at, 99), evidence=evidence, now_ms=at)
+        self.assertEqual(progress["status"], "ready_after")
+        self.assertEqual(progress["before"]["observations"], 7)
+        self.assertEqual(progress["before"]["missing_observations"], 5)
+        self.session.request_after(self.epoch, progress["ticket"], same_workload_confirmed=True, now_ms=15000)
+        for at in range(15100, 27101, 2000):
+            after = self.feed(at, plan=B, value=50)
+        self.assertEqual(after["status"], "completed")
+        self.assertEqual(after["result"]["before_sample_mean"], 50)
+        self.assertEqual(after["result"]["after_sample_mean"], 50)
+
     def test_contexts_match_actual_sample_or_fail_across_and_within_windows(self):
         before = self.before()
-        self.session.request_after(self.epoch, before["ticket"], same_workload_confirmed=True, now_ms=5000)
-        change = self.feed(5010, plan=B, power="battery")
+        self.session.request_after(self.epoch, before["ticket"], same_workload_confirmed=True, now_ms=7000)
+        change = self.feed(7010, plan=B, power="battery")
         self.assertEqual(change["reason"], "supply_changed")
         self.assertIsNone(change["result"])
-        self.request(now=6000)
-        self.feed(6010, plan=A)
-        change = self.feed(7010, plan=B)
+        self.request(now=8000)
+        self.feed(8010, plan=A)
+        change = self.feed(9010, plan=B)
         self.assertEqual(change["reason"], "plan_changed_during_window")
         self.assertIsNone(change["result"])
 

@@ -9,7 +9,7 @@ import time
 from collections import defaultdict
 
 from core.gpu_observations import NVML, PDH_GPU_ENGINE, source_values
-from core.system_power import PowerStatus
+from core.system_power import PowerStatus, classify
 
 UINT = ct.c_uint32
 HANDLE = ct.c_void_p
@@ -345,6 +345,7 @@ class Monitor:
         self.active = True
 
     def _cpu(self, data, performance):
+        comparison_times = None
         idle, kernel, user = ct.c_ulonglong(), ct.c_ulonglong(), ct.c_ulonglong()
         if self.kernel.GetSystemTimes(ref(idle), ref(kernel), ref(user)):
             total = kernel.value + user.value
@@ -352,8 +353,13 @@ class Monitor:
                 ratio = (idle.value - self.previous[1]) / (total - self.previous[0])
                 data["cpu"] = max(0, min(100, 100 * (1 - ratio)))
             self.previous = (total, idle.value)
+            # GetSystemTimes can be specific to the calling thread's primary
+            # processor group with >64 processors. Do not compare a presumed
+            # system-wide identity across native bridge threads on that host.
+            if len(self.processors) <= 64:
+                comparison_times = (total, idle.value)
         if self.power_info(11, None, 0, self.processors, ct.sizeof(self.processors)):
-            return
+            return comparison_times
         frequencies = []
         for cpu in self.processors:
             perf = performance.get(f"0,{cpu.number}")
@@ -368,19 +374,23 @@ class Monitor:
         base = max(cpu.maximum for cpu in self.processors)
         if base:
             data["base"] = base / 1000
+        return comparison_times
 
-    def _power(self, data):
-        status = PowerStatus()
+    def _power(self, data, *, comparison=False):
+        status = PowerStatus(ac=255, flags=255) if comparison else PowerStatus()
         if not self.kernel.GetSystemPowerStatus(ref(status)):
-            return
+            return None
+        # The verified supply is internal. Legacy display fields and the
+        # default Monitor/Agent calls keep their existing behavior.
+        verified_supply = classify(status)["source"] if comparison else None
         if status.ac in (0, 1):
             data["power"] = "接通电源" if status.ac else "使用电池"
         if status.flags == 255:
             data["batteryNote"] = "无法读取电池状态"
-            return
+            return verified_supply
         if status.flags & 128:
             data["batteryNote"] = "未检测到电池"
-            return
+            return verified_supply
         if status.percent <= 100:
             data["battery"] = status.percent
         battery = Battery()
@@ -388,6 +398,7 @@ class Monitor:
             if battery.present and 0 < abs(battery.rate) < 1000000 and battery.rate != -1:
                 if battery.charging or battery.discharging:
                     data["rate"] = abs(battery.rate) / (1000 if battery.charging else -1000)
+        return verified_supply
 
     def _temperature(self, data, values):
         now = time.monotonic()
@@ -404,6 +415,13 @@ class Monitor:
         data["thermalNote"] = "热区读数尚无变化" if self.zones else "系统未提供有效热区读数"
 
     def sample(self):
+        return self._sample(comparison=False)[0]
+
+    def sample_with_power_evidence(self):
+        """The normal sample and private supply/CPU counters from the same calls."""
+        return self._sample(comparison=True)
+
+    def _sample(self, *, comparison):
         with self.lock:
             start = time.perf_counter()
             observed_at = time.time_ns() // 1_000_000
@@ -412,8 +430,8 @@ class Monitor:
                 self._start()
             data = {"cold": first}
             collected = self.counters and self.counters.collect()
-            self._cpu(data, self.counters.read("performance") if collected else {})
-            self._power(data)
+            cpu_times = self._cpu(data, self.counters.read("performance") if collected else {})
+            supply = self._power(data, comparison=True) if comparison else self._power(data)
             self._temperature(data, self.counters.read("thermal") if collected else {})
             nvidia = self.nvidia.read() if self.nvidia else []
             windows = engine_loads(self.counters.read("gpu"), identified=True) if collected else []
@@ -426,7 +444,7 @@ class Monitor:
             # Mark the oldest possible observation, not completion of a slow
             # provider call that would make earlier readings appear fresh.
             data["sampledAt"] = observed_at
-            return data
+            return data, supply, cpu_times
 
     def close(self):
         with self.lock:

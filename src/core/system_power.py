@@ -31,6 +31,11 @@ def read() -> PowerSnapshot:
     except (AttributeError, OSError):
         return {"source": None, "battery_present": None}
 
+    return classify(status)
+
+
+def classify(status: PowerStatus) -> PowerSnapshot:
+    """Qualify a completed read without calling Windows again."""
     # 255 means unavailable and is not a combination of the documented bits.
     battery = (None if status.flags & ~_KNOWN_BATTERY_FLAGS
                else not bool(status.flags & _NO_SYSTEM_BATTERY))

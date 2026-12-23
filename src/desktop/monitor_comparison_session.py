@@ -23,13 +23,14 @@ sampling. The plan can differ between windows, not during one.
 
 from dataclasses import dataclass
 
-from core.monitor_comparison import LocalContext, MonitorComparison
+from core.monitor_comparison import LocalContext, MonitorComparison, comparison_supply
 from core.monitor_metrics import MAX_SAMPLE_AGE_MS
 from core.validation import resolve_guid
 
 
 _ARM_TIMEOUT_MS = 2 * MAX_SAMPLE_AGE_MS
 _CAPTURING = ("capturing_before", "capturing_after")
+_MIN_UTILIZATION_WINDOW_MS = 6000  # two in-window differences after the 2s monitor warm-up
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,9 @@ class NativeSampleContext:
     # acceptable only if a battery was positively observed; no inference
     # from AC offline alone and no cached homepage source.
     supply_source: str
+    # Raw GetSystemTimes total and idle from this same reading, not the
+    # general monitor's utilization difference, which can straddle phases.
+    cpu_times: tuple | None = None
 
 
 def _time(value):
@@ -67,18 +71,18 @@ class MonitorComparisonSession:
     def __init__(self):
         self._epoch = None
         self._ticket = 0
-        self._trial = self._armed = self._problem = None
+        self._trial = self._armed = self._problem = self._cpu_anchor = self._cpu_observed_at = None
 
     def enter(self):
         """Bind a new visible native monitor lifetime, discarding old evidence."""
         self._epoch = object()
-        self._trial = self._armed = self._problem = None
+        self._trial = self._armed = self._problem = self._cpu_anchor = self._cpu_observed_at = None
         return self._epoch
 
     def leave(self, epoch):
         """Invalidate on route departure, hide, blur, monitor close or replacement."""
         if self._current(epoch):
-            self._epoch = self._trial = self._armed = self._problem = None
+            self._epoch = self._trial = self._armed = self._problem = self._cpu_anchor = self._cpu_observed_at = None
 
     def _current(self, epoch):
         return self._epoch is not None and epoch is self._epoch
@@ -97,11 +101,15 @@ class MonitorComparisonSession:
             current = self._trial.report()["status"]
             if self._armed is not None or current in (*_CAPTURING, "ready_after"):
                 return self.report(epoch)
+        # The general frequency fields can change between PDH-assisted
+        # estimates and Windows CurrentMhz. Do not compare them as one source.
+        if metric != "utilization" or type(duration_ms) is not int or duration_ms < _MIN_UTILIZATION_WINDOW_MS:
+            raise ValueError("此处仅比较 CPU 总占用，每段至少 6 秒。")
         trial = MonitorComparison(metric, duration_ms, same_workload_confirmed=same_workload_confirmed)
         trial.advance(now_ms=now_ms, context=None)
         self._trial = trial
         self._ticket += 1
-        self._problem = None
+        self._problem = self._cpu_anchor = self._cpu_observed_at = None
         self._armed = ("before", now_ms) if trial.report()["status"] == "ready_before" else None
         return self.report(epoch)
 
@@ -113,15 +121,79 @@ class MonitorComparisonSession:
             return self.report(epoch)
         report = self._trial.advance(now_ms=now_ms, context=None)
         if report["status"] == "ready_after":
+            self._cpu_anchor = self._cpu_observed_at = None
             self._armed = ("after", now_ms)
         return self.report(epoch)
 
     def cancel(self, epoch, ticket):
         if not self._ticket_matches(epoch, ticket):
             return None
-        self._armed = None
+        self._armed = self._cpu_anchor = self._cpu_observed_at = None
         self._trial.cancel()
         return self.report(epoch)
+
+    def observation_failed(self, epoch):
+        """An attempted capture must not silently resume after a sampler error."""
+        if self.needs_context(epoch):
+            self._armed = self._cpu_anchor = self._cpu_observed_at = None
+            self._trial.cancel()
+            self._problem = "monitor_sample_failed"
+        return self.report(epoch)
+
+    def _window_utilization(self, snapshot, *, context, evidence, now_ms):
+        """Reproject only the comparison copy; the normal UI keeps its own delta."""
+        if type(snapshot) is not dict:
+            return snapshot
+        at, rows = snapshot.get("observed_at_ms"), snapshot.get("metrics")
+        current = evidence.cpu_times if type(evidence) is NativeSampleContext else None
+        report = self._trial.report()
+        window = (report["before"] if report["status"] == "capturing_before"
+                  else report["after"] if report["status"] == "capturing_after" else None)
+        # Check native timing before changing either private value. The
+        # downstream comparison may discard a frame *after* projection, so
+        # it is not a fence for this private cumulative-counter anchor.
+        if (window is not None and _time(now_ms) and _time(at)
+                and window["started_at_ms"] <= at <= now_ms
+                and now_ms - at <= MAX_SAMPLE_AGE_MS
+                and (self._cpu_observed_at is None or at > self._cpu_observed_at)):
+            self._cpu_observed_at = at
+            previous, self._cpu_anchor = self._cpu_anchor, None
+        else:
+            previous = None
+            current = None  # old or repeated markers cannot clear or replace the accepted anchor
+
+        # A current receipt without this row still advances the marker and
+        # drops the anchor. A late older frame cannot bridge that gap.
+        if type(rows) is not list or len(rows) > 170:
+            return snapshot
+        positions = [i for i, row in enumerate(rows) if type(row) is dict
+                     and row.get("target") == "cpu.total" and row.get("metric") == "utilization"]
+        if len(positions) != 1:
+            return snapshot
+        i = positions[0]
+        row = rows[i]
+        value, reason = None, "utilization_counter_unverified"
+        if (context is not None and snapshot.get("status") == "available"
+                and comparison_supply(rows, at) == context.power_source
+                and row.get("source") == "windows.system_times" and row.get("unit") == "%"
+                and _time(row.get("observed_at_ms")) and row["observed_at_ms"] == at
+                and type(current) is tuple and len(current) == 2
+                and all(type(tick) is int and 0 <= tick < 2**65 for tick in current)
+                and current[0] > 0 and current[1] <= current[0]):
+            total, idle = current
+            if previous is None or previous[1] != context or at - previous[0] > MAX_SAMPLE_AGE_MS:
+                self._cpu_anchor = (at, context, total, idle)
+                reason = "utilization_window_warmup"
+            elif at > previous[0]:
+                total_delta, idle_delta = total - previous[2], idle - previous[3]
+                if total_delta > 0 and 0 <= idle_delta <= total_delta:
+                    self._cpu_anchor = (at, context, total, idle)
+                    value = 100 * (total_delta - idle_delta) / total_delta
+                    reason = None
+        rows = list(rows)
+        rows[i] = {**row, "value": value, "status": "available" if value is not None else "unavailable",
+                   "reason": reason}
+        return {**snapshot, "metrics": rows}
 
     def observe(self, epoch, snapshot, *, evidence=None, now_ms):
         """Feed one already-acquired local projection. No operation starts a poll."""
@@ -149,12 +221,14 @@ class MonitorComparisonSession:
                 if at > now_ms or now_ms - at > MAX_SAMPLE_AGE_MS:
                     context = None
                 self._trial.begin(now_ms=now_ms, context=context, sample_started_at_ms=at)
-                self._trial.observe(snapshot, now_ms=now_ms, context=context)
+                self._trial.observe(self._window_utilization(snapshot, context=context, evidence=evidence,
+                                                             now_ms=now_ms), now_ms=now_ms, context=context)
         elif self._trial.report()["status"] in _CAPTURING:
             context = _context(evidence, epoch, at)
             if not _time(now_ms) or not _time(at) or at > now_ms or now_ms - at > MAX_SAMPLE_AGE_MS:
                 context = None
-            self._trial.observe(snapshot, now_ms=now_ms, context=context)
+            self._trial.observe(self._window_utilization(snapshot, context=context, evidence=evidence,
+                                                         now_ms=now_ms), now_ms=now_ms, context=context)
         else:
             self._trial.advance(now_ms=now_ms, context=None)
         return self.report(epoch)

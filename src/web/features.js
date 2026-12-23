@@ -434,6 +434,7 @@ function showHardware(data) {
   el("sample-time").title = (data.cold ? "初始化及首轮采样 " : "本轮采样 ") + data.sampleMs + " ms";
   panel.replaceChildren(...(lines.length ? lines : [element("span", "当前设备未提供可用读数。")]));
   panel.hidden = false;
+  return snapshot.status === "available";
 }
 
 let monitorTimer;
@@ -452,9 +453,14 @@ async function sampleHardware(generation = monitorGeneration) {
   if (monitorSession == null || generation !== monitorGeneration ||
       samplingGeneration === generation || !monitorVisible()) return;
   samplingGeneration = generation;
+  const session = monitorSession;
+  const comparisonToken = window.monitorComparison?.sampleToken();
   try {
-    const data = await api.hardware_status(generation, monitorSession);
-    if (data && generation === monitorGeneration && monitorVisible()) showHardware(data);
+    const data = await api.hardware_status(generation, session);
+    if (data && generation === monitorGeneration && session === monitorSession && monitorVisible()) {
+      const fresh = showHardware(data) === true;
+      window.monitorComparison?.observe(generation, session, comparisonToken, data, fresh);
+    }
   } catch {
     if (generation === monitorGeneration && monitorVisible()) {
       clearTimeout(hardwareExpiry);
@@ -477,6 +483,7 @@ function syncMonitor() {
   if (monitorSession == null || visible === monitorRunning) return;
   monitorRunning = visible;
   monitorGeneration++;
+  window.monitorComparison?.lifetime(visible ? monitorGeneration : null, visible ? monitorSession : null);
   clearTimeout(monitorTimer);
   clearTimeout(hardwareExpiry);
   hardwareExpiry = undefined;

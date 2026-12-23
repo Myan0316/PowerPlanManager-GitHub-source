@@ -49,7 +49,7 @@ def _time(value):
     return type(value) is int and 0 <= value < 2**63
 
 
-def _sample_supply(rows, at):
+def comparison_supply(rows, at):
     if type(rows) is not list or len(rows) > _MAX_ROWS:
         return None
     supply = [row for row in rows if type(row) is dict and row.get("target") == "system.power"
@@ -192,7 +192,7 @@ class MonitorComparison:
                     or snapshot.get("status") != "available"):
                 context = None
             else:
-                supply = _sample_supply(snapshot.get("metrics"), at)
+                supply = comparison_supply(snapshot.get("metrics"), at)
                 verified_context = _context(context)
                 if supply is None:
                     context = None
@@ -224,7 +224,7 @@ class MonitorComparison:
         if (snapshot.get("status") != "available" or now_ms - at > MAX_SAMPLE_AGE_MS
                 or type(rows) is not list or len(rows) > _MAX_ROWS):
             return self.report() if repeated else missing()
-        supply = _sample_supply(rows, at)
+        supply = comparison_supply(rows, at)
         if supply is None:
             return self.report() if repeated else missing()
         if supply != window.context[1]:

@@ -261,8 +261,23 @@
   </dialog>
   <section id="monitor-view" hidden aria-labelledby="monitor-title">
     <div class="section"><button id="back-monitor">‹ 返回计划</button><h2 id="monitor-title">硬件监控</h2>
+      <button id="monitor-comparison-toggle" type="button" aria-controls="monitor-comparison-panel" aria-expanded="false" hidden>前后对照</button>
       <span id="sample-time" class="muted"></span></div>
     <section id="monitor" aria-label="实时硬件状态" tabindex="0"></section>
+    <section id="monitor-comparison-panel" aria-labelledby="monitor-comparison-heading" tabindex="0" hidden>
+      <h3 id="monitor-comparison-heading" tabindex="-1">CPU 利用率前后对照</h3>
+      <p class="muted">保持相同负载。离开此页或窗口失焦会取消本轮对照，不会自动切换计划。</p>
+      <p id="monitor-comparison-status" role="status"></p>
+      <div id="monitor-comparison-statistics"></div>
+      <div id="monitor-comparison-setup">
+        <label>每段时长（6–120 秒） <input id="monitor-comparison-seconds" type="number" min="6" max="120" step="1" value="12"></label>
+        <label><input id="monitor-comparison-confirm-before" type="checkbox"> 确认将用相同负载记录前后两段</label>
+        <button id="monitor-comparison-start" type="button" disabled>开始记录前段</button>
+      </div>
+      <label hidden><input id="monitor-comparison-confirm-after" type="checkbox"> 确认目前与前段负载相同</label>
+      <button id="monitor-comparison-continue" type="button" hidden>开始记录后段</button>
+      <button id="monitor-comparison-cancel" type="button" hidden>取消对照</button>
+    </section>
     <p class="muted">仅在此页可见时采样，约每 2 秒更新。热区温度不等同于 CPU 核心温度。</p>
   </section>
   <section id="editor-view" hidden aria-label="高级设置">
@@ -407,6 +422,7 @@
 <script src="drafts.js"></script>
 <script src="editor.js"></script>
 <script src="parameters.js"></script>
+<script src="monitor-comparison.js"></script>
 <script src="features.js"></script>
 <script src="rule-sequence.js"></script>
 <script src="preferences.js"></script>

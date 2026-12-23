@@ -312,6 +312,177 @@ fs.mkdirSync(out,{recursive:true});
     await page.locator('#monitor-view').waitFor({state:'hidden'});
     await page.waitForFunction(()=>document.activeElement.id==='show-monitor');
     report.checks.push('GUI separates CPU package from system thermal zone, drops expired GPU rows and retains keyboard scrolling and return focus');
+    assert.equal(await page.locator('#monitor-comparison-toggle').isHidden(),true); // Old bridge.
+    await page.evaluate(()=>{
+      const base=api.hardware_status, pause=api.pause_hardware;
+      const stats={observations:4,missing_observations:1};
+      const w=testState.comparisonMock={calls:[],polls:0,session:20,ticket:0,frame:null,view:null};
+      w.viewOf=(status, fields={})=>{
+        return {ticket:w.ticket,status,target:'cpu.total',metric:'utilization',source:'windows.system_times',unit:'%',
+          comparison_scope:'observations_only',workload_basis:'user_confirmed',duration_ms:w.duration,
+          before:null,after:null,result:null,...fields};
+      };
+      w.unexpectedCompleted=()=>w.viewOf('completed',{before:stats,after:stats,
+        result:{mean_basis:'accepted_samples_not_time_weighted',before_sample_mean:20,after_sample_mean:40,delta:20,
+          delta_unit:'percentage_points',same_plan:true,power_source:'ac'}});
+      api.begin_hardware=async()=>++w.session;
+      api.hardware_status=async(g,s)=>{
+        ++w.polls;
+        w.frame=[g,s];
+        const view=structuredClone(w.view);
+        if(w.holdSample){
+          w.holdSample=false;
+          await new Promise(resolve=>{w.releaseSample=resolve;});
+        }
+        const data=await base(g,s);
+        if(view) data.comparison=view;
+        w.delivered=view?.status ?? null;
+        return data;
+      };
+      api.pause_hardware=async(g,s)=>{
+        w.calls.push(['pause',g,s]);
+        w.view=null;
+        return pause(g,s);
+      };
+      api.begin_monitor_comparison=async(g,s,metric,duration,confirmed)=>{
+        w.calls.push(['before',g,s,metric,duration,confirmed]);
+        if(w.frame?.[0]!==g||w.frame?.[1]!==s||metric!=='utilization'||confirmed!==true) return null;
+        w.duration=duration;
+        ++w.ticket;
+        const result=w.view=w.viewOf('armed_before');
+        if(w.holdStart) await new Promise(resolve=>{w.releaseStart=resolve;});
+        return result;
+      };
+      api.continue_monitor_comparison=async(g,s,ticket,confirmed)=>{
+        w.calls.push(['after',g,s,ticket,confirmed]);
+        if(w.frame?.[0]!==g||w.frame?.[1]!==s||ticket!==w.ticket||confirmed!==true) return null;
+        if(w.directAfter==='completed')return w.view=w.unexpectedCompleted();
+        if(w.directAfter==='capturing_after')return w.view=w.viewOf('capturing_after',{before:stats,after:stats});
+        return w.view=w.viewOf('armed_after',{before:stats});
+      };
+      api.cancel_monitor_comparison=async(g,s,ticket)=>{
+        w.calls.push(['cancel',g,s,ticket]);
+        if(w.frame?.[0]!==g||w.frame?.[1]!==s||ticket!==w.ticket) return null;
+        return w.view=w.cancelCompletes ? w.unexpectedCompleted() : w.viewOf('cancelled');
+      };
+    });
+    await page.locator('#show-monitor').click();
+    const toggle=page.getByRole('button',{name:'前后对照',exact:true});
+    await toggle.focus();
+    await page.keyboard.press('Enter');
+    const comparison=page.getByRole('region',{name:'CPU 利用率前后对照'});
+    const begin=comparison.getByRole('button',{name:'开始记录前段'});
+    const after=comparison.getByRole('button',{name:'开始记录后段'});
+    const stats=comparison.locator('#monitor-comparison-statistics');
+    const watch=()=>page.evaluate(()=>structuredClone({
+      calls:testState.comparisonMock.calls,polls:testState.comparisonMock.polls,frame:testState.comparisonMock.frame
+    }));
+    assert.equal(await begin.isDisabled(),true);
+    await comparison.getByLabel('每段时长（6–120 秒）').fill('5');
+    await comparison.getByLabel('确认将用相同负载记录前后两段').check();
+    assert.equal(await begin.isDisabled(),true);
+    await comparison.getByLabel('每段时长（6–120 秒）').fill('12');
+    await begin.dispatchEvent('click');
+    assert.deepEqual((await watch()).calls,[]); // Untrusted dispatch is not consent.
+    await begin.focus();
+    await page.keyboard.press('Enter');
+    await comparison.getByText('前段已准备，等待下一份有效监控读数。',{exact:true}).waitFor();
+    const [generation,session]=(await watch()).frame;
+    assert.deepEqual((await watch()).calls,[['before',generation,session,'utilization',12000,true]]);
+    // A syntactically valid result on the exact original lifetime and ticket
+    // is still not evidence of the current user's second local consent.
+    await page.evaluate(()=>{
+      const w=testState.comparisonMock;
+      w.view=w.unexpectedCompleted();
+    });
+    await page.waitForFunction(()=>testState.comparisonMock.delivered==='completed');
+    await comparison.getByText('前段已准备，等待下一份有效监控读数。',{exact:true}).waitFor();
+    assert.doesNotMatch(await stats.textContent(),/20\.0|→|百分点/);
+    assert.equal((await watch()).calls.filter(call=>call[0]==='after').length,0);
+    await page.evaluate(()=>{
+      const w=testState.comparisonMock;
+      w.view=w.viewOf('ready_after',{ticket:w.ticket+1,before:{observations:99,missing_observations:0}});
+    });
+    const pollCount=(await watch()).polls;
+    await page.waitForFunction(count=>testState.comparisonMock.polls>count,pollCount);
+    assert.equal(await after.isVisible(),false); // A different ticket cannot open the after window.
+    await page.evaluate(()=>{
+      const w=testState.comparisonMock;
+      w.view=w.viewOf('ready_after',{before:{observations:4,missing_observations:1}});
+    });
+    await after.waitFor();
+    assert.equal(await after.isDisabled(),true);
+    await comparison.getByLabel('确认目前与前段负载相同').check();
+    // A reply that skips arming is not a verified after acknowledgement,
+    // even when obtained directly from a real confirmation click.
+    for(const state of ['capturing_after','completed']) {
+      await page.evaluate(state=>{testState.comparisonMock.directAfter=state;},state);
+      await after.click();
+      await comparison.getByText('未能核对本次操作；未显示新的对照结果。',{exact:true}).waitFor();
+      assert.doesNotMatch(await stats.textContent(),/20\.0|→|百分点|后段：/);
+    }
+    await page.evaluate(()=>{testState.comparisonMock.directAfter=null;});
+    await after.click();
+    await comparison.getByText('后段已准备，等待下一份有效监控读数。',{exact:true}).waitFor();
+    assert.deepEqual((await watch()).calls.at(-1),['after',generation,session,1,true]);
+    await page.evaluate(()=>{
+      const w=testState.comparisonMock;
+      w.view=w.viewOf('completed',{before:{observations:4,missing_observations:1},after:{observations:5,missing_observations:0},
+        result:{mean_basis:'accepted_samples_not_time_weighted',before_sample_mean:27,after_sample_mean:32,delta:5,
+          delta_unit:'percentage_points',same_plan:false,power_source:'ac'}});
+    });
+    await comparison.getByText('已完成两段对照。',{exact:true}).waitFor();
+    assert.match(await stats.textContent(),/27\.0 % → 32\.0 %.*\+5\.0 个百分点.*两段计划不同.*前段：4 个有效样本 · 未纳入 1 个.*后段：5.*每段首批只用于准备.*其他无法核对的读数也不计入均值.*未按时间加权.*不能证明/);
+    assert.doesNotMatch(await comparison.textContent(),/温度|峰值频率/);
+    assert.equal(await page.evaluate(()=>{const p=document.querySelector('#monitor-comparison-panel');return p.scrollWidth<=p.clientWidth+1;}),true);
+    await comparison.focus();
+    await page.keyboard.press('End');
+    await page.waitForFunction(()=>document.querySelector('#monitor-comparison-panel').scrollTop>0);
+    await stats.locator('p').first().scrollIntoViewIfNeeded();
+    await page.screenshot({path:path.join(out,'cpu-comparison-narrow-MOCK.png')});
+
+    await comparison.getByLabel('确认将用相同负载记录前后两段').check();
+    await begin.click();
+    await comparison.getByText('前段已准备，等待下一份有效监控读数。',{exact:true}).waitFor();
+    await page.evaluate(()=>{
+      const w=testState.comparisonMock;
+      w.holdSample=true;
+      w.view=w.viewOf('capturing_before',{before:{observations:2,missing_observations:0}});
+    });
+    await page.waitForFunction(()=>typeof testState.comparisonMock.releaseSample==='function');
+    await comparison.getByRole('button',{name:'取消对照'}).click();
+    await comparison.getByText('已取消这次对照。',{exact:true}).waitFor();
+    assert.deepEqual((await watch()).calls.at(-1),['cancel',generation,session,2]);
+    await page.evaluate(()=>{const w=testState.comparisonMock; w.releaseSample(); delete w.releaseSample;});
+    assert.doesNotMatch(await stats.textContent(),/有效样本/);
+    await comparison.getByLabel('确认将用相同负载记录前后两段').check();
+    await begin.click();
+    await comparison.getByText('前段已准备，等待下一份有效监控读数。',{exact:true}).waitFor();
+    await page.evaluate(()=>{testState.comparisonMock.cancelCompletes=true;});
+    await comparison.getByRole('button',{name:'取消对照'}).click();
+    await comparison.getByText('本次对照已结束，未展示结果。',{exact:true}).waitFor();
+    assert.doesNotMatch(await stats.textContent(),/有效样本|20\.0/);
+    await comparison.getByLabel('确认将用相同负载记录前后两段').check();
+    await page.evaluate(()=>{testState.comparisonMock.holdStart=true;});
+    await begin.click();
+    await page.waitForFunction(()=>typeof testState.comparisonMock.releaseStart==='function');
+    await page.evaluate(async()=>{await desktopEvent({type:'visibility',visible:false});});
+    await comparison.waitFor({state:'hidden'});
+    await page.evaluate(async()=>{
+      const w=testState.comparisonMock;
+      w.releaseStart();
+      await desktopEvent({type:'visibility',visible:true});
+    });
+    await toggle.click();
+    await comparison.waitFor();
+    assert.equal(await comparison.getByLabel('确认将用相同负载记录前后两段').isChecked(),false);
+    assert.doesNotMatch(await comparison.textContent(),/已准备|有效样本|已完成两段/);
+    assert.equal((await watch()).calls.filter(call=>call[0]==='before').length,4);
+    assert.equal((await watch()).calls.filter(call=>call[0]==='after').length,3);
+    await page.locator('#back-monitor').click();
+    await page.locator('#monitor-view').waitFor({state:'hidden'});
+    report.checks.push('CPU utilization comparison uses explicit trusted controls and the monitor epoch; rejects an unconfirmed second window, misleading cancellation replies, wrong tickets and late receipts');
+
     await page.evaluate(()=>document.documentElement.dataset.dark='false');
     await page.setViewportSize({width:1000,height:700});
     await page.getByRole('button',{name:'高级设置',exact:true}).click();

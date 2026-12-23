@@ -14,11 +14,13 @@ import webview
 from core import (app_list, app_settings, appearance, batch_protocol, elevation, hardware, home_presets,
                   power_plans, processes, presets, system_power)
 from core.switch_explanation import TimelineReportPreview, explain, possible_plan_conflict
+from core import monitor_active_plan
 from core.monitor_metrics import MAX_SAMPLE_AGE_MS, project_sample
 from core.version import VERSION
 from desktop.authorization import ParameterGrant
 from desktop.autoswitch import AutoSwitcher
 from desktop.draft_copy_preflight import CopyPreflight
+from desktop.monitor_comparison_session import MonitorComparisonSession, NativeSampleContext
 from desktop.operations import SYSTEM32, execute
 from desktop import login, recovery, rule_startup_guard
 
@@ -75,6 +77,8 @@ class PlanApi:
         self._monitor_session = 0
         self._monitor_generation = -1
         self._monitor_paused = False
+        self._monitor_comparison = MonitorComparisonSession()
+        self._monitor_epoch = self._monitor_epoch_key = None
         self._config_issue = ""
         try:
             self._settings = app_settings.read_settings(strict=True)
@@ -166,7 +170,12 @@ class PlanApi:
         # handle. Closing the widget must not grant an affirmative drain.
         return multi_drained and drained is True and elevation.helper_drain_confirmed()
 
+    def _drop_monitor_comparison(self):
+        self._monitor_comparison.leave(self._monitor_epoch)
+        self._monitor_epoch = self._monitor_epoch_key = None
+
     def _close_monitor(self):
+        self._drop_monitor_comparison()
         if self._monitor is not None:
             self._monitor.close()
             self._monitor = None
@@ -1101,6 +1110,39 @@ class PlanApi:
             self._monitor_paused = False
         return generation >= self._monitor_generation
 
+    def _monitor_command_epoch(self, generation, session):
+        """Get a live local bridge epoch without opening/resuming a monitor."""
+        if (type(generation) is not int or type(session) is not int
+                or self._closing or not self._desktop_visible or self._monitor is None
+                or session < self._monitor_min_session or self._monitor_paused
+                or self._monitor_epoch_key != (generation, session)):
+            return None
+        return self._monitor_epoch
+
+    def begin_monitor_comparison(self, generation, session, metric, duration_ms, confirmed):
+        """Arm an already-visible monitor after the local UI explicitly confirms."""
+        with self._monitor_lock:
+            epoch = self._monitor_command_epoch(generation, session)
+            if epoch is None or confirmed is not True:
+                return None
+            return self._monitor_comparison.request_before(
+                epoch, metric=metric, duration_ms=duration_ms,
+                same_workload_confirmed=confirmed, now_ms=time.time_ns() // 1_000_000)
+
+    def continue_monitor_comparison(self, generation, session, ticket, confirmed):
+        """Arm the after window after a second explicit local confirmation."""
+        with self._monitor_lock:
+            epoch = self._monitor_command_epoch(generation, session)
+            if epoch is None or confirmed is not True:
+                return None
+            return self._monitor_comparison.request_after(
+                epoch, ticket, same_workload_confirmed=confirmed, now_ms=time.time_ns() // 1_000_000)
+
+    def cancel_monitor_comparison(self, generation, session, ticket):
+        with self._monitor_lock:
+            epoch = self._monitor_command_epoch(generation, session)
+            return self._monitor_comparison.cancel(epoch, ticket) if epoch is not None else None
+
     def hardware_status(self, generation=0, session=0):
         # This lock is independent of power writes. Check again after taking
         # it: an older bridge request may arrive after hide or final shutdown.
@@ -1112,14 +1154,54 @@ class PlanApi:
             self._monitor_paused = False
             if self._monitor is None:
                 self._monitor = hardware.Monitor()
-            result = self._monitor.sample()
-            if not self._desktop_visible or session < self._monitor_min_session:
+            key = (generation, session)
+            if self._monitor_epoch_key != key:
+                self._drop_monitor_comparison()
+                self._monitor_epoch = self._monitor_comparison.enter()
+                self._monitor_epoch_key = key
+            epoch = self._monitor_epoch
+            needs_context = self._monitor_comparison.needs_context(epoch)
+            evidence = None
+
+            if needs_context and not self._unknown_state and not self._lock.locked():
+                # A narrow, read-only bracket around this already-requested
+                # sampling call, never a separate poll or powercfg invocation.
+                before = monitor_active_plan.read()
+                if self._monitor_command_epoch(generation, session) is not epoch:
+                    self._drop_monitor_comparison()
+                    return None
+                try:
+                    result, supply, cpu_times = self._monitor.sample_with_power_evidence()
+                except Exception:
+                    self._monitor_comparison.observation_failed(epoch)
+                    raise
+                if self._monitor_command_epoch(generation, session) is not epoch:
+                    self._drop_monitor_comparison()
+                    return None
+                if before is not None and not self._unknown_state and not self._lock.locked():
+                    after = monitor_active_plan.read()
+                    if not self._unknown_state and not self._lock.locked():
+                        evidence = NativeSampleContext(
+                            epoch, result.get("sampledAt"), before, after, supply, cpu_times)
+            else:
+                try:
+                    result = self._monitor.sample()
+                except Exception:
+                    if needs_context:
+                        self._monitor_comparison.observation_failed(epoch)
+                    raise
+
+            if self._monitor_command_epoch(generation, session) is not epoch:
+                self._drop_monitor_comparison()
                 return None
-            current = project_sample(result, time.time_ns() // 1_000_000)
+            now = time.time_ns() // 1_000_000
+            current = project_sample(result, now)
             due = current["observed_at_ms"]
             live = result if due is not None and current["status"] != "stale" else {}
+            comparison = self._monitor_comparison.observe(epoch, current, evidence=evidence, now_ms=now)
             return {**live, "sensorSnapshot": current,
-                    "expiresAt": due + MAX_SAMPLE_AGE_MS if due is not None else None}
+                    "expiresAt": due + MAX_SAMPLE_AGE_MS if due is not None else None,
+                    **({"comparison": comparison} if comparison is not None else {})}
 
     def pause_hardware(self, generation=0, session=0):
         with self._monitor_lock:
