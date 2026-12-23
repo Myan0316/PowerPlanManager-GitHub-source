@@ -24,6 +24,7 @@ function fixture(affinityEnabled) {
     prepare_priority_scan: async () => ({status:"ready", ticket:"ticket"}),
     list_priority_apps: async () => ({status:"ready", view:"view" + (++state.views), limit:32,
       manual_hard_affinity:affinityEnabled ? "local_confirmation" : "read_only",
+      manual_cpu_sets:affinityEnabled ? "local_confirmation" : "read_only",
       choices:[{index:0,name:"same.exe",title:"测试窗口",readable:true},
                {index:1,name:"same.exe",title:"测试窗口",readable:true}]}),
     close_priority_view: async view => { state.closes.push(view); },
@@ -33,6 +34,9 @@ function fixture(affinityEnabled) {
     ...(affinityEnabled ? {
       restrict_app_hard_affinity_locally: reply("restrict"),
       restore_app_hard_affinity_locally: reply("restore"),
+      prepare_app_cpu_sets_locally: reply("prepare-sets"),
+      set_app_cpu_sets_locally: reply("apply-sets"),
+      restore_app_cpu_sets_locally: reply("restore-sets"),
       leave_app_priority_adjustment: async () => ({status:"closed"}),
     } : {}),
   }};
@@ -227,6 +231,28 @@ function fixture(affinityEnabled) {
     assert.equal(await local.evaluate(node => node.scrollWidth <= node.clientWidth), true);
     assert.deepEqual(await enabled.evaluate(() => priorityResultsAudit.calls), [
       ["hard-mask","view1",0], ["restrict","view1",0,[0,63],[0]], ["restore","view1",0],
+    ]);
+    await local.getByRole("button", {name:"重新扫描窗口"}).click();
+    await local.getByRole("combobox").selectOption("1");
+    const prepareSets = local.getByRole("button", {name:"读取可选 CPU Set"});
+    const applySets = local.getByRole("button", {name:"应用所选默认 CPU Set"});
+    const restoreSets = local.getByRole("button", {name:"恢复原默认 CPU Set"});
+    assert.equal(await applySets.isDisabled(), true);
+    await prepareSets.click();
+    const witness = "b".repeat(64);
+    await finish(3, {status:"available", snapshot:witness, available:[0,63], selected:[]});
+    await local.locator("#app-cpu-sets-manual-title").waitFor();
+    await local.getByRole("group", {name:"组 0 · 可选逻辑处理器"})
+      .getByRole("checkbox", {name:"逻辑处理器 63"}).check();
+    await applySets.click();
+    assert.equal(await apply.isDisabled(), true);
+    await finish(4, {status:"applied"});
+    await local.getByText(/已读回确认所选默认 CPU Set/).waitFor();
+    await restoreSets.click();
+    await finish(5, {status:"restored"});
+    await local.getByText("已读回确认恢复原默认 CPU Set。").waitFor();
+    assert.deepEqual((await enabled.evaluate(() => priorityResultsAudit.calls)).slice(-3), [
+      ["prepare-sets","view2",1], ["apply-sets","view2",1,witness,[63]], ["restore-sets","view2",1],
     ]);
     assert.deepEqual(errors, []);
     await enabled.close();

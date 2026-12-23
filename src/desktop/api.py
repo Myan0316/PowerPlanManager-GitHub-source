@@ -410,6 +410,19 @@ class PlanApi:
         epoch, allowed = self._priority_view_gate()
         return self._priority_inspector.change_manual(view, index, restore=True, scope=epoch, allowed=allowed)
 
+    def prepare_app_cpu_sets_locally(self, view, index):
+        epoch, allowed = self._priority_view_gate()
+        return self._priority_inspector.prepare_cpu_sets(view, index, scope=epoch, allowed=allowed)
+
+    def set_app_cpu_sets_locally(self, view, index, signature, selected):
+        epoch, allowed = self._priority_view_gate()
+        return self._priority_inspector.change_cpu_sets(view, index, restore=False, signature=signature,
+                                                        selected=selected, scope=epoch, allowed=allowed)
+
+    def restore_app_cpu_sets_locally(self, view, index):
+        epoch, allowed = self._priority_view_gate()
+        return self._priority_inspector.change_cpu_sets(view, index, restore=True, scope=epoch, allowed=allowed)
+
     def leave_app_priority_adjustment(self, view, index):
         """Release either local process adjustment, without restoring or writing."""
         epoch, _ = self._priority_view_gate()

@@ -195,17 +195,20 @@ class PriorityInspector:
                 timer.start()
                 return {"status": "ready", "view": view, "choices": choices, "limit": LIMIT,
                         "manual_priority": self._manual_state(),
-                        "manual_hard_affinity": self._manual_state("affinity")}
+                        "manual_hard_affinity": self._manual_state("affinity"),
+                        "manual_cpu_sets": self._manual_state("cpu_sets")}
             except Exception:
                 self._clear()
                 return self._unavailable()
 
     def _manual_state(self, kind="priority"):
         from desktop import local_manual_affinity as affinity, local_manual_priority as priority
+        from desktop import local_manual_cpu_sets as sets
 
         if self._manual_uncertain or priority._NATIVE_CLEANUP_UNCONFIRMED.is_set():
             return "restart_required"
-        enabled = affinity._ENABLE_MANUAL_AFFINITY if kind == "affinity" else priority._ENABLE_MANUAL_PRIORITY
+        enabled = {"affinity": affinity._ENABLE_MANUAL_AFFINITY, "priority": priority._ENABLE_MANUAL_PRIORITY,
+                   "cpu_sets": sets._ENABLE_MANUAL_CPU_SETS}.get(kind, False)
         return "local_confirmation" if enabled else "read_only"
 
     def _drop_manual(self):
@@ -254,6 +257,37 @@ class PriorityInspector:
             return affinity._prepare_native_round(handle, row, identity, *request, gate)
 
         return self._change_manual(view, index, restore, scope, allowed, "affinity", request, prepare)
+
+    def prepare_cpu_sets(self, view, index, *, scope=None, allowed=lambda: True):
+        from desktop import local_manual_cpu_sets as sets
+
+        if self._manual_state("cpu_sets") != "local_confirmation":
+            return {"status": self._manual_state("cpu_sets")}
+
+        def read(api, handle):
+            # _observe pins the chosen handle and verifies its identity and
+            # visibility before and after this explicit read.
+            _, _, row, observed = self._rows[index]
+            try:
+                return sets.preview(handle, row, observed)
+            except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+                return dict(_UNKNOWN)
+
+        return self._observe(view, index, read, scope=scope, allowed=allowed)
+
+    def change_cpu_sets(self, view, index, *, restore, signature=None, selected=None,
+                        scope=None, allowed=lambda: True):
+        from desktop import local_manual_cpu_sets as sets
+
+        try:
+            request = None if restore else sets._request(signature, selected)
+        except ValueError:
+            return dict(_UNKNOWN)
+
+        def prepare(handle, row, identity, gate):
+            return sets._prepare_native_round(handle, row, identity, request, gate)
+
+        return self._change_manual(view, index, restore, scope, allowed, "cpu_sets", request, prepare)
 
     def _change_manual(self, view, index, restore, scope, allowed, kind, request, prepare):
         from core.process_priority import ProcessIdentity

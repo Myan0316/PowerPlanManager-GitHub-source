@@ -85,7 +85,8 @@ def _ports(kernel, job, child):
     get_id = bind(kernel, "GetProcessId", [void], dword)
     get_times = bind(kernel, "GetProcessTimes", [void, timeptr, timeptr, timeptr, timeptr], boolean)
     get_sets = bind(kernel, "GetProcessDefaultCpuSets", [void, u32ptr, dword, u32ptr], boolean)
-    set_sets = bind(kernel, "SetProcessDefaultCpuSets", [void, u32ptr, dword], boolean)
+    from desktop.local_manual_cpu_sets import _Native
+    product = _Native()  # Reuse the product setter on this held, disposable child only.
     process_mask = bind(kernel, "GetProcessAffinityMask", [void, sizeptr, sizeptr], boolean)
     thread_mask = bind(kernel, "GetThreadGroupAffinity", [void, ctypes.POINTER(_GroupAffinity)], boolean)
     system_sets = bind(kernel, "GetSystemCpuSetInformation", [void, dword, u32ptr, void, dword], boolean)
@@ -117,8 +118,7 @@ def _ports(kernel, job, child):
         if (type(selection) is not tuple or len(selection) > 1
                 or (selection and (type(selection[0]) is not int or not 0 <= selection[0] <= 0xffffffff))):
             raise AssertionError("only an empty or one-ID default is permitted in this test")
-        buffer = (dword * 1)(selection[0]) if selection else None
-        checked(set_sets(handle, buffer, len(selection)), "SetProcessDefaultCpuSets(owned child)")
+        checked(product.write(handle, selection), "SetProcessDefaultCpuSets(owned child/product)")
 
     def query(buffer):
         capacity = len(buffer) if buffer is not None else 0
