@@ -99,12 +99,13 @@ def plan_stop_restore(state, plans):
     return _write(state, active, target, None, "explicit_stop_restore")
 
 
-def plan_tick(state, rules, plans, processes, now):
+def plan_tick(state, rules, plans, processes, now, *, conditions=None, condition_snapshot=None):
     """Return the next read-only decision from a monotonic observation."""
     if type(now) not in (int, float) or not math.isfinite(now) or now < 0:
         raise ValueError("Invalid observation time.")
     current = state.round
-    view = preview_rules(rules, plans, processes, running_round=current.policy if current else None)
+    view = preview_rules(rules, plans, processes, running_round=current.policy if current else None,
+                         conditions=conditions, condition_snapshot=condition_snapshot)
     active = view["active"]
     if active is None:
         return Decision("blocked", view["reason"],
@@ -115,7 +116,11 @@ def plan_tick(state, rules, plans, processes, now):
     if current and current.policy.overridden:
         # Override persists across matches and uncertain process reads. Five
         # ambiguous exits cannot accumulate time toward the re-arm boundary.
-        if any(row["state"] not in ("not_running", "disabled") for row in view["states"]):
+        # Losing focus or changing supply can justify an ordinary cooldown,
+        # but not cancel a deliberate takeover while the apps still run.
+        may_run = (view["related_apps_may_run"] if conditions else
+                   any(row["state"] not in ("not_running", "disabled") for row in view["states"]))
+        if may_run:
             return Decision("held", "manual_override", _state(state, replace(current, absent_since=None)))
     elif view["status"] == "blocked":
         return Decision("blocked", view["reason"],
@@ -137,13 +142,16 @@ def plan_tick(state, rules, plans, processes, now):
     elif current is None:
         return Decision("idle", view["reason"], state)
 
-    # Only confirmed absence from every enabled rule can start this timer.
+    # Only confirmed absence from every effective match starts this timer.
+    # With conditions, a known miss can mean the app still runs in the
+    # background or the supply changed. An overridden round above is stricter.
+    cooldown_reason = "conditions_not_met" if view.get("related_apps_may_run") else "all_apps_exited"
     if current.absent_since is None:
-        return Decision("cooldown", "all_apps_exited", _state(state, replace(current, absent_since=now)))
+        return Decision("cooldown", cooldown_reason, _state(state, replace(current, absent_since=now)))
     if now < current.absent_since:
         raise ValueError("Observation time went backwards.")
     if now - current.absent_since < current.policy.cooldown:
-        return Decision("cooldown", "all_apps_exited", state)
+        return Decision("cooldown", cooldown_reason, state)
     if current.policy.overridden:
         return Decision("released", "manual_override", _state(state, None))
     target = current.policy.restore_target

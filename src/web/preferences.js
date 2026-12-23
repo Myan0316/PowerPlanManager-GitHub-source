@@ -6,7 +6,11 @@ const preferences = (() => {
   const body = () => el("preferences");
   const dialog = () => el("settings");
   const actions = () => el("settings-actions");
-  let tab, data, running = false, dirty = false, trigger;
+  let tab, data, running = false, dirty = false, trigger, ruleSessionPane;
+  function disposeRuleSession() {
+    ruleSessionPane?.dispose();
+    ruleSessionPane = undefined;
+  }
 
   function note(text = "") {
     el("settings-note").textContent = text;
@@ -134,6 +138,7 @@ const preferences = (() => {
 
   function close() {
     if (!mayLeave()) return;
+    disposeRuleSession();
     dialog().close();
     body().replaceChildren();
     actions().replaceChildren();
@@ -362,6 +367,7 @@ const preferences = (() => {
 
   function navigate(next, force = false) {
     if (!force && (tab === next || !mayLeave())) return;
+    disposeRuleSession();
     tab = next;
     dialog().dataset.detail = String(!!tab);
     el("settings-title").textContent = narrow.matches && tab ? titles[tab] : "设置";
@@ -887,6 +893,7 @@ const preferences = (() => {
           stagedSnapshot.append(element("p", "查看不会把快照载入编辑器，不会改写任何配置或切换计划。"));
         })), stagedSnapshot);
       }
+      ruleSessionPane = localRuleSession.append(library, api);
       if (api.review_multi_rule_runtime_readiness) {
         library.append(button("检查多规则运行条件", () => work(async () => {
           runtime.replaceChildren();
@@ -929,7 +936,7 @@ const preferences = (() => {
           const list = element("ul");
           list.setAttribute("aria-label", "阻止多规则运行的条件");
           for (const code of checked.blockers || []) list.append(element("li", reasons[code] || "仍有条件无法核对。"));
-          runtime.append(list, element("p", "本页不能启用或停止规则。检查未写入设置、日志，也未切换电源计划。"));
+          runtime.append(list, element("p", "此处只检查运行条件，不启用或停止规则。检查未写入设置、日志，也未切换电源计划。"));
         })), runtime);
       }
       appendRuleRecovery(library);

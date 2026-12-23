@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import support
+from core.rule_book import DraftRuleStore, draft_book_view
 
 if not hasattr(ctypes, "WinDLL"):
     raise unittest.SkipTest("Requires Windows bindings or the mocked-Windows runner.")
@@ -66,6 +67,54 @@ class RuleScenarioDesktopTests(unittest.TestCase):
             with self.subTest(reason=reason), patch.object(api_module.power_plans, "list_plans", side_effect=snapshots):
                 result = call(self.steps, self.rev)
                 self.assertEqual((result["status"], result["reason"], result["steps"]), ("blocked", reason, []))
+
+    def test_renderer_conditional_sequence_uses_only_user_hypotheses_never_sensors_or_processes(self):
+        rule = self.api.list_auto_rule_drafts()["rules"][0]["id"]
+        steps = [{"at_seconds": 0, "running": ["game.exe"], "foreground": {"status": "other"},
+                  "power": {"source": "ac", "battery_present": False}},
+                 {"at_seconds": 4, "running": ["game.exe"], "foreground": {"status": "app", "name": "game.exe"},
+                  "power": {"source": "ac", "battery_present": False}},
+                 {"at_seconds": 8, "running": ["game.exe"], "foreground": None, "power": None}]
+        conditions = [{"rule_id": rule, "app_match": "foreground", "power": "ac"}]
+        with patch.object(api_module.power_plans, "list_plans", return_value=self.plans), \
+                patch.object(api_module.processes, "process_names") as scan, \
+                patch.object(api_module.system_power, "read") as supply, \
+                patch.object(api_module.power_plans, "activate") as activate:
+            result = self.api.preview_saved_auto_rule_sequence(steps, self.rev, conditions)
+        self.assertTrue(result["hypothetical"] and result["read_only"])
+        self.assertEqual([row["status"] for row in result["steps"]], ["idle", "switch", "blocked"])
+        self.assertEqual(result["steps"][2]["condition_findings"][0]["state"], "unverified")
+        self.assertEqual(self.draft.read_bytes(), self.original)
+        for check in (scan, supply, activate):
+            check.assert_not_called()
+
+    def test_draft_list_capability_is_positive_only_after_one_successful_known_state_read(self):
+        original_read = DraftRuleStore.read
+        baseline = draft_book_view(*original_read(DraftRuleStore(self.draft)))
+        with patch.object(DraftRuleStore, "read", autospec=True, side_effect=original_read) as read, \
+                patch.object(api_module.power_plans, "list_plans") as inventory:
+            self.assertEqual(self.api.list_auto_rule_drafts(), {**baseline, "condition_preview_available": True})
+            read.assert_called_once()
+            inventory.assert_not_called()
+        self.api._unknown_state = True
+        self.assertEqual(self.api.list_auto_rule_drafts(), baseline)
+
+        def resolve_during_read(store):
+            self.api._unknown_state = False
+            return original_read(store)
+
+        with patch.object(DraftRuleStore, "read", autospec=True, side_effect=resolve_during_read):
+            self.assertEqual(self.api.list_auto_rule_drafts(), baseline)
+
+        def lose_during_read(store):
+            self.api._unknown_state = True
+            return original_read(store)
+
+        with patch.object(DraftRuleStore, "read", autospec=True, side_effect=lose_during_read):
+            self.assertEqual(self.api.list_auto_rule_drafts(), baseline)
+        with patch.object(DraftRuleStore, "read", side_effect=ValueError("unaudited fixture")):
+            with self.assertRaises(ValueError):
+                self.api.list_auto_rule_drafts()
 
     def test_renderer_drops_result_if_exact_draft_bytes_change_during_read(self):
         touched = False

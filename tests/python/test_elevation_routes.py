@@ -140,12 +140,12 @@ class PlanApiTests(unittest.TestCase):
             saved = self.api.save_auto_rule_draft("游戏测试", draft)
             self.assertFalse(saved["rules"][0]["enabled"])
             self.assertEqual(saved["rules"][0]["target"], es.PLAN_B)
-            self.assertEqual(saved, self.api.list_auto_rule_drafts())
+            self.assertEqual({**saved, "condition_preview_available": True}, self.api.list_auto_rule_drafts())
             with self.assertRaisesRegex(ValueError, "同名"):
                 self.api.save_auto_rule_draft(" 游戏测试 ", draft)
             with self.assertRaisesRegex(ValueError, "共用"):
                 self.api.save_auto_rule_draft("另一条", {**draft, "IntervalSeconds": 4})
-            self.assertEqual(saved, self.api.list_auto_rule_drafts())
+            self.assertEqual({**saved, "condition_preview_available": True}, self.api.list_auto_rule_drafts())
             self.assertEqual(self.api._settings["AutoSwitch"], active_before)
             self.assertEqual(live_file.read_bytes(), original)
             activate.assert_not_called()
@@ -176,10 +176,10 @@ class PlanApiTests(unittest.TestCase):
             moved = self.api.move_auto_rule_draft(low["id"], "up", before["revision"])
             self.assertEqual(moved["rules"], [{**low, "order": 1}, {**high, "order": 2}])
             self.assertNotEqual(moved["revision"], before["revision"])
-            self.assertEqual(self.api.list_auto_rule_drafts(), moved)
+            self.assertEqual(self.api.list_auto_rule_drafts(), {**moved, "condition_preview_available": True})
             with self.assertRaisesRegex(ValueError, "列表已变化"):
                 self.api.move_auto_rule_draft(low["id"], "down", before["revision"])
-            self.assertEqual(self.api.list_auto_rule_drafts(), moved)
+            self.assertEqual(self.api.list_auto_rule_drafts(), {**moved, "condition_preview_available": True})
             restored = self.api.move_auto_rule_draft(low["id"], "down", moved["revision"])
             self.assertEqual(restored["rules"], before["rules"])
             live.assert_not_called()

@@ -68,6 +68,11 @@
 .rule-sequence button[aria-disabled=true] { opacity: .6; cursor: default; }
 .rule-sequence-results { padding-inline-start: 22px; }
 .rule-sequence-results > li + li { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 8px; }
+.rule-local-session > .rule-sequence-tools:not(:empty) { margin-top: 6px; }
+.rule-local-session > section:not(:empty) {
+  margin-top: 8px; padding: 6px 10px; border-inline-start: 2px solid var(--line);
+}
+.rule-local-session > section button { margin-inline-end: 4px; margin-bottom: 4px; }
 .app-menu, .app-source:not(:empty) {
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px;
   background: var(--subtle); border-radius: 8px; margin: 8px 0; border: 1px solid var(--line);

@@ -69,6 +69,8 @@ class PlanApi:
         # already admitted LocalRuleSession under the common writer guard.
         self._local_rule_session = None
         self._allow_background = False
+        self._desktop_visibility_lock = threading.Lock()
+        self._desktop_visibility_epoch = 0
         self._desktop_visible = True
         self._monitor = None
         self._monitor_min_session = 1
@@ -181,9 +183,11 @@ class PlanApi:
             self._monitor = None
 
     def _display_changed(self, visible):
-        if not visible:
-            self._priority_epoch = object()
-        self._desktop_visible = visible
+        with self._desktop_visibility_lock:
+            if not visible:
+                self._priority_epoch = object()
+                self._desktop_visibility_epoch += 1
+            self._desktop_visible = visible
         if not visible:
             self._priority_inspector.close()
             if self._grant:
@@ -327,6 +331,98 @@ class PlanApi:
         from core.validation import resolve_guid
 
         return ReadOnlyQueries().list_power_settings(resolve_guid(plan_id))
+
+    def _visible_desktop_epoch(self):
+        with self._desktop_visibility_lock:
+            return None if self._closing or not self._desktop_visible else self._desktop_visibility_epoch
+
+    def _ordinary_personal_preset_epoch(self):
+        epoch = self._visible_desktop_epoch()
+        if epoch is None:
+            return None
+        try:
+            if elevation.is_process_elevated() is not False:
+                return None
+        except (OSError, RuntimeError, ValueError):
+            return None
+        return epoch if self._visible_desktop_epoch() == epoch else None
+
+    @contextmanager
+    def _personal_preset_publication(self, epoch):
+        from core.personal_preset_store import PersonalPresetError
+
+        # Linearize only the publish operation with native hide. Never hold
+        # this lock during a confirmation dialog, evidence read or staging.
+        with self._desktop_visibility_lock:
+            if self._closing or not self._desktop_visible or self._desktop_visibility_epoch != epoch:
+                raise PersonalPresetError("unavailable")
+            yield
+
+    def list_personal_presets_locally(self):
+        from core.personal_preset_store import PersonalPresetStore
+
+        epoch = self._ordinary_personal_preset_epoch()
+        if epoch is None:
+            return {"status": "unavailable"}
+        try:
+            result = PersonalPresetStore().list()
+            return result if self._visible_desktop_epoch() == epoch else {"status": "unavailable"}
+        except (OSError, RuntimeError, ValueError):
+            return {"status": "unavailable"}
+
+    def load_personal_preset_locally(self, preset_id):
+        from core.personal_preset_store import PersonalPresetStore
+
+        epoch = self._ordinary_personal_preset_epoch()
+        if epoch is None:
+            return {"status": "unavailable"}
+        try:
+            item = PersonalPresetStore().load(preset_id)
+            if self._visible_desktop_epoch() != epoch:
+                return {"status": "unavailable"}
+            return {"status": "draft_only", "draft": item["draft"]}
+        except (OSError, RuntimeError, ValueError, RecursionError):
+            return {"status": "unavailable"}
+
+    def save_personal_preset_locally(self, payload, name):
+        from core.personal_preset_store import PersonalPresetError, PersonalPresetStore, preset_name, review_personal_preset
+
+        epoch = self._ordinary_personal_preset_epoch()
+        if epoch is None:
+            return {"status": "unavailable"}
+        current_display = lambda: self._visible_desktop_epoch() == epoch
+        try:
+            with self._exclusive():
+                if not current_display() or not webview.windows:
+                    return {"status": "unavailable"}
+                name = preset_name(name)
+                review = review_personal_preset(payload, self.list_draft_parameters_locally)
+                if not current_display():
+                    return {"status": "unavailable"}
+                draft, checked = review
+                side = "接通电源" if draft["supply"] == "ac" else "使用电池"
+                changes = "\n".join(f'{row["name"]}：{row["before"]} → {row["after"]}{row["unit"] or ""}'
+                                    for row in checked["changes"])
+                message = (f'名称：{name}\n基底 GUID：{draft["plan_id"]}\n仅{side}：\n{changes}'
+                           "\n\n只保存本机草案，不创建、启用或更改电源计划。")
+                confirmed = webview.windows[0].create_confirmation_dialog("保存个人预设", message)
+                if not current_display():
+                    return {"status": "unavailable"}
+                if confirmed is not True:
+                    return {"status": "cancelled"}
+                current = review_personal_preset(payload, self.list_draft_parameters_locally)
+                if not current_display():
+                    return {"status": "unavailable"}
+                if review != current:
+                    return {"status": "preview_required"}
+                return PersonalPresetStore().save(
+                    name, draft, publication=lambda: self._personal_preset_publication(epoch))
+        except PersonalPresetError as error:
+            return {"status": str(error)}
+        except OperationBusy:
+            return {"status": "busy"}
+        except (OSError, RuntimeError, ValueError, RecursionError):
+            return {"status": "unavailable"}
 
     def review_draft_copy_locally(self, payload, copy_name):
         # Returns an on-screen review, not a write authorization. The external
@@ -504,8 +600,15 @@ class PlanApi:
         from core.rule_book import DraftRuleStore, draft_book_view
         from core.paths import data_directory
 
+        known_before = self._unknown_state is False
         raw, book = DraftRuleStore(data_directory() / "auto-rule-drafts.json").read()
-        return draft_book_view(raw, book)
+        view = draft_book_view(raw, book)
+        if known_before and self._unknown_state is False:
+            # Older bridges may expose the sequence method but accept only
+            # two arguments. Only this positive capability permits the UI to
+            # submit hypotheses and expect the conditional calculation.
+            view["condition_preview_available"] = True
+        return view
 
     def move_auto_rule_draft(self, rule_id, direction, expected_revision):
         """Persist one adjacent priority change only for the displayed snapshot."""
@@ -547,7 +650,7 @@ class PlanApi:
         result = preview_rules(rules, plans, observed)
         return {**result, **scenario, "plan_names": {row["id"]: row["name"] for row in plans}}
 
-    def preview_saved_auto_rule_sequence(self, steps, expected_revision):
+    def preview_saved_auto_rule_sequence(self, steps, expected_revision, conditions=None):
         """Hypothetical multi-step preview; don't query processes or arm rules."""
         from core.paths import data_directory
         from core.rule_activation_review import _inventory
@@ -594,7 +697,7 @@ class PlanApi:
         labels, active = after
         snapshot = tuple({"id": guid, "name": label, "active": guid == active}
                          for guid, label in labels.items())
-        return preview_sequence(book, snapshot, steps)
+        return preview_sequence(book, snapshot, steps, conditions)
 
     def review_saved_auto_rule_configuration(self, requested):
         """Review one saved priority snapshot locally; never enable or write."""

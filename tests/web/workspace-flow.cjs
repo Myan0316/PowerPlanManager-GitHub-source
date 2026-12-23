@@ -1577,6 +1577,240 @@ function geometry(scale) {
     report.checks.push("read-only rule sequence runs from the existing draft editor: wait, same winner, handoff, blocked, uncertainty, takeover, editing, cancel and legacy bridge");
     await seq.close();
 
+    // The shipped bridge can truthfully be present without an admitted runtime.
+    // Exercise that route separately from an intentionally admitted mock bridge.
+    {
+      async function bindLocalSession(page, firstPhase) {
+        await page.evaluate(initial=>{
+          const x=fixture.localSession={phase:initial, calls:[], serial:0, review:null,
+            reason:initial==="unavailable"?"runtime_not_admitted":"explicit_local_choice_required",
+            status:initial==="unavailable"?"blocked":initial==="enabled_session"?"applied":"ready"};
+          const result=(status,reason)=>({status,reason,phase:x.phase});
+          const statusView=()=>({...result(x.status,x.reason),
+            activation_available:x.phase==="selected_disabled"&&x.status!=="paused",
+            keep_current_available:["selected_disabled","enabled_session","paused","frozen"].includes(x.phase)});
+          api.local_rule_session_status=async()=>{
+            x.calls.push(["status"]);
+            return x.confirmPending ? result("busy","local_rule_session_busy") : statusView();
+          };
+          api.review_local_rule_session=async action=>{
+            x.calls.push(["review",action]);
+            if(x.phase==="unavailable")return statusView();
+            if(action==="stop_restore"&&x.noRound)return result("blocked","no_enabled_round_to_restore");
+            const token=(++x.serial).toString(16).padStart(32,"0");
+            x.review={token,action};
+            const title={select:"旧单规则监测将停止。待用配置保持停用。",enable:"仅本次运行启用。",
+              stop_keep:"停止并保留当前计划。",stop_restore:"当前计划：工作室。本轮恢复目标：日常办公。"}[action];
+            const view={...result("review_ready","read_only_review"),action,review_id:token,summary:title};
+            if(x.delayReview) await new Promise(resolve=>{x.releaseReview=resolve;});
+            return view;
+          };
+          api.cancel_local_rule_session=async token=>{
+            x.calls.push(["cancel",token]);
+            if(x.review?.token!==token)return result("blocked","review_stale");
+            x.review=null;
+            return result("cancelled","no_power_change");
+          };
+          api.confirm_local_rule_session=async token=>{
+            x.calls.push(["confirm",token,x.review?.action]);
+            if(x.review?.token!==token)return result("blocked","review_stale");
+            const {action}=x.review;
+            x.review=null;
+            if(x.delayConfirm) {
+              x.confirmPending=true;
+              await new Promise(resolve=>{x.releaseConfirm=resolve;});
+              x.confirmPending=false;
+            }
+            if(x.denyConfirm){x.denyConfirm=false;return result("cancelled","no_power_change");}
+            if(x.expireConfirm){x.expireConfirm=false;return result("blocked","review_expired");}
+            if(x.staleOn===action){
+              x.staleOn=null;
+              x.status="blocked";
+              x.reason=action==="select"?"selection_review_stale":"enable_review_stale";
+              return statusView();
+            }
+            if(x.unknownConfirm)return {status:"stopped",reason:"restored_and_stopped",phase:"stopped"};
+            if(action==="select"){x.phase=x.status="selected_disabled";x.reason="separate_enable_required";}
+            if(action==="enable"){x.phase=x.status="enabled_session";x.reason="no_write_until_tick";}
+            if(action==="stop_keep"){x.phase=x.status="stopped_recovery_required";x.reason="write_outcome_unknown";}
+            if(action==="stop_restore"){x.phase=x.status="stopped";x.reason="restored_and_stopped";}
+            return result(x.status,x.reason);
+          };
+        },firstPhase);
+      }
+      const sessionPage = await testPage();
+      await sessionPage.setViewportSize({width:364,height:361});
+      const settings = sessionPage.getByRole("dialog");
+      const library = settings.getByText("独立规则草稿（不会运行）",{exact:true});
+      const openRules = async () => {
+        await sessionPage.locator("#configure-rule").click();
+        await library.click();
+      };
+      await openRules();
+      assert.equal(await settings.getByText("本机多规则会话",{exact:true}).count(),0);
+      assert.equal(await settings.getByRole("button",{name:"假设启用全部草稿并预演",exact:true}).isVisible(),true);
+      await sessionPage.locator("#settings-close").click();
+      await bindLocalSession(sessionPage,"unavailable");
+      const readSession = () => sessionPage.evaluate(() => structuredClone(fixture.localSession.calls));
+      const pane = settings.locator("#local-rule-session");
+      const reveal = settings.getByText("本机多规则会话",{exact:true});
+      const openPane = async () => { await openRules(); await reveal.click(); };
+      const btn = name => pane.getByRole("button",{name,exact:true});
+      const select = btn("核对并选择待用配置"), enable = btn("启用本次会话");
+      const restore = btn("恢复本轮计划并停止"), keep = btn("停止并保留当前计划");
+      const confirm = btn("继续到本机确认"), cancel = btn("取消本次核对"), refresh = btn("核对会话状态");
+      const assertEmptyActions = async () => {
+        for(const action of [select,enable,restore,keep,confirm]) assert.equal(await action.count(),0);
+      };
+      await openPane();
+      await pane.getByText(/当前版本暂不可启用本机多规则/).waitFor();
+      await assertEmptyActions();
+      assert.deepEqual(await readSession(),[["status"]]);
+      await pane.getByText(/当前版本暂不可启用本机多规则/).scrollIntoViewIfNeeded();
+      await sessionPage.screenshot({path:path.join(out,"local-rule-session-production-gate-MOCK.png")});
+      await sessionPage.evaluate(()=>{
+        const x=fixture.localSession;
+        x.phase="legacy";x.status="ready";x.reason="explicit_local_choice_required";
+      });
+      await refresh.click();
+      await select.waitFor();
+      await select.dispatchEvent("click");
+      assert.equal((await readSession()).some(([action])=>action==="review"),false);
+      await select.focus();
+      await sessionPage.keyboard.press("Enter");
+      await pane.getByText("旧单规则监测将停止。待用配置保持停用。",{exact:true}).waitFor();
+      await confirm.dispatchEvent("click");
+      assert.equal((await readSession()).some(([action])=>action==="confirm"),false);
+      await cancel.click();
+      await pane.getByText("已取消本次核对，未请求执行。",{exact:true}).waitFor();
+      assert.equal((await readSession()).filter(([action])=>action==="cancel").length,1);
+      await sessionPage.evaluate(()=>{fixture.localSession.delayReview=true;});
+      await select.click();
+      await sessionPage.waitForFunction(()=>typeof fixture.localSession.releaseReview==="function");
+      await sessionPage.locator("#settings-close").click();
+      await openPane();
+      await select.waitFor();
+      await sessionPage.evaluate(()=>{fixture.localSession.delayReview=false;fixture.localSession.releaseReview();});
+      await sessionPage.waitForFunction(()=>fixture.localSession.calls.filter(call=>call[0]==="cancel").length===2);
+      assert.equal(await confirm.count(),0);
+      await select.click();
+      await confirm.waitFor();
+      await sessionPage.evaluate(()=>{fixture.localSession.expireConfirm=true;});
+      await confirm.click();
+      await pane.getByText("这次核对已过期，请重新选择操作。",{exact:true}).waitFor();
+      assert.equal(await enable.count(),0);
+      await select.click();
+      await confirm.waitFor();
+      await sessionPage.evaluate(()=>{fixture.localSession.staleOn="select";});
+      await confirm.click();
+      await pane.getByText("待用配置或本机状态已变化，请重新选择。",{exact:true}).first().waitFor();
+      await select.waitFor();
+      await refresh.click();
+      await pane.getByText("待用配置或本机状态已变化，请重新选择。",{exact:true}).waitFor();
+      await select.waitFor();  // The retained native status must allow a new review.
+      assert.equal(await confirm.count(),0);
+      assert.equal(await enable.count(),0);
+      await select.click();
+      await confirm.waitFor();
+      await sessionPage.evaluate(()=>{fixture.localSession.denyConfirm=true;});
+      await confirm.click();
+      await pane.getByText("本次本机操作已取消，未执行此次切换。",{exact:true}).waitFor();
+      await select.click();
+      await confirm.waitFor();
+      await confirm.focus();
+      await sessionPage.keyboard.press("Enter");
+      await pane.getByText("已选择待用配置，未启用、未切换电源计划。",{exact:true}).waitFor();
+      assert.equal((await readSession()).filter(call=>call[2]==="enable").length,0);
+      await enable.click();
+      await confirm.waitFor();
+      await sessionPage.evaluate(()=>{fixture.localSession.staleOn="enable";});
+      await confirm.click();
+      await pane.getByText("确认期间本机状态已变化，未确认启用。",{exact:true}).first().waitFor();
+      await enable.waitFor();
+      await sessionPage.locator("#settings-close").click();
+      await openPane();
+      await pane.getByText("确认期间本机状态已变化，未确认启用。",{exact:true}).waitFor();
+      await enable.waitFor();  // New pane, same retained stale response.
+      assert.equal(await confirm.count(),0);
+      await enable.click();
+      await confirm.waitFor();
+      await sessionPage.evaluate(()=>{fixture.localSession.delayConfirm=true;});
+      await confirm.click();
+      await sessionPage.waitForFunction(()=>fixture.localSession.confirmPending);
+      await sessionPage.locator("#settings-close").click();
+      await openPane();
+      await pane.getByText(/会话正在处理，请稍后核对状态/).waitFor();
+      await assertEmptyActions();
+      await sessionPage.evaluate(()=>{fixture.localSession.delayConfirm=false;fixture.localSession.releaseConfirm();});
+      await pane.getByText(/本次运行内多规则已启用/).waitFor();
+      assert.equal(await pane.getByText(/本次确认没有切换计划/).count(),0); // Old panel's receipt was not reused.
+      await sessionPage.evaluate(()=>{fixture.localSession.noRound=true;});
+      await restore.click();
+      await pane.getByText(/没有可以恢复的运行轮次/).waitFor();
+      assert.equal(await confirm.count(),0);
+      await sessionPage.evaluate(()=>{
+        const x=fixture.localSession;
+        x.reason="runtime_admission_lost";x.status="paused";
+      });
+      await refresh.click();
+      await pane.getByText(/已失去写入条件/).waitFor();
+      assert.equal(await restore.count(),0);
+      await sessionPage.evaluate(()=>{
+        const x=fixture.localSession;
+        x.status="enabled_session";x.reason="no_write_until_tick"; // A later permissive packet cannot re-arm writes.
+      });
+      await refresh.click();
+      await pane.getByText(/写入待核对/).waitFor();
+      assert.equal(await restore.count(),0);
+      assert.equal(await enable.count(),0);
+      await keep.click();
+      await confirm.waitFor();
+      await confirm.click();
+      await pane.getByText(/已停止监测，原有写入或恢复记录仍需核对/).waitFor();
+      await assertEmptyActions();
+      assert.deepEqual(await sessionPage.evaluate(inspectFrame),[]);
+      assert.deepEqual(await sessionPage.evaluate(()=>({writes:fixture.writes,rules:fixture.rules,scans:fixture.scans})),
+        {writes:[],rules:[],scans:[]});
+      const attempts = (await readSession()).filter(([action])=>action==="confirm");
+      assert.deepEqual(attempts.map(call=>call[2]),["select","select","select","select","enable","enable","stop_keep"]);
+      assert.equal(new Set(attempts.map(call=>call[1])).size, attempts.length);
+      await sessionPage.close();
+
+      const restorePage = await testPage();
+      await bindLocalSession(restorePage,"enabled_session");
+      await restorePage.locator("#configure-rule").click();
+      await restorePage.getByText("独立规则草稿（不会运行）",{exact:true}).click();
+      await restorePage.getByText("本机多规则会话",{exact:true}).click();
+      const stopPane=restorePage.locator("#local-rule-session");
+      await stopPane.getByRole("button",{name:"恢复本轮计划并停止",exact:true}).click();
+      await stopPane.getByText("当前计划：工作室。本轮恢复目标：日常办公。",{exact:true}).waitFor();
+      assert.equal(await restorePage.evaluate(()=>fixture.localSession.calls.some(call=>call[0]==="confirm")),false);
+      await stopPane.getByRole("button",{name:"继续到本机确认",exact:true}).click();
+      await stopPane.getByText("已核对、恢复本轮计划并停止会话。",{exact:true}).waitFor();
+      assert.deepEqual(await restorePage.evaluate(()=>fixture.localSession.calls.filter(call=>call[0]==="confirm").map(call=>call[2])),
+        ["stop_restore"]);
+      await restorePage.close();
+
+      const uncertain = await testPage();
+      await bindLocalSession(uncertain,"enabled_session");
+      await uncertain.evaluate(()=>{fixture.localSession.unknownConfirm=true;});
+      await uncertain.locator("#configure-rule").click();
+      await uncertain.getByText("独立规则草稿（不会运行）",{exact:true}).click();
+      await uncertain.getByText("本机多规则会话",{exact:true}).click();
+      const uncertainPane=uncertain.locator("#local-rule-session");
+      const findAction=name=>uncertainPane.getByRole("button",{name,exact:true});
+      await findAction("停止并保留当前计划").click();
+      await findAction("继续到本机确认").click();
+      await uncertainPane.getByText(/没有收到可核对的本机回执/).waitFor();
+      await uncertainPane.getByText(/本机会话写入待核对/).waitFor();
+      assert.equal(await uncertainPane.getByText(/已核对、恢复本轮计划并停止会话/).count(),0);
+      assert.equal(await findAction("恢复本轮计划并停止").count(),0);
+      assert.equal(await findAction("停止并保留当前计划").isVisible(),true);
+      assert.equal(await uncertain.evaluate(()=>fixture.localSession.calls.filter(call=>call[0]==="confirm").length),1);
+      await uncertain.close();
+      report.checks.push("local rule session status remains useful without admission; trusted select, separate enable, stop choices, fresh review after stale/expiry, unknown results, lost admission and late native receipts");
+    }
+
     for (const scale of [1,1.25,1.5,2]) {
       const page = await testPage(scale);
       const sizes = geometry(scale);

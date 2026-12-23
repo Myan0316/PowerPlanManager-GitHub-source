@@ -571,24 +571,56 @@ function draftAdjustPanel(plan) {
   const discardAgentConfig = appendAgentSetup(body);
   const mode = element("div", "", "actions");
   const content = element("section");
+  const live = () => !working && content.isConnected && el("panel").open;
+  let editorRevision = 0;
+  const markEditorChanged = () => { editorRevision++; };
+  content.addEventListener("input", markEditorChanged);
+  content.addEventListener("change", markEditorChanged);
+  const hasDraft = () => Array.from(content.querySelectorAll("[data-personal-preset-input]"))
+    .some(field => field.value.trim() !== "");
+  function loadPermit() {
+    if (!live() || hasDraft()) return null;
+    const revision = editorRevision;
+    return () => revision === editorRevision && live() && !hasDraft();
+  }
+
+  let discardPersonalPresets;
+  if (typeof appendPersonalPresetPicker === "function") {
+    discardPersonalPresets = appendPersonalPresetPicker(body, draft => {
+      if (!live()) return false;
+      if (api.list_draft_parameters_locally) choose("paste", draft);
+      else {
+        markEditorChanged();
+        content.replaceChildren();
+        pastedDraftPanel(plan, content, beginCopyAction, draft, markEditorChanged);
+      }
+      return true;
+    }, loadPermit);
+  }
   body.append(mode, content);
   discardDraftPanel = () => {
     discardAgentConfig();
+    discardPersonalPresets?.();
     content.replaceChildren();
   };
-  if (!api.list_draft_parameters_locally) return pastedDraftPanel(plan, content, beginCopyAction);
+  if (!api.list_draft_parameters_locally) {
+    return pastedDraftPanel(plan, content, beginCopyAction, "", markEditorChanged);
+  }
   const local = element("button", "在本机填写");
   const paste = element("button", "粘贴助手草案");
   for (const button of [local, paste]) button.type = "button";
   mode.append(local, paste);
-  function choose(view) {
-    if (working || !content.isConnected || !el("panel").open) return;
+  function choose(view, initialDraft = "") {
+    if (!live()) return;
+    markEditorChanged();
     local.setAttribute("aria-pressed", String(view === "local"));
     paste.setAttribute("aria-pressed", String(view === "paste"));
     const revision = element("section");
     content.replaceChildren(revision);
     el("panel-message").textContent = "";
-    if (view === "paste") return pastedDraftPanel(plan, revision, beginCopyAction);
+    if (view === "paste") {
+      return pastedDraftPanel(plan, revision, beginCopyAction, initialDraft, markEditorChanged);
+    }
     return guidedDraftPanel(plan, revision, beginCopyAction);
   }
   local.onclick = () => choose("local");
@@ -621,7 +653,11 @@ function draftPreviewFlow(output) {
 }
 
 function appendReviewedDraft(output, submitted, checked, beginCopyAction) {
-  if (typeof appendPersonalDraftPreview === "function") appendPersonalDraftPreview(output, submitted, checked);
+  if (typeof appendPersonalDraftPreview === "function") {
+    const save = typeof api.save_personal_preset_locally === "function" ?
+      (payload, name) => api.save_personal_preset_locally(payload, name) : null;
+    appendPersonalDraftPreview(output, submitted, checked, save);
+  }
   appendCopyPreflight(output, submitted, beginCopyAction);
 }
 
@@ -645,6 +681,7 @@ async function guidedDraftPanel(plan, content, beginCopyAction) {
   const side = selector(content, "供电方式", [["", "请选择"], ["ac", "接通电源"], ["dc", "使用电池"]]);
   const parameter = selector(content, "要调整的参数",
     [["", "请选择"], ...rows.map((row, index) => [String(index), row.name])]);
+  side.dataset.personalPresetInput = parameter.dataset.personalPresetInput = "guided";
   const targetArea = element("section");
   const output = element("section", "", "draft-assistant-result");
   output.setAttribute("aria-live", "polite");
@@ -700,6 +737,7 @@ async function guidedDraftPanel(plan, content, beginCopyAction) {
         target.max = domain.maximum;
         target.step = domain.step;
       }
+      target.dataset.personalPresetInput = "guided";
       target.oninput = refresh;
       target.onchange = refresh;
     }
@@ -711,7 +749,7 @@ async function guidedDraftPanel(plan, content, beginCopyAction) {
   return "";
 }
 
-function pastedDraftPanel(plan, body, beginCopyAction) {
+function pastedDraftPanel(plan, body, beginCopyAction, initialDraft = "", markEditorChanged = () => {}) {
   body.append(element("p", "粘贴助手生成或先前保留的 JSON 草案。本机会重新核对基底和参数。"));
   const example = element("details");
   const snippet = element("pre", JSON.stringify({schema_version: 1, plan_id: plan.id, supply: "ac", changes: [{
@@ -723,6 +761,7 @@ function pastedDraftPanel(plan, body, beginCopyAction) {
   const input = field(body, "草案 JSON", element("textarea"));
   input.className = "draft-assistant-json";
   input.rows = 4;
+  input.dataset.personalPresetInput = "pasted";
   input.placeholder = "粘贴以 { 开头的 JSON 对象";
   const output = element("section", "", "draft-assistant-result");
   output.setAttribute("aria-live", "polite");
@@ -764,12 +803,18 @@ function pastedDraftPanel(plan, body, beginCopyAction) {
   preview.onclick = refreshPreview;
   preview.disabled = true;
   input.oninput = () => {
+    markEditorChanged();
     flow.reset();
     const oversized = input.value.length > 8192;
     preview.disabled = oversized || !input.value.trim();
     if (oversized) output.append(element("p", "草案超过 8192 字符。没有截断或送去核对。"));
   };
   body.append(example, preview, output);
+  if (initialDraft) {
+    input.value = initialDraft;
+    input.oninput();
+    input.focus();
+  }
 }
 
 async function tool(action) {

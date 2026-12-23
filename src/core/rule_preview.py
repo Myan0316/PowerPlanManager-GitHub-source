@@ -5,6 +5,7 @@ import ntpath
 import re
 
 from core.app_settings import validate_autoswitch, validate_process_name
+from core.rule_conditions import evaluate_condition
 from core.validation import resolve_guid
 
 
@@ -119,7 +120,7 @@ def _match(rule, rows):
     return ("matched" if matched else "unverified" if uncertain else "not_running"), matched
 
 
-def preview_rules(rules, plans, processes, *, running_round=None):
+def preview_rules(rules, plans, processes, *, running_round=None, conditions=None, condition_snapshot=None):
     """Project a decision from one snapshot. Never promotes a lower rule on uncertainty."""
     rules = tuple(rules)
     if (len({rule.id for rule in rules}) != len(rules)
@@ -128,12 +129,22 @@ def preview_rules(rules, plans, processes, *, running_round=None):
     inventory, active = _inventory(plans)
     observed = _observations(processes)
     states = []
+    related_apps_may_run = False
     top = None
     matches = []
     for rule in sorted(rules, key=lambda item: item.order):
-        state, names = _match(rule, observed)
+        condition = conditions.get(rule.id) if conditions else None
+        if condition is None:
+            state, names = _match(rule, observed)
+            evidence = {}
+            app_may_run = state not in ("not_running", "disabled")
+        else:
+            state, names, finding, app_may_run = evaluate_condition(
+                rule, observed, condition, condition_snapshot, _match)
+            evidence = {"condition": finding}
+        related_apps_may_run = related_apps_may_run or app_may_run
         states.append({"id": rule.id, "name": rule.name, "order": rule.order, "state": state,
-                       "matched_names": names})
+                       "matched_names": names, **evidence})
         if state in ("matched", "unverified") and top is None:
             top = state, rule
         if state == "matched":
@@ -141,6 +152,8 @@ def preview_rules(rules, plans, processes, *, running_round=None):
     result = {"status": "idle", "reason": "no_match", "active": active, "winner": None, "target": None,
               "waiting": matches, "restore_target": None, "restore_basis": None, "cooldown_seconds": None,
               "states": states, "read_only": True}
+    if conditions:
+        result["related_apps_may_run"] = related_apps_may_run
     if active is None:
         return {**result, "status": "blocked", "reason": "inventory_unverified"}
     if running_round and running_round.overridden:
@@ -162,7 +175,8 @@ def preview_rules(rules, plans, processes, *, running_round=None):
         return {**result, "status": "blocked", "reason": "restore_missing"}
     result.update(restore_target=restore_target, restore_basis=restore_basis, cooldown_seconds=cooldown)
     if winner is None:
-        return {**result, "status": "cooldown", "reason": "all_apps_exited"}
+        reason = "conditions_not_met" if conditions and related_apps_may_run else "all_apps_exited"
+        return {**result, "status": "cooldown", "reason": reason}
     if winner.target not in inventory:
         return {**result, "status": "blocked", "reason": "target_missing", "winner": winner.id,
                 "waiting": [identifier for identifier in matches if identifier != winner.id]}

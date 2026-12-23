@@ -1,6 +1,6 @@
 // No clipboard or filesystem access. The caller must supply a response for the
 // exact submitted revision, and discard that response if the revision changes.
-function appendPersonalDraftPreview(output, submitted, checked) {
+function appendPersonalDraftPreview(output, submitted, checked, savePreset = null) {
   const canonical = personalDraftJson(submitted, checked);
   if (canonical === null) return;
   const section = element("details");
@@ -19,6 +19,193 @@ function appendPersonalDraftPreview(output, submitted, checked) {
   };
   section.append(select);
   output.append(section);
+  if (savePreset) appendPersonalPresetSave(section, canonical, savePreset);
+}
+
+function appendPersonalPresetSave(section, canonical, savePreset) {
+  const name = field(section, "个人预设名称", element("input"));
+  name.maxLength = 60;
+  name.setAttribute("autocomplete", "off");
+  const save = element("button", "保存为本机个人预设");
+  save.type = "button";
+  const status = element("p");
+  status.setAttribute("role", "status");
+  section.append(save, status);
+  const panel = el("panel");
+  const hidden = () => document.hidden || window.desktopVisible === false;
+  const failed = "暂时无法确认保存结果。请到个人预设列表核对，不要重复保存。";
+  const messages = new Map([
+    ["saved", "个人预设已保存。没有创建、启用或更改电源计划。"],
+    ["cancelled", "已取消，未保存个人预设。"],
+    ["name_exists", "已有同名个人预设，未覆盖。请改用其他名称。"],
+    ["invalid_name", "请输入有效名称，不超过 60 个字符。"],
+    ["preview_required", "基底或差异已变化，请重新核对预览。"],
+    ["store_full", "已达到 24 个本机个人预设的上限，未新增。"],
+    ["busy", "已有本机操作，请结束后重新确认。"],
+  ]);
+  let waiting = false;
+  let disposed = false;
+  let generation = 0;
+  let interrupted = false;
+  const active = () => !disposed && section.isConnected && section.open && panel.open && !hidden();
+  const refresh = () => { save.disabled = waiting || !name.value.trim(); };
+  function reset() {
+    generation++;
+    interrupted ||= waiting;
+    waiting = false;
+    // A completed write is not undone by hiding this view; report no guess.
+    status.textContent = interrupted ? failed : "";
+    refresh();
+  }
+  const resetIfHidden = () => { if (hidden()) reset(); };
+  const lifecycle = new MutationObserver(changes => {
+    if (!section.isConnected || !panel.open) {
+      disposed = true;
+      lifecycle.disconnect();
+      window.removeEventListener("ppm-desktop-visibility", resetIfHidden);
+      document.removeEventListener("visibilitychange", resetIfHidden);
+      reset();
+    } else if (changes.some(change => change.target === section && change.attributeName === "open" &&
+                                     change.oldValue !== null)) {
+      // Observe actual close transitions, even if a toggle event is coalesced.
+      reset();
+    }
+  });
+  lifecycle.observe(panel, {subtree: true, childList: true, attributes: true,
+                             attributeFilter: ["open"], attributeOldValue: true});
+  window.addEventListener("ppm-desktop-visibility", resetIfHidden);
+  document.addEventListener("visibilitychange", resetIfHidden);
+  name.oninput = reset;
+  save.onclick = async () => {
+    if (!active() || save.disabled) return;
+    const request = ++generation;
+    const submittedName = name.value;
+    waiting = true;
+    interrupted = false;
+    status.textContent = "请在本机确认保存草案。";
+    refresh();
+    const current = () => request === generation && active() && name.value === submittedName;
+    try {
+      const result = await savePreset(canonical, submittedName);
+      if (current()) status.textContent = messages.get(result?.status) || failed;
+    } catch {
+      if (current()) status.textContent = failed;
+    } finally {
+      if (request === generation) {
+        if (current()) { waiting = false; refresh(); }
+        else reset();
+      }
+    }
+  };
+  refresh();
+}
+
+function appendPersonalPresetPicker(body, loadDraft, loadPermit) {
+  if (typeof api.list_personal_presets_locally !== "function" ||
+      typeof api.load_personal_preset_locally !== "function") return () => {};
+  const section = element("details");
+  const inspect = element("button", "查看已保存的个人预设");
+  inspect.type = "button";
+  const state = element("p");
+  state.setAttribute("role", "status");
+  const options = element("section");
+  section.append(element("summary", "本机个人预设"),
+    element("p", "个人预设只保存草案，不是新电源计划；载入后仍需核对原基底和差异。若未看到保存结果，请先查看列表，不要重复保存。"),
+    inspect, state, options);
+  body.append(section);
+  let generation = 0;
+  let disposed = false;
+  const hidden = () => document.hidden || window.desktopVisible === false;
+  const active = () => !disposed && section.isConnected && section.open && el("panel").open && !hidden();
+  function reset() {
+    generation++;
+    inspect.disabled = false;
+    state.textContent = "";
+    options.replaceChildren();
+  }
+  const resetIfHidden = () => { if (hidden()) reset(); };
+  section.addEventListener("toggle", () => { if (!section.open) reset(); });
+  window.addEventListener("ppm-desktop-visibility", resetIfHidden);
+  document.addEventListener("visibilitychange", resetIfHidden);
+  inspect.onclick = async () => {
+    if (!active() || inspect.disabled) return;
+    const request = ++generation;
+    const current = () => request === generation && active();
+    inspect.disabled = true;
+    options.replaceChildren();
+    state.textContent = "正在读取本机个人预设…";
+    const unavailable = "暂时无法读取个人预设，请重试。";
+    try {
+      const result = await api.list_personal_presets_locally();
+      if (!current()) return;
+      if (!["ready", "partial"].includes(result?.status) || !Array.isArray(result.items)) {
+        state.textContent = unavailable;
+        return;
+      }
+      state.textContent = result.status === "partial" ? "部分预设无法核对，原文件仍保留。" :
+        (result.items.length ? "" : "还没有保存的个人预设。");
+      if (!result.items.length) return;
+      const select = selector(options, "要载入的个人预设", [["", "请选择"], ...result.items.map(item =>
+        [item.id, item.name + " · " + (item.supply === "ac" ? "接通电源" : "使用电池") + " · " + item.count + " 项"])]);
+      const base = element("p");
+      const load = element("button", "载入为草案");
+      load.type = "button";
+      load.disabled = true;
+      options.append(base, load);
+      let selection = 0;
+      select.onchange = () => {
+        selection++;
+        const row = result.items.find(item => item.id === select.value);
+        base.textContent = row ? "原基底 GUID：" + row.plan_id : "";
+        load.disabled = !row;
+      };
+      load.onclick = async () => {
+        if (!current() || load.disabled || !select.value) return;
+        const canReplace = loadPermit();
+        if (!canReplace) {
+          state.textContent = "已有未保存的输入。请先保留或清空草案，再载入。";
+          return;
+        }
+        const selected = select.value;
+        const revision = ++selection;
+        const stillSelected = () => current() && revision === selection && select.value === selected;
+        load.disabled = true;
+        state.textContent = "";
+        try {
+          const item = await api.load_personal_preset_locally(selected);
+          if (!stillSelected()) return;
+          if (!canReplace()) {
+            state.textContent = "草案编辑已变化，未载入。请先处理当前草案，再重试。";
+            return;
+          }
+          if (item?.status !== "draft_only" || !item.draft) {
+            state.textContent = unavailable;
+            return;
+          }
+          const draft = JSON.stringify(item.draft, null, 2);
+          if (draft.length > 8192) { state.textContent = unavailable; return; }
+          if (loadDraft(draft)) {
+            state.textContent = "已载入草案，未预览或应用。下一步点击“核对并预览”。";
+          }
+        } catch {
+          if (stillSelected()) state.textContent = unavailable;
+        } finally {
+          if (stillSelected()) load.disabled = false;
+        }
+      };
+    } catch {
+      if (current()) state.textContent = unavailable;
+    } finally {
+      if (request === generation) inspect.disabled = false;
+    }
+  };
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    document.removeEventListener("visibilitychange", resetIfHidden);
+    window.removeEventListener("ppm-desktop-visibility", resetIfHidden);
+    reset();
+  };
 }
 
 function personalDraftJson(submitted, checked) {
