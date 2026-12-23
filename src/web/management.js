@@ -224,7 +224,7 @@ function describeDraftResult(output, result) {
   return list;
 }
 
-function appendCopyPreflight(output, raw) {
+function appendCopyPreflight(output, raw, beginCopyAction) {
   if (!api.review_draft_copy_locally) return;
   const details = element("details");
   details.append(element("summary", "核对副本条件"));
@@ -263,22 +263,27 @@ function appendCopyPreflight(output, raw) {
           } else if (api.activate_local_draft_copy && planStatus === "ready" &&
                      plans.some(plan => plan.id === outcome.plan_id && !plan.active)) {
             const enable = actionButton("单独确认启用此副本", async () => {
-              enable.disabled = true;
-              let result;
+              const finish = beginCopyAction?.();
               try {
-                result = await api.activate_local_draft_copy(resultId);
-              } catch (error) {
-                receipt.append(element("p", error?.message || "启用未返回，请查询结果。"));
-                await window.workspace?.sync();
+                enable.disabled = true;
+                let result;
+                try {
+                  result = await api.activate_local_draft_copy(resultId);
+                } catch (error) {
+                  receipt.append(element("p", error?.message || "启用未返回，请查询结果。"));
+                  await window.workspace?.sync();
+                  return "";
+                }
+                if (result?.status === "verified") {
+                  await showOutcome({...outcome, activation: "verified"});
+                } else if (result?.status === "cancelled") {
+                  enable.disabled = false;
+                  return "已取消，本程序没有切换计划。";
+                }
                 return "";
+              } finally {
+                finish?.();
               }
-              if (result?.status === "verified") {
-                await showOutcome({...outcome, activation: "verified"});
-              } else if (result?.status === "cancelled") {
-                enable.disabled = false;
-                return "已取消，本程序没有切换计划。";
-              }
-              return "";
             });
             const resultId = result.review_id;
             receipt.append(enable);
@@ -298,18 +303,23 @@ function appendCopyPreflight(output, raw) {
       });
       readReceipt.hidden = true;
       const create = actionButton("请求创建副本（不启用）", async () => {
-        create.disabled = true;
-        readReceipt.hidden = !api.local_draft_copy_result;
-        let outcome;
+        const finish = beginCopyAction?.();
         try {
-          outcome = await api.create_local_draft_copy(result.review_id);
-        } catch {
-          if (api.local_draft_copy_result) {
-            try { outcome = await api.local_draft_copy_result(result.review_id); } catch {}
+          create.disabled = true;
+          readReceipt.hidden = !api.local_draft_copy_result;
+          let outcome;
+          try {
+            outcome = await api.create_local_draft_copy(result.review_id);
+          } catch {
+            if (api.local_draft_copy_result) {
+              try { outcome = await api.local_draft_copy_result(result.review_id); } catch {}
+            }
           }
+          await showOutcome(outcome);
+          return "";
+        } finally {
+          finish?.();
         }
-        await showOutcome(outcome);
-        return "";
       });
       answer.append(create, readReceipt, receipt);
     }
@@ -399,24 +409,37 @@ function appendLastDraftCopyOutcome(body) {
   ]);
   const visible = () => area.isConnected && el("panel").open &&
                         !document.hidden && window.desktopVisible !== false;
+  let generation = 0;
   query.onclick = async () => {
     if (!visible() || query.disabled) return;
+    const read = ++generation;
+    const current = () => read === generation && visible();
     status.textContent = "";
     query.disabled = true;
     try {
       const outcome = await api.latest_local_draft_copy_outcome();
-      if (!visible()) return;
+      if (!current()) return;
       const message = messages.get(outcome?.status) || messages.get("unknown");
       const detail = outcome?.status === "verified" ? activated.get(outcome.activation) : null;
       status.textContent = detail ? message + " " + detail : message;
     } catch {
-      if (visible()) status.textContent = "暂时无法查询上次副本结果。此查询不会重试创建。";
+      if (current()) status.textContent = "暂时无法查询上次副本结果。此查询不会重试创建。";
     } finally {
-      if (area.isConnected) query.disabled = false;
+      if (read === generation && area.isConnected) query.disabled = false;
     }
   };
   area.append(query, status);
   body.append(area);
+  return () => {
+    // A native action can replace or update the latest receipt even if it
+    // cancels or its reply is lost. A previous lookup is no longer current.
+    const action = ++generation;
+    status.textContent = "";
+    query.disabled = true;
+    return () => {
+      if (action === generation && area.isConnected) query.disabled = false;
+    };
+  };
 }
 
 function draftAdjustPanel(plan) {
@@ -424,12 +447,12 @@ function draftAdjustPanel(plan) {
   body.append(element("p", api.create_local_draft_copy ?
     "先预览差异。只有在本机单独确认后才创建副本，不会启用计划或上传。" :
     "只预览差异，不会保存或启用计划，也不会上传。"));
-  appendLastDraftCopyOutcome(body);
+  const beginCopyAction = appendLastDraftCopyOutcome(body);
   appendAgentSetup(body);
   const mode = element("div", "", "actions");
   const content = element("section");
   body.append(mode, content);
-  if (!api.list_draft_parameters_locally) return pastedDraftPanel(plan, content);
+  if (!api.list_draft_parameters_locally) return pastedDraftPanel(plan, content, beginCopyAction);
   const local = element("button", "在本机填写");
   const paste = element("button", "粘贴助手草案");
   for (const button of [local, paste]) button.type = "button";
@@ -439,15 +462,15 @@ function draftAdjustPanel(plan) {
     paste.setAttribute("aria-pressed", String(view === "paste"));
     content.replaceChildren();
     el("panel-message").textContent = "";
-    if (view === "paste") return pastedDraftPanel(plan, content);
-    return runAction(() => guidedDraftPanel(plan, content));
+    if (view === "paste") return pastedDraftPanel(plan, content, beginCopyAction);
+    return runAction(() => guidedDraftPanel(plan, content, beginCopyAction));
   }
   local.onclick = () => choose("local");
   paste.onclick = () => choose("paste");
   return choose("local");
 }
 
-async function guidedDraftPanel(plan, content) {
+async function guidedDraftPanel(plan, content, beginCopyAction) {
   content.append(element("p", "基底：" + plan.name + "。每次可预览一个参数，不需要外部助手。"));
   const result = await api.list_draft_parameters_locally(plan.id);
   if (!content.isConnected || !el("panel").open) return "";
@@ -479,7 +502,7 @@ async function guidedDraftPanel(plan, content) {
       list.append(element("li", row.name + "：" + label(row.before) + " → " + label(row.after) + (row.unit || "")));
     }
     for (const issue of checked.issues) list.append(element("li", issue));
-    if (checked.status === "preview_only") appendCopyPreflight(output, JSON.stringify(proposal));
+    if (checked.status === "preview_only") appendCopyPreflight(output, JSON.stringify(proposal), beginCopyAction);
     return "没有创建或启用电源计划。";
   });
   function validValue(control) {
@@ -520,7 +543,7 @@ async function guidedDraftPanel(plan, content) {
   return "";
 }
 
-function pastedDraftPanel(plan, body) {
+function pastedDraftPanel(plan, body, beginCopyAction) {
   body.append(element("p", "粘贴外部助手生成的 JSON 草案。本机会重新核对基底和参数。"));
   const example = element("details");
   const snippet = element("pre", JSON.stringify({schema_version: 1, plan_id: plan.id, supply: "ac", changes: [{
@@ -567,7 +590,7 @@ function pastedDraftPanel(plan, body) {
       if (row.reason === "unchanged") list.append(element("li", row.name + "：与当前值相同，不修改。"));
     }
     for (const issue of result.issues) list.append(element("li", issue));
-    if (result.status === "preview_only") appendCopyPreflight(output, submitted);
+    if (result.status === "preview_only") appendCopyPreflight(output, submitted, beginCopyAction);
     return "没有创建或启用电源计划。";
   };
   const preview = actionButton("核对并预览", refreshPreview);

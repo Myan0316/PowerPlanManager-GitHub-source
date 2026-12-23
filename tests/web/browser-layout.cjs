@@ -59,6 +59,15 @@ fs.mkdirSync(out,{recursive:true});
         },
         create_local_draft_copy:async id=>{
           window.testState.copyRequests.push(id);
+          if (window.testState.samePanelCopyMode === 'cancel') {
+            window.testState.latestOutcome={status:'not_executed'};
+            return {status:'not_executed',message:'已取消，没有创建计划。'};
+          }
+          if (window.testState.samePanelCopyMode === 'verified') {
+            plans.push({name:'本次核对的副本',id:guid(996),active:false});
+            window.testState.latestOutcome={status:'verified'};
+            return {status:'verified',copy_name:'本次核对的副本',plan_id:guid(996)};
+          }
           if (window.testState.loseBothCopyReplies) {
             plans.push({name:'已创建但响应丢失的副本',id:guid(997),active:false});
             window.testState.latestOutcome={status:'verified'};
@@ -649,6 +658,51 @@ fs.mkdirSync(out,{recursive:true});
           readonlyCalls:[[],[],[]]});
     await page.locator('#close-panel').click();
     report.checks.push('after both copy replies are lost, keyboard can query a status-only receipt from a reopened panel without readback or retry');
+
+    await page.evaluate(()=>{
+      testState.loseBothCopyReplies=false;
+      testState.samePanelCopyMode='cancel';
+      testState.latestOutcome={status:'verified',activation:'verified'};
+      testState.resolveLatestOutcome=null;
+      testState.delayLatestOutcome=true;
+    });
+    await reopenDraft.click();
+    await page.getByRole('button',{name:'粘贴助手草案'}).click();
+    await paste.fill(sample);
+    await checkDraft.click();
+    await copyReview.click();
+    await copyName.fill('取消的下一份副本');
+    await reviewOnly.click();
+    await latestOutcome.click();
+    await page.waitForFunction(()=>typeof testState.resolveLatestOutcome==='function');
+    // Leave the dialog open; B has a distinct create request even though
+    // the lookup of prior A is still waiting on the bridge.
+    await createCopy.click();
+    await page.getByText('已取消，没有创建计划。',{exact:true}).waitFor();
+    assert.equal(await latestOutcome.isEnabled(),true);
+    await page.evaluate(()=>{testState.delayLatestOutcome=false;});
+    await latestOutcome.click();
+    await outcomeStatus.getByText('上次请求没有执行创建。',{exact:true}).waitFor();
+    await page.evaluate(()=>testState.resolveLatestOutcome());
+    await outcomeStatus.getByText('上次请求没有执行创建。',{exact:true}).waitFor();
+    assert.doesNotMatch(await outcomeStatus.innerText(), /已核对副本创建成功|曾单独确认并启用过/);
+
+    // An already rendered summary must clear as soon as a create is
+    // admitted, and clear again for the separate activation admission.
+    await page.evaluate(()=>{testState.samePanelCopyMode='verified';testState.confirmActivate=false;});
+    await copyName.fill('本次核对的副本');
+    await reviewOnly.click();
+    await createCopy.click();
+    await enableCopy.waitFor();
+    assert.equal(await outcomeStatus.textContent(),'');
+    await latestOutcome.click();
+    await outcomeStatus.getByText(/上次已核对副本创建成功/).waitFor();
+    await enableCopy.click();
+    await page.getByText('已取消，本程序没有切换计划。',{exact:true}).waitFor();
+    assert.equal(await outcomeStatus.textContent(),'');
+    assert.equal(await latestOutcome.isEnabled(),true);
+    await page.locator('#close-panel').click();
+    report.checks.push('a newer create or activation clears old copy history; same-panel delayed activation summary cannot overwrite a later cancellation');
 
     assert.deepEqual(report.errors,[]);report.passed=true;
   } catch(e){report.passed=false;report.failure=e.stack;process.exitCode=1;}
