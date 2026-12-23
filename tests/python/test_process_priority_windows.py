@@ -115,7 +115,12 @@ def _read_proof(marker, limit):
             raise AssertionError("invalid owned startup proof length")
         return buffer.raw[:count.value]
     finally:
-        _checked(close(handle), "CloseHandle(owned startup proof)")
+        try:
+            _checked(close(handle), "CloseHandle(owned startup proof)")
+        except OSError as error:
+            # A close failure is not proof that another open would be safe.
+            # Preserve Win32 diagnostics without entering the read retry path.
+            raise RuntimeError("owned startup proof handle close unconfirmed") from error
 
 
 def _run_owned_round(test, observe, set_priority, expected_pid):
@@ -339,6 +344,7 @@ class NativePriorityContractTests(unittest.TestCase):
         io_calls = []
         last_error = 0
         outcome = "success"
+        close_fails = False
 
         def open_file(path, access, sharing, security, disposition, attrs, template):
             nonlocal last_error
@@ -365,8 +371,8 @@ class NativePriorityContractTests(unittest.TestCase):
             nonlocal last_error
             self.assertEqual(handle, 123)
             io_calls.append("close")
-            last_error = 0
-            return 1
+            last_error = 32 if close_fails else 0
+            return int(not close_fails)
 
         lib = SimpleNamespace(CreateFileW=open_file, ReadFile=read_file, CloseHandle=close)
         with (patch.object(os, "name", "nt"),
@@ -383,6 +389,17 @@ class NativePriorityContractTests(unittest.TestCase):
                     _read_proof("owned-marker", 10)
                 self.assertEqual(error.exception.winerror, expected_error)
                 self.assertEqual(io_calls, calls)
+            close_fails = True
+            for outcome in ("success", "read locked"):
+                io_calls.clear()
+                with patch.object(time, "sleep") as sleep, self.assertRaisesRegex(
+                        RuntimeError, "handle close unconfirmed") as error:
+                    _wait_for_proof(42, lambda: True, "owned-marker", "nonce")
+                sleep.assert_not_called()
+                self.assertEqual(io_calls, ["open", "read", "close"])
+                self.assertEqual(error.exception.__cause__.winerror, 32)
+                if outcome == "read locked":
+                    self.assertEqual(error.exception.__cause__.__context__.winerror, 33)
 
     def test_not_enabled_on_local_windows_linux_or_arm_ci(self):
         env = {"GITHUB_ACTIONS": "true", "CI": "true", "RUNNER_OS": "Windows", "RUNNER_ARCH": "X64",
