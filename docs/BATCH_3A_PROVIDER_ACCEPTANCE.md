@@ -23,3 +23,9 @@
 - 可在源码环境下用 `python -m core.lhm_package_capture <已抓取JSON> --version 0.9.6 --hardware-id /intelcpu/<实机记录的编号>` 核对候选 ID（需要将 `src` 加入模块路径）；独立核对后可传 `--sensor-pin <已核对ID>`。版本须另核对，来源 JSON 本身不证明版本；退出码 0 仅指找到结构候选，结果始终是不可用，不会打印抓取到的温度、复制机器名称、联网或启动提供者。该探针未接入 GUI/MCP。
 
 **下一关：** 在任一已获准的、暴露 Intel 封装 DTS 的 Windows 实体测试机上，用已经批准且在运行的提供者。要求提供者在上述**实际封装寄存器有效的分支**生成封装专属成功序列号及源观测时间，并与同一次数值原子发布；失败发布无值及原因。另核对提供者程序版本、进程和启动标记、CPU 组、确切传感器 ID 与默认温度校准参数。对照同机空闲和载荷读数，再验证恒定值仍有新成功序列、服务还应答但单项采样失败/冻结不会沿用旧值、进程退出及重启不会重新采用旧序列。只有出现这一实际证据才进入界面和 MCP 的联调；当前未取得。这里不默认安装、加载或启动驱动/监控软件，测试机与任何额外权限需要单独批准。
+
+### 封装温度时序证据离线验收
+
+在源码 `src` 目录下用 `python -B -m core.package_capture_acceptance < trace.json`（例如 Windows 命令提示符）从标准输入回放已准备的 UTF-8 JSON。入口不打开路径、不连接提供者，也不使用上面 stock LHM 的 `data.json`。输入最多 64 KiB，顶层字段为 `schema_version: 1`、`source`、`sensor`、`freshness_ms` 和 `events`。每项有 `phase`、`receipt_time_ms`、`measurement`；采样对象字段是 `source`、`sensor`、`session`、`session_started_at_ms`、`observed_at_ms`、`target: "cpu.package"`、`unit: "°C"`、`value`。收取/源观测时间必须由合格适配器放在同一可比较时钟域，保留独立源观测时间，不能用接收时间代填。
+
+按顺序提供八项：`initial`（初读）、`same_value_advance`（同会话同值而源标记前进）、`responsive_but_frozen`（仍应答但重报上一样本，直到超出有效期）、`permission_denied`、`provider_exit`（这两项的 `measurement` 为 `null`）、`new_session`、`retired_session_replay`（再提交冻结时的原样本）、`new_session_advances`。标准输出仅给出验收状态和失败阶段，不输出温度、来源或会话标识。退出码 0 仅表示文件符合时序契约（`trace_contract_passed_provenance_unverified`）；文件可伪造，不能证明真实来源、实机部署、实际进程退出或读数可用。只有另行取得上文的实机和来源证据才能接入。
