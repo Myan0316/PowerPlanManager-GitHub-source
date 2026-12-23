@@ -1,12 +1,14 @@
 """Dual mode, read-only previews and one-rule lifecycle. No real plan changes."""
 
+import ctypes as ct
 import os
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 import support
-from core import app_settings, elevation, hardware, home_presets, power_plans, presets, processes, system
+from core import app_settings, elevation, hardware, home_presets, power_plans, presets, processes, system, system_power
 from desktop.api import PlanApi
 from desktop.autoswitch import AutoSwitchUnconfirmed
 
@@ -79,6 +81,54 @@ class WorkspaceTests(unittest.TestCase):
             self.assertIsNone(self.api.active_plan())
             self.assertTrue(self.api.home_status()["unknown"])
             probe.assert_called_once()
+
+    def test_home_power_refresh_is_read_only_and_failure_is_independent(self):
+        self.begin()
+        writes = self.writes.copy()
+        native = Mock()
+        library = SimpleNamespace(GetSystemPowerStatus=native)
+        # AC online is independent of battery flags; offline alone is not DC.
+        samples = (
+            (1, 255, 1, "ac", None),
+            (0, 0, 1, "battery", True),
+            (0, 128, 1, None, False),
+            (0, 255, 1, None, None),
+            (1, 0, 0, None, None),  # Failure must not expose partial fields.
+        )
+        with (patch.object(ct, "WinDLL", create=True, return_value=library),
+              patch.object(self.switch, "_list_processes") as processes_read,
+              patch.object(power_plans, "list_plans") as plans_read,
+              patch("desktop.api.execute") as execute):
+            original = None
+            for ac, flags, result, source, battery_present in samples:
+                with self.subTest(ac=ac, flags=flags, result=result):
+                    def fill(pointer):
+                        snapshot = ct.cast(pointer, ct.POINTER(system_power.PowerStatus)).contents
+                        snapshot.ac, snapshot.flags = ac, flags
+                        return result
+
+                    native.reset_mock()
+                    native.side_effect = fill
+                    home = self.api.home_status()
+                    self.assertEqual({"source": source, "battery_present": battery_present}, home.pop("powerStatus"))
+                    native.assert_called_once()
+                    if original is None:
+                        self.assertTrue(home["status"]["engaged"])
+                        self.assertFalse(home["unknown"])
+                        original = home
+                    self.assertEqual(original, home)
+
+            native.reset_mock()
+            native.side_effect = OSError("native supply read failed")
+            home = self.api.home_status()
+            self.assertEqual({"source": None, "battery_present": None}, home.pop("powerStatus"))
+            self.assertEqual(original, home)
+            native.assert_called_once()
+            processes_read.assert_not_called()
+            plans_read.assert_not_called()
+            execute.assert_not_called()
+        self.assertEqual(writes, self.writes)
+        hardware.Monitor.assert_not_called()
 
     def test_failed_scan_is_not_an_exit_or_a_success(self):
         self.begin()

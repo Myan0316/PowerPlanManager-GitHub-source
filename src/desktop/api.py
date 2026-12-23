@@ -12,7 +12,7 @@ import uuid
 import webview
 
 from core import (app_list, app_settings, appearance, batch_protocol, elevation, hardware, home_presets,
-                  power_plans, processes, presets)
+                  power_plans, processes, presets, system_power)
 from core.switch_explanation import TimelineReportPreview, explain, possible_plan_conflict
 from core.monitor_metrics import MAX_SAMPLE_AGE_MS, project_sample
 from core.version import VERSION
@@ -849,6 +849,8 @@ class PlanApi:
 
     def home_status(self):
         # No process enumeration, powercfg, round transitions or auto-resume.
+        # Read once for this refresh; unavailable supply data is not a write or rule failure.
+        power_status = system_power.read()
         status = self._switcher.status()
         history = list(self._history.copy())
         conflict = possible_plan_conflict(history, now_ms=int(datetime.now(timezone.utc).timestamp() * 1000))
@@ -862,7 +864,7 @@ class PlanApi:
                 "unknown": unknown,
                 "explanation": explain(status, unknown=unknown, config_issue=issue),
                 "previous": self._previous, "copies": self._copies,
-                "planConflict": conflict, "history": list(reversed(history))}
+                "planConflict": conflict, "history": list(reversed(history)), "powerStatus": power_status}
 
     def preview_switch_timeline(self):
         return self._timeline_report.preview(lambda: list(self._history.copy()), version=VERSION)

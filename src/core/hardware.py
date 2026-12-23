@@ -8,6 +8,8 @@ import threading
 import time
 from collections import defaultdict
 
+from core.system_power import PowerStatus
+
 UINT = ct.c_uint32
 HANDLE = ct.c_void_p
 ref = ct.byref
@@ -15,11 +17,6 @@ ref = ct.byref
 
 class Processor(ct.Structure):
     _fields_ = [(name, UINT) for name in ("number", "maximum", "current", "limit", "max_idle", "idle")]
-
-
-class PowerStatus(ct.Structure):
-    _fields_ = [("ac", ct.c_byte), ("flags", ct.c_ubyte), ("percent", ct.c_ubyte),
-                ("saver", ct.c_ubyte), ("seconds", UINT), ("full", UINT)]
 
 
 def battery_present():
