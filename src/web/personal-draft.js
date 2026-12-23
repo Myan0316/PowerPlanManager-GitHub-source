@@ -122,13 +122,13 @@ function appendPersonalPresetPicker(body, loadDraft, loadPermit) {
   const hidden = () => document.hidden || window.desktopVisible === false;
   const active = () => !disposed && section.isConnected && section.open && el("panel").open && !hidden();
   const exportUncertain = "无法确认是否已导出。请先查看所选位置是否出现草案文件。";
-  const resetImport = appendDraftFileImport(section, active, loadDraft, loadPermit);
+  const fileImport = appendDraftFileImport(section, active, loadDraft, loadPermit);
   function reset() {
     generation++;
     if (deleting) interrupted = deletionUncertain;
     if (exporting) interrupted = exportUncertain;
     deleting = exporting = false;
-    resetImport();
+    fileImport.reset();
     inspect.disabled = false;
     state.textContent = interrupted;
     options.replaceChildren();
@@ -304,19 +304,173 @@ function appendPersonalPresetPicker(body, loadDraft, loadPermit) {
     lifecycle.disconnect();
     document.removeEventListener("visibilitychange", resetIfHidden);
     window.removeEventListener("ppm-desktop-visibility", resetIfHidden);
+    fileImport.dispose();
     reset();
   };
 }
 
 function appendDraftFileImport(section, active, loadDraft, loadPermit) {
-  if (typeof api.import_personal_preset_file_locally !== "function") return () => {};
-  const entry = element("button", "从文件载入草案");
+  if (typeof api.import_personal_preset_file_locally !== "function") return {reset() {}, dispose() {}};
+  const panel = el("panel"), entry = element("button", "从文件载入草案"), state = element("p"),
+    reviewBox = element("section");
   entry.type = "button";
-  const state = element("p");
   state.setAttribute("role", "status");
-  section.append(element("p", "草案文件（.ppm-draft.json）不是 Windows 电源计划（.pow）。文件里的原基底必须在本机可核对。"),
-    entry, state);
-  let generation = 0;
+  reviewBox.hidden = true;
+  const canMigrate = () => ["preview_personal_preset_rebase_locally", "load_personal_preset_rebase_locally",
+    "cancel_personal_preset_rebase_locally"].every(name => typeof api[name] === "function");
+  section.append(element("p", "草案文件（.ppm-draft.json）不是 Windows 电源计划（.pow）。"
+    + (canMigrate() ? "原基底不在本机时，可手动选择并核对替代计划，不能直接套用。" : "文件里的原基底必须在本机可核对。")),
+    entry, state, reviewBox);
+  let generation = 0, migration, permit;
+  const ticketOk = value => typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
+  const guid = value => typeof value === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
+  const number = value => Number.isSafeInteger(value) && value >= 0 && value <= 4294967295;
+  const fallback = "无法核对所选个人草案文件，未载入。";
+  const messages = new Map([
+    ["cancelled", "已取消打开草案文件。"],
+    ["invalid_selection", "请选择固定本机磁盘上的 .ppm-draft.json 文件。"],
+    ["invalid_file", "这不是受支持的个人草案文件，或内容过大、损坏。未载入。"],
+    ["base_missing", "无法在这台电脑找到文件中的原电源计划，未载入。不会自动替换成其他计划。"],
+    ["parameters_unavailable", "无法核对供电侧的参数、值域或单位，未载入。"],
+    ["unchanged", "原供电侧的设置已经相同，没有需要载入的变更。"],
+    ["busy", "已有本机操作，未载入文件。"],
+    ["source_changed", "所选文件已变化或无法确认仍是同一文件。未载入，请重新打开。"],
+    ["cleanup_unknown", "无法确认本机文件读取已关闭，未载入。请完全退出应用后再试。"],
+    ["inventory_changed", "本机的计划清单已变化，未载入。请重新打开文件核对。"],
+    ["invalid_target", "所选项不是本次核对的本机计划，未载入。"],
+    ["review_stale", "预览已过期或证据已变化，未载入。请重新打开文件核对。"],
+  ]);
+  function revoke(ticket) {
+    if (!ticketOk(ticket) || typeof api.cancel_personal_preset_rebase_locally !== "function") return;
+    try { Promise.resolve(api.cancel_personal_preset_rebase_locally(ticket)).catch(() => {}); } catch {}
+  }
+  function reset(message = "") {
+    generation++;
+    revoke(migration);
+    migration = permit = undefined;
+    entry.disabled = false;
+    state.textContent = message;
+    reviewBox.replaceChildren();
+    reviewBox.hidden = true;
+  }
+  const editFence = () => {
+    if (permit && !permit()) reset("草案编辑已变化，未载入文件。");
+  };
+  const editEvents = ["input", "change", "click"];
+  for (const event of editEvents) panel.addEventListener(event, editFence);
+  const activeRequest = serial => serial === generation && active() && permit?.();
+  const sideName = side => side === "ac" ? "接通电源" : "使用电池";
+  function fill(draft, message) {
+    const payload = JSON.stringify(draft, null, 2);
+    if (payload?.length > 8192 || !payload || !permit?.()) return false;
+    reset();
+    if (!loadDraft(payload)) return false;
+    state.textContent = message;
+    return true;
+  }
+  function offer(item, serial) {
+    if (!canMigrate() || !ticketOk(item.ticket) || !guid(item.source_id) ||
+        !["ac", "dc"].includes(item.supply) || !Array.isArray(item.plans) ||
+        !item.plans.length || item.plans.length > 128) return false;
+    const plans = new Map();
+    for (const plan of item.plans) {
+      if (!guid(plan?.id) || plan.id === item.source_id || plans.has(plan.id) ||
+          typeof plan.label !== "string" || !plan.label || plan.label.length > 128 || typeof plan.active !== "boolean") return false;
+      plans.set(plan.id, plan);
+    }
+    if ([...plans.values()].filter(plan => plan.active).length !== 1) return false;
+    migration = item.ticket;
+    state.textContent = "这台电脑没有文件中的原电源计划。选择本机的替代计划，仅生成未保存草案。";
+    const picker = element("select");
+    picker.style.maxInlineSize = "100%";
+    picker.append(new Option("请选择本机计划", ""));
+    for (const plan of plans.values()) {
+      picker.append(new Option(`${plan.label}${plan.active ? "（当前活动）" : ""} · ${plan.id}`, plan.id));
+    }
+    const label = element("label", "新基底（不是原计划）");
+    label.append(picker);
+    const preview = element("button", "核对替代计划");
+    const cancel = element("button", "取消迁移");
+    const loaded = element("button", "载入为未保存草案");
+    for (const button of [preview, cancel, loaded]) button.type = "button";
+    preview.disabled = loaded.disabled = true;
+    loaded.hidden = true;
+    const summary = element("div");
+    summary.style.overflowWrap = "anywhere";
+    reviewBox.append(element("h4", "更换草案基底"),
+      element("p", `文件中的原计划：${item.source_id} · ${sideName(item.supply)}`),
+      label, preview, cancel, summary, loaded);
+    reviewBox.hidden = false;
+    picker.focus();
+    summary.tabIndex = -1;
+    cancel.onclick = () => {
+      reset("已取消迁移，没有载入或更改电源计划。");
+      entry.focus();
+    };
+    picker.onchange = () => { preview.disabled = !plans.has(picker.value) || picker.disabled; };
+
+    function describe(result, target) {
+      if (!["review_ready", "review_blocked"].includes(result?.status) || result.source_id !== item.source_id ||
+          result.target_id !== target || result.supply !== item.supply ||
+          !Array.isArray(result.rows) || !result.rows.length || result.rows.length > 5 ||
+          !Array.isArray(result.issues) || result.issues.length > 7 ||
+          result.issues.some(issue => typeof issue !== "string" || issue.length > 256)) return false;
+      const lines = element("ul");
+      const labels = {difference:"不同", same:"已相同", unverified:"本机参数、单位或现值未能核对", out_of_domain:"目标超出本机可用值"};
+      for (const row of result.rows) {
+        if (!row || typeof row.name !== "string" || row.name.length > 80 ||
+            !Object.hasOwn(labels, row.state) || !number(row.after) ||
+            ![null, "%", "s"].includes(row.unit) || (row.before === null ? row.state !== "unverified" : !number(row.before))) return false;
+        const unit = row.unit ?? "";
+        const before = row.before === null ? "未知" : `${row.before}${unit}`;
+        lines.append(element("li", `${row.name}：${before} → ${row.after}${unit}（${labels[row.state]}）`));
+      }
+      summary.replaceChildren(element("p", `替代计划：${plans.get(target).label} · ${target}（不是原基底）`),
+        element("p", `只比较文件指定的「${sideName(item.supply)}」一侧，不更改另一侧。`), lines);
+      for (const reason of result.issues) summary.append(element("p", reason));
+      if (result.status === "review_ready") {
+        if (result.issues.length || !result.rows.some(row => row.state === "difference") ||
+            result.rows.some(row => !["difference", "same"].includes(row.state))) return false;
+        state.textContent = "预览已核对。草案尚未载入；也未保存、创建、启用或切换任何电源计划。";
+        loaded.hidden = loaded.disabled = false;
+      } else {
+        state.textContent = "不能完整迁移，未载入草案。可取消后重新打开文件、选择其他本机计划。";
+      }
+      return true;
+    }
+
+    preview.onclick = async () => {
+      if (!activeRequest(serial) || preview.disabled || !plans.has(picker.value)) return;
+      const target = picker.value, ticket = migration;
+      preview.disabled = picker.disabled = true;
+      state.textContent = "正在核对替代计划的参数和供电侧…";
+      try {
+        const result = await api.preview_personal_preset_rebase_locally(ticket, target);
+        if (!activeRequest(serial)) return;
+        if (!describe(result, target)) reset(messages.get(result?.status) || fallback);
+        else summary.focus();
+      } catch {
+        if (activeRequest(serial)) reset(fallback);
+      }
+    };
+    loaded.onclick = async () => {
+      if (!activeRequest(serial) || loaded.disabled || !plans.has(picker.value)) return;
+      const target = picker.value, ticket = migration;
+      loaded.disabled = true;
+      state.textContent = "正在重新核对所选文件和替代计划…";
+      try {
+        const result = await api.load_personal_preset_rebase_locally(ticket);
+        if (!activeRequest(serial)) return;
+        if (result?.status === "draft_only" && result.draft?.plan_id === target && result.draft.supply === item.supply &&
+            fill(result.draft, "已载入为未保存草案，基底已换成本机所选计划。下一步仍需点击“核对并预览”；没有更改电源设置。")) return;
+        reset(messages.get(result?.status) || fallback);
+      } catch {
+        if (activeRequest(serial)) reset(fallback);
+      }
+    };
+    return true;
+  }
+
   entry.onclick = async () => {
     if (!active() || entry.disabled) return;
     const canReplace = loadPermit();
@@ -324,46 +478,29 @@ function appendDraftFileImport(section, active, loadDraft, loadPermit) {
       state.textContent = "已有未保存的输入。请先保留或清空，再从文件载入。";
       return;
     }
-    const request = ++generation;
-    const current = () => request === generation && active();
+    const serial = ++generation;
+    permit = canReplace;
     entry.disabled = true;
     state.textContent = "请在本机选择个人草案文件。";
-    const fallback = "无法核对所选个人草案文件，未载入。";
     try {
       const result = await api.import_personal_preset_file_locally();
-      if (!current()) return;
-      if (!canReplace()) {
-        state.textContent = "草案编辑已变化，未载入文件。";
+      if (!activeRequest(serial)) {
+        revoke(result?.ticket);
+        if (serial === generation && active()) reset("草案编辑已变化，未载入文件。");
         return;
       }
-      if (result?.status === "draft_only" && result.draft) {
-        const payload = JSON.stringify(result.draft, null, 2);
-        if (payload.length <= 8192 && loadDraft(payload)) {
-          state.textContent = "文件已载入为草案，未保存或应用。下一步点击“核对并预览”。";
-          return;
-        }
-      }
-      const messages = new Map([
-        ["cancelled", "已取消打开草案文件。"],
-        ["invalid_selection", "请选择固定本机磁盘上的 .ppm-draft.json 文件。"],
-        ["invalid_file", "这不是受支持的个人草案文件，或内容过大、损坏。未载入。"],
-        ["base_missing", "这台电脑没有文件中的原电源计划，未载入。不会自动替换成其他计划。"],
-        ["parameters_unavailable", "无法核对原供电侧的参数、值域或单位，未载入。"],
-        ["unchanged", "原供电侧的设置已经相同，没有需要载入的变更。"],
-        ["busy", "已有本机操作，未载入文件。"],
-      ]);
-      state.textContent = messages.get(result?.status) || fallback;
+      if (result?.status === "draft_only" && result.draft &&
+          fill(result.draft, "文件已载入为草案，未保存或应用。下一步点击“核对并预览”。")) return;
+      if (result?.status === "base_missing_rebase" && offer(result, serial)) return;
+      revoke(result?.ticket);
+      reset(messages.get(result?.status) || fallback);
     } catch {
-      if (current()) state.textContent = fallback;
-    } finally {
-      if (current()) entry.disabled = false;
+      if (activeRequest(serial)) reset(fallback);
     }
   };
-  return () => {
-    generation++;
-    entry.disabled = false;
-    state.textContent = "";
-  };
+  return {reset, dispose() {
+    for (const event of editEvents) panel.removeEventListener(event, editFence);
+  }};
 }
 
 function personalDraftJson(submitted, checked) {

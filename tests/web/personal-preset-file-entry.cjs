@@ -11,7 +11,10 @@ function fixture() {
   const draft = {schema_version: 1, plan_id: base, supply: "dc", changes: [
     {group_id, setting_id, value: 30, unit: "s"},
   ]};
-  const state = window.draftFileFixture = {key, draft, imports: [], exports: [], reads: 0, lists: 0};
+  const target = "00000000-0000-4000-8000-000000000002";
+  const other = "00000000-0000-4000-8000-000000000003";
+  const state = window.draftFileFixture = {key, draft, target, other, imports: [], exports: [],
+    previews: [], loads: [], cancels: [], reads: 0, lists: 0};
   window.pywebview = {api: {
     operation: async action => {
       if (action !== "appearance") throw Error("unexpected indirect operation " + action);
@@ -28,8 +31,29 @@ function fixture() {
     load_personal_preset_locally: async () => { throw Error("not the file import"); },
     import_personal_preset_file_locally: (...args) => new Promise(resolve => {
       if (args.length) throw Error("import must not accept any renderer value or path");
-      state.imports.push(answer => resolve({status: answer, name: "外部原草案", draft}));
+      state.imports.push(answer => resolve(answer === "offer"
+        ? {status: "base_missing_rebase", source_id: base, supply: "dc",
+          ticket: String(state.imports.length).padStart(32, "0"),
+          plans: [{id: target, label: "本机平衡", active: true}, {id: other, label: "本机节能", active: false}]}
+        : {status: answer, name: "外部原草案", draft}));
     }),
+    preview_personal_preset_rebase_locally: (...args) => new Promise(resolve => {
+      if (args.length !== 2 || args[0].length !== 32 || ![target, other].includes(args[1])) throw Error("bad preview scope");
+      const [ticket, id] = args;
+      state.previews.push({ticket, id, answer: (status) => resolve({status, source_id: base, target_id: id,
+        supply: "dc", rows: [{name: "关闭显示器", before: 120, after: 30, unit: "s",
+          state: status === "review_ready" ? "difference" : "out_of_domain"}],
+        issues: status === "review_ready" ? [] : ["目标超出范围，不进行钳制。"]})});
+    }),
+    load_personal_preset_rebase_locally: (...args) => new Promise(resolve => {
+      if (args.length !== 1 || args[0].length !== 32) throw Error("load must use the original selection ticket");
+      state.loads.push({ticket: args[0], answer: status => resolve({status,
+        draft: status === "draft_only" ? {...draft, plan_id: state.previews.at(-1).id} : null})});
+    }),
+    cancel_personal_preset_rebase_locally: async (...args) => {
+      if (args.length !== 1 || args[0].length !== 32) throw Error("cancel must use the original selection ticket");
+      state.cancels.push(args[0]);
+    },
     export_personal_preset_file_locally: (...args) => new Promise(resolve => {
       if (args.length !== 1 || args[0].length !== 32) throw Error("export must accept only one selection ticket");
       state.exports.push({ticket: args[0], answer: status => resolve({status})});
@@ -63,8 +87,12 @@ function fixture() {
     const state = () => page.evaluate(() => ({
       imports: draftFileFixture.imports.length, exports: draftFileFixture.exports.length,
       lists: draftFileFixture.lists, reads: draftFileFixture.reads,
+      previews: draftFileFixture.previews.length, loads: draftFileFixture.loads.length,
+      cancels: draftFileFixture.cancels.slice(),
     }));
-    const {key, draft} = await page.evaluate(() => ({key: draftFileFixture.key, draft: draftFileFixture.draft}));
+    const {key, draft, target, other} = await page.evaluate(() => {
+      const {key, draft, target, other} = draftFileFixture; return {key, draft, target, other};
+    });
     const startImport = async () => {
       const index = (await state()).imports;
       await entry.click();
@@ -77,7 +105,7 @@ function fixture() {
     const visibility = value => page.evaluate(visible => window.desktopEvent({type: "visibility", visible}), value);
     let index = await startImport();
     await answerImport(index, "base_missing");
-    await text("这台电脑没有文件中的原电源计划，未载入。不会自动替换成其他计划。").waitFor();
+    await text("无法在这台电脑找到文件中的原电源计划，未载入。不会自动替换成其他计划。").waitFor();
     assert.equal(await input.count(), 0);
 
     index = await startImport();
@@ -142,8 +170,87 @@ function fixture() {
     assert.equal(await text("已导出个人草案文件。没有改动个人预设或电源计划。").count(), 0);
     assert.equal((await state()).exports, index + 1);
     assert.deepEqual(JSON.parse(await input.inputValue()), draft, "export never edits the active draft");
+    const pick = panel.getByRole("combobox", {name: "新基底（不是原计划）"});
+    const preview = panel.getByRole("button", {name: "核对替代计划"});
+    const load = panel.getByRole("button", {name: "载入为未保存草案"});
+    const cancel = panel.getByRole("button", {name: "取消迁移"});
+    const answer = (kind, i, status) => page.evaluate(([collection, index, value]) =>
+      draftFileFixture[collection][index].answer(value), [kind, i, status]);
+    async function offer() {
+      const i = await startImport();
+      await answerImport(i, "offer");
+      await pick.waitFor();
+      assert.equal(await pick.inputValue(), "");
+      assert.equal(await preview.isDisabled(), true);
+      return String(i + 1).padStart(32, "0");
+    }
+    async function startPreview(id) {
+      const i = (await state()).previews;
+      await pick.selectOption(id);
+      await preview.click();
+      await text("正在核对替代计划的参数和供电侧…").waitFor();
+      assert.equal(await pick.isDisabled(), true);
+      return i;
+    }
+    async function startLoad() {
+      const i = (await state()).loads;
+      await load.click();
+      await text("正在重新核对所选文件和替代计划…").waitFor();
+      return i;
+    }
+
+    await input.fill("");
+    let ticket = await offer();
+    let round = await startPreview(target);
+    await answer("previews", round, "review_blocked");
+    await text("关闭显示器：120s → 30s（目标超出本机可用值）").waitFor();
+    assert.equal(await load.count(), 0);
+    assert.equal(await input.inputValue(), "");
+    await cancel.click();
+    assert.ok((await state()).cancels.includes(ticket));
+
+    ticket = await offer();
+    round = await startPreview(other);
+    await answer("previews", round, "review_ready");
+    await load.waitFor();
+    const late = await startLoad();
+    await input.fill("已有不同的草案，不能覆盖");
+    await text("草案编辑已变化，未载入文件。").waitFor();
+    await answer("loads", late, "draft_only");
+    assert.equal(await input.inputValue(), "已有不同的草案，不能覆盖");
+    assert.ok((await state()).cancels.includes(ticket));
+
+    await input.fill("");
+    ticket = await offer();
+    const oldPreview = await startPreview(target);
+    await visibility(false);
+    await visibility(true);
+    assert.equal(await pick.count(), 0);
+    assert.ok((await state()).cancels.includes(ticket));
+    ticket = await offer();
+    round = await startPreview(other);
+    await answer("previews", oldPreview, "review_ready");
+    assert.equal(await load.count(), 0);
+    await answer("previews", round, "review_ready");
+    await text("关闭显示器：120s → 30s（不同）").waitFor();
+    assert.equal(await input.inputValue(), "");
+    const finished = await startLoad();
+    await answer("loads", finished, "draft_only");
+    await text("已载入为未保存草案，基底已换成本机所选计划。下一步仍需点击“核对并预览”；没有更改电源设置。").waitFor();
+    assert.deepEqual(JSON.parse(await input.inputValue()), {...draft, plan_id: other});
+    assert.equal(await page.evaluate(i => draftFileFixture.loads[i].ticket, finished), ticket);
+    assert.equal(await page.evaluate(i => draftFileFixture.previews[i].ticket, round), ticket);
+    assert.equal((await state()).reads, 0, "no automatic application preview");
+
+    await input.fill("");
+    await page.evaluate(() => { delete window.pywebview.api.preview_personal_preset_rebase_locally; });
+    index = await startImport();
+    await answerImport(index, "base_missing");
+    await text("无法在这台电脑找到文件中的原电源计划，未载入。不会自动替换成其他计划。").waitFor();
+    assert.equal(await pick.count(), 0);
+    assert.equal(await input.inputValue(), "");
     assert.deepEqual(errors, []);
     assert.deepEqual(network, []);
-    console.log("Personal draft files: explicit export/import, exact ticket, unavailable base, no application, stale views passed.");
+    console.log("Personal draft files: explicit export/import, reviewed replacement base, stale/cancelled views, no application passed.");
   } finally { await browser.close(); }
 })().catch(e => { console.error(e); process.exitCode = 1; });

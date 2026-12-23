@@ -2,8 +2,11 @@
 
 from contextlib import contextmanager
 import ctypes as C
+from ctypes import wintypes as W
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
+from threading import Event
 from uuid import uuid4
 
 import webview
@@ -17,6 +20,7 @@ from desktop.rule_profile_win_localappdata import _supported_spelling
 
 _DEFAULT_NAME = "PowerPlanManager" + SUFFIX
 _FILTER = ("个人草案 (*" + SUFFIX + ")",)
+_SOURCE_CLEANUP_UNKNOWN = Event()
 
 
 def _verified_path(raw, *, suffix_optional=False):
@@ -43,22 +47,35 @@ def choose(window, *, exporting):
 
 
 @contextmanager
-def _owned_stream(handle, mode, flags):
+def _owned_stream(handle, mode, flags, *, buffering=-1, check_close=False):
     fd = None
+
+    def close_checked(closer):
+        try:
+            outcome = closer()
+        except OSError:
+            if not check_close:
+                raise
+            raise PersonalPresetError("cleanup_unknown") from None
+        if check_close and outcome is not None and not outcome:
+            raise PersonalPresetError("cleanup_unknown")
+
     try:
         import msvcrt
 
         fd = msvcrt.open_osfhandle(handle, flags | os.O_BINARY | os.O_NOINHERIT)
         handle = None
-        stream = os.fdopen(fd, mode)
+        stream = os.fdopen(fd, mode, buffering=buffering)
         fd = None
-        with stream:
+        try:
             yield stream
+        finally:
+            close_checked(stream.close)
     finally:
         if fd is not None:
-            os.close(fd)
+            close_checked(lambda: os.close(fd))
         if handle is not None:
-            startup._kernel().CloseHandle(handle)
+            close_checked(lambda: startup._kernel().CloseHandle(handle))
 
 
 def _file_info(handle, path):
@@ -68,24 +85,95 @@ def _file_info(handle, path):
     return info
 
 
-def read(path):
-    """Read a single small regular file supplied by the native picker."""
+@dataclass(frozen=True)
+class DraftFileEvidence:
+    stamp: tuple
+    data: bytes = field(repr=False)
+
+
+def _stamp(info):
+    def stamp(value):
+        return (int(value.dwHighDateTime) << 32) | int(value.dwLowDateTime)
+
+    volume = int(info.dwVolumeSerialNumber)
+    identifier = (int(info.nFileIndexHigh) << 32) | int(info.nFileIndexLow)
+    created, modified = stamp(info.ftCreationTime), stamp(info.ftLastWriteTime)
+    size = (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
+    if not identifier or not created or not modified:
+        raise PersonalPresetError("invalid_file")
+    return volume, identifier, created, modified, size, int(info.dwFileAttributes)
+
+
+def _ordinary_named_item(kernel, path, *, directory):
+    # RECALL_ON_OPEN may appear in enumeration metadata but not in the
+    # opened handle. Probe only the exact child name, before opening it.
+    find, close = kernel.FindFirstFileW, kernel.FindClose
+    find.argtypes, find.restype = [W.LPCWSTR, C.POINTER(W.WIN32_FIND_DATAW)], W.HANDLE
+    close.argtypes, close.restype = [W.HANDLE], W.BOOL
+    data = W.WIN32_FIND_DATAW()
+    handle = find(str(path), C.byref(data))
+    if not handle or handle == startup.INVALID_HANDLE_VALUE:
+        if C.get_last_error() in (2, 3):
+            raise PersonalPresetError("changed")
+        raise PersonalPresetError("unavailable")
+    try:
+        if (os.path.normcase(data.cFileName) != os.path.normcase(path.name)
+                or bool(data.dwFileAttributes & _DIR) != directory or data.dwFileAttributes & (_UNSUPPORTED & ~0x1)):
+            raise PersonalPresetError("invalid_selection")
+    finally:
+        try:
+            closed = bool(close(handle))
+        except (OSError, RuntimeError, ValueError):
+            closed = False
+        if not closed:
+            raise PersonalPresetError("cleanup_unknown") from None
+
+
+def _directory_item(kernel, path):
+    _ordinary_named_item(kernel, path, directory=True)
+
+
+def _read_source_info(handle, path):
+    # No name resolution until recall/reparse attributes are ruled out.
+    attributes = startup._handle_info(handle, path).dwFileAttributes
+    if attributes & (_DIR | (_UNSUPPORTED & ~0x1)):
+        raise PersonalPresetError("invalid_selection")
+    return _file_info(handle, path)
+
+
+@contextmanager
+def open_checked_source(path):
+    """Read one bounded picker file and hold its identity against write/delete."""
+    if _SOURCE_CLEANUP_UNKNOWN.is_set():
+        raise PersonalPresetError("cleanup_unknown")
     path = _verified_path(os.fspath(path))
-    with pin_local_ntfs_directory(path.parent):
-        handle = _open(path, 0x80000000, 1, 0x00200000)  # GENERIC_READ; no write/delete sharing
-        with _owned_stream(handle, "rb", os.O_RDONLY) as stream:
-            info = _file_info(handle, path)
-            size = (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
-            if not 0 < size <= MAX_BYTES:
-                raise PersonalPresetError("invalid_file")
-            data = stream.read(MAX_BYTES + 1)
-            current = _file_info(handle, path)
-            if (len(data) != size or current.nFileSizeHigh != info.nFileSizeHigh or
-                    current.nFileSizeLow != info.nFileSizeLow or
-                    current.ftLastWriteTime.dwHighDateTime != info.ftLastWriteTime.dwHighDateTime or
-                    current.ftLastWriteTime.dwLowDateTime != info.ftLastWriteTime.dwLowDateTime):
-                raise PersonalPresetError("invalid_file")
-            return data
+    try:
+        with pin_local_ntfs_directory(path.parent, before_directory=_directory_item):
+            _ordinary_named_item(startup._kernel(), path, directory=False)
+            # GENERIC_READ + FILE_SHARE_READ; do not follow or recall a reparse.
+            handle = _open(path, 0x80000000, 1, 0x00300000)
+            with _owned_stream(handle, "rb", os.O_RDONLY, buffering=0, check_close=True) as stream:
+                first = _stamp(_read_source_info(handle, path))
+                size = first[4]
+                if not 0 < size <= MAX_BYTES:
+                    raise PersonalPresetError("invalid_file")
+                data = stream.read(MAX_BYTES + 1)
+                if len(data) != size or _stamp(_read_source_info(handle, path)) != first:
+                    raise PersonalPresetError("invalid_file")
+                yield DraftFileEvidence(first, data)
+                stream.seek(0)
+                if stream.read(MAX_BYTES + 1) != data or _stamp(_read_source_info(handle, path)) != first:
+                    raise PersonalPresetError("changed")
+    except PersonalPresetError as error:
+        if str(error) == "cleanup_unknown":
+            _SOURCE_CLEANUP_UNKNOWN.set()
+        raise
+
+
+def read(path):
+    """Compatibility byte-only read from the same native selection."""
+    with open_checked_source(path) as evidence:
+        return evidence.data
 
 
 @contextmanager

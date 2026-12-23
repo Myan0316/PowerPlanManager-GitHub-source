@@ -62,7 +62,7 @@ def _ntfs(handle):
 
 
 @contextmanager
-def pin_local_ntfs_directory(parent):
+def pin_local_ntfs_directory(parent, *, before_directory=None):
     """Keep an exact fixed-drive NTFS destination and its ancestors from moving."""
     if os.name != "nt" or not parent.is_absolute() or not parent.name or ".." in parent.parts:
         raise PersonalPresetError("unavailable")
@@ -78,17 +78,33 @@ def pin_local_ntfs_directory(parent):
         for part in (*reversed(parent.parents), parent):
             if not part.name:  # drive root is not renameable
                 continue
-            ancestor = _open(part, 0x80, 3, 0x02200000)
-            ancestors.append(ancestor)
-            attributes = _exact(ancestor, part).dwFileAttributes
-            if not attributes & _DIR or attributes & _REPARSE:
+            strict = before_directory is not None
+            if strict:
+                before_directory(kernel, part)
+            ancestor = _open(part, 0x80, 3, 0x02300000 if strict else 0x02200000)
+            if ancestor in ancestors:
                 raise PersonalPresetError("unavailable")
+            ancestors.append(ancestor)
+            # For external import paths inspect attributes before resolving
+            # names or descending below a possible recall/placeholder entry.
+            attributes = (startup._handle_info(ancestor, part) if strict else _exact(ancestor, part)).dwFileAttributes
+            if not attributes & _DIR or attributes & (_UNSUPPORTED & ~0x1 if strict else _REPARSE):
+                raise PersonalPresetError("unavailable")
+            if strict:
+                _exact(ancestor, part)
         if not ancestors or not _ntfs(ancestors[-1]):
             raise PersonalPresetError("unavailable")
         yield
     finally:
+        unknown = False
         for handle in reversed(ancestors):
-            kernel.CloseHandle(handle)
+            try:
+                if not kernel.CloseHandle(handle):
+                    unknown = True
+            except (OSError, RuntimeError, ValueError):
+                unknown = True
+        if unknown and before_directory is not None:
+            raise PersonalPresetError("cleanup_unknown") from None
 
 
 @contextmanager

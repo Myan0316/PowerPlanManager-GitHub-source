@@ -72,6 +72,8 @@ class PlanApi:
         self._desktop_visibility_lock = threading.Lock()
         self._desktop_visibility_epoch = 0
         self._desktop_visible = True
+        from desktop.personal_preset_rebase import RebaseSession
+        self._personal_preset_rebase = RebaseSession()
         from desktop.rule_draft_backup import DraftBackupSession
         self._rule_backup = DraftBackupSession(source=self._rule_backup_source,
                                                visibility_epoch=self._rule_backup_visibility_epoch,
@@ -169,6 +171,8 @@ class PlanApi:
         multi_drained = self._local_rule_session is None or self._local_rule_session.shutdown() is True
         drained = self._switcher.stop()
         self._priority_inspector.close()
+        if (migration := getattr(self, "_personal_preset_rebase", None)):
+            migration.clear()
         self._end_grant()
         with self._monitor_lock:
             self._monitor_paused = True
@@ -192,6 +196,8 @@ class PlanApi:
             if not visible:
                 self._priority_epoch = object()
                 self._desktop_visibility_epoch += 1
+                if (migration := getattr(self, "_personal_preset_rebase", None)):
+                    migration.clear()
             self._desktop_visible = visible
         if not visible:
             self._priority_inspector.close()
@@ -588,7 +594,7 @@ class PlanApi:
         from core.personal_draft_file import parse_file
         from core.personal_preset_store import PersonalPresetError, PersonalPresetStore
         from core.preset_draft import preview_draft
-        from desktop import personal_preset_file_win as files
+        from desktop import personal_preset_file_win as files, personal_preset_rebase as migration
         from desktop.personal_preset_delete_win import trusted_directory
         import json
 
@@ -597,6 +603,7 @@ class PlanApi:
             return {"status": "unavailable"}
         try:
             with self._exclusive():
+                self._personal_preset_rebase.clear()
                 directory = trusted_directory(PersonalPresetStore().directory)
                 if directory is None or not webview.windows or self._visible_desktop_epoch() != epoch:
                     return {"status": "unavailable"}
@@ -607,35 +614,127 @@ class PlanApi:
                     return {"status": "cancelled"}
                 if trusted_directory(PersonalPresetStore().directory) != directory:
                     return {"status": "unavailable"}
-                blob = files.read(path)
-                if self._visible_desktop_epoch() != epoch:
-                    return {"status": "unavailable"}
-                try:
-                    item = parse_file(blob)
-                except ValueError:
-                    return {"status": "invalid_file"}
-                observed = {}
+                plans = None
+                with files.open_checked_source(path) as source:
+                    if self._visible_desktop_epoch() != epoch:
+                        return {"status": "unavailable"}
+                    try:
+                        item = parse_file(source.data)
+                    except ValueError:
+                        return {"status": "invalid_file"}
+                    observed = {}
 
-                def read_base(plan):
-                    observed.update(self.list_draft_parameters_locally(plan))
-                    return observed
+                    def read_base(plan):
+                        observed.update(self.list_draft_parameters_locally(plan))
+                        return observed
 
-                checked = preview_draft(json.dumps(item["draft"]), read_base)
-                if self._visible_desktop_epoch() != epoch:
-                    return {"status": "unavailable"}
-                if observed.get("reason") == "plan_not_found":
-                    return {"status": "base_missing"}
-                if checked["status"] != "preview_only":
-                    if checked["issues"] == ["没有实际变化，不会创建副本。"]:
-                        return {"status": "unchanged"}
-                    return {"status": "parameters_unavailable"}
-                return {"status": "draft_only", "name": item["name"], "draft": item["draft"]}
-        except PersonalPresetError as error:
+                    checked = preview_draft(json.dumps(item["draft"]), read_base)
+                    if self._visible_desktop_epoch() != epoch:
+                        return {"status": "unavailable"}
+                    if observed.get("reason") == "plan_not_found":
+                        try:
+                            plans = migration.inventory()
+                        except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                            return {"status": "base_missing"}
+                        if item["draft"]["plan_id"] in plans:
+                            return {"status": "inventory_changed"}
+                    elif checked["status"] != "preview_only":
+                        if checked["issues"] == ["没有实际变化，不会创建副本。"]:
+                            return {"status": "unchanged"}
+                        return {"status": "parameters_unavailable"}
+                # Tail reads and checked release are part of the source
+                # evidence. Neither original-base success nor a migration
+                # offer may escape a window round invalidated during cleanup.
+                with self._personal_preset_publication(epoch):
+                    if plans is None:
+                        return {"status": "draft_only", "name": item["name"], "draft": item["draft"]}
+                    return self._personal_preset_rebase.offer(epoch, path, source, item["draft"], plans)
+        except (PersonalPresetError, migration.RebaseError) as error:
             return {"status": str(error)}
         except OperationBusy:
             return {"status": "busy"}
         except (OSError, RuntimeError, ValueError, RecursionError, AttributeError, TypeError, KeyError):
             return {"status": "unavailable"}
+
+    def preview_personal_preset_rebase_locally(self, ticket, target):
+        from core.validation import resolve_guid
+
+        try:
+            plan = resolve_guid(target)
+        except ValueError:
+            return {"status": "invalid_target"}
+        if target != plan:  # exact current choice, not an alias or path
+            return {"status": "invalid_target"}
+        return self._review_personal_preset_rebase(ticket, plan, loading=False)
+
+    def load_personal_preset_rebase_locally(self, ticket):
+        return self._review_personal_preset_rebase(ticket, None, loading=True)
+
+    def cancel_personal_preset_rebase_locally(self, ticket):
+        if type(ticket) is str and len(ticket) == 32:
+            self._personal_preset_rebase.clear(ticket)
+
+    def _review_personal_preset_rebase(self, ticket, target, *, loading):
+        from core.personal_preset_store import PersonalPresetError, PersonalPresetStore
+        from desktop import personal_preset_file_win as files, personal_preset_rebase as migration
+        from desktop.personal_preset_delete_win import trusted_directory
+
+        epoch = self._ordinary_personal_preset_epoch()
+        if epoch is None or type(ticket) is not str or len(ticket) != 32:
+            return {"status": "unavailable"}
+        current = None
+        delivered = False
+        try:
+            with self._exclusive():
+                current = self._personal_preset_rebase.claim(epoch, ticket, "load" if loading else "select")
+                if loading:
+                    target = current.preview.report["target_id"]
+                if target not in current.plans:
+                    return {"status": "invalid_target"}
+                if trusted_directory(PersonalPresetStore().directory) is None or self._visible_desktop_epoch() != epoch:
+                    return {"status": "unavailable"}
+                def live():
+                    self._personal_preset_rebase.check(current)
+                    if self._visible_desktop_epoch() != epoch:
+                        raise migration.RebaseError("review_stale")
+
+                def read_inventory():
+                    live()
+                    return migration.inventory()
+
+                def read_settings(plan, hidden):
+                    live()
+                    return migration.settings.snapshot(plan, hidden)
+
+                live()
+                with files.open_checked_source(current.path) as source:
+                    if source != current.source:
+                        return {"status": "source_changed"}
+                    checked = migration.review(current.draft, current.plans, target,
+                                               read_inventory=read_inventory, read_settings=read_settings)
+                if self._ordinary_personal_preset_epoch() != epoch:
+                    return {"status": "unavailable"}
+                # Only publish and advance/consume the existing ticket after
+                # the file's tail recheck and cleanup. These can run past the
+                # original deadline or race cancellation; no new lease here.
+                with self._personal_preset_publication(epoch):
+                    result = (self._personal_preset_rebase.loaded(current, checked) if loading
+                              else self._personal_preset_rebase.reviewed(current, checked))
+                    delivered = True
+                    return result
+        except migration.RebaseError as error:
+            return {"status": str(error)}
+        except PersonalPresetError as error:
+            status = str(error)
+            return {"status": "source_changed" if status in ("changed", "invalid_file", "invalid_selection")
+                    else "cleanup_unknown" if status == "cleanup_unknown" else "unavailable"}
+        except OperationBusy:
+            return {"status": "busy"}
+        except (OSError, RuntimeError, ValueError, RecursionError, AttributeError, TypeError, KeyError):
+            return {"status": "unavailable"}
+        finally:
+            if current is not None and not delivered:
+                self._personal_preset_rebase.clear(ticket)
 
     def load_personal_preset_locally(self, preset_id):
         from core.personal_preset_store import PersonalPresetStore

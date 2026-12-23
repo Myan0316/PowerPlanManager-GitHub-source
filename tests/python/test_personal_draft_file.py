@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 from core.personal_draft_file import MAX_BYTES, SUFFIX, encode_file, parse_file
 from core.personal_preset_store import PersonalPresetError, PersonalPresetStore
 from desktop import personal_preset_delete_win as native, personal_preset_file_win as files
+from desktop import personal_preset_rebase as migration
 from desktop.api import PlanApi
 import test_personal_preset_store as fixture
 
@@ -110,6 +111,14 @@ class DraftFileTests(unittest.TestCase):
             self.assertEqual(parse_file(files.read(path)), self.record)
             self.assertEqual(files.write(path, b"other", nullcontext), {"status": "exists"})
             self.assertEqual(files.read(path), self.encoded)
+            with files.open_checked_source(path) as selected:
+                self.assertEqual(selected.data, self.encoded)
+                with self.assertRaises(PermissionError):
+                    path.write_bytes(b"attempt to mutate the held source")
+                with self.assertRaises(PermissionError):
+                    path.rename(path.with_suffix(".tmp"))
+            self.assertEqual(files.read(path), self.encoded)
+
             self.assertEqual(list(path.parent.glob("*.tmp")), [])
 
             raced = path.with_name("race" + SUFFIX)
@@ -151,6 +160,7 @@ class DraftFileDesktopTests(unittest.TestCase):
         self.api._desktop_visibility_epoch = 0
         self.api._closing = False
         self.api._desktop_visible = True
+        self.api._personal_preset_rebase = migration.RebaseSession(make_timer=Mock())
         self.api._priority_inspector = Mock()
         self.api._grant = self.api._monitor = None
         self.api._monitor_issued_session = 0
@@ -164,10 +174,23 @@ class DraftFileDesktopTests(unittest.TestCase):
         self.record = {"name": "工作的个人草案", "draft": fixture.draft(fixture.item(fixture.DISPLAY, 180))}
         self.path = Path(temp) / ("selected" + SUFFIX)
         self.choose = self.enterContext(patch.object(files, "choose", return_value=self.path))
-        self.read = self.enterContext(patch.object(files, "read", side_effect=lambda path: path.read_bytes()))
+        self.read = self.enterContext(patch.object(files, "open_checked_source", side_effect=self.fixture_source))
+        self.inventory = self.enterContext(patch.object(migration, "inventory",
+            side_effect=migration.RebaseError("inventory_unverified")))
         self.write = self.enterContext(patch.object(files, "write", side_effect=self.exclusive_fixture_write))
         self.source = self.enterContext(patch.object(files, "open_saved_source",
                                                     side_effect=lambda path: path.open("rb")))
+
+    @staticmethod
+    @contextmanager
+    def fixture_source(path):
+        before = path.stat()
+        data = path.read_bytes()
+        yield files.DraftFileEvidence((before.st_dev, before.st_ino, before.st_mtime_ns, before.st_size), data)
+        after = path.stat()
+        if (not os.path.samestat(before, after) or path.read_bytes() != data
+                or after.st_mtime_ns != before.st_mtime_ns):
+            raise PersonalPresetError("changed")
 
     @staticmethod
     def exclusive_fixture_write(path, raw, publication):
@@ -277,6 +300,19 @@ class DraftFileDesktopTests(unittest.TestCase):
         self.path.write_bytes(encode_file(dict(self.record, draft=wrong_side_value)))
         self.assertEqual(self.api.import_personal_preset_file_locally(), {"status": "parameters_unavailable"})
         self.assertFalse(self.store.directory.exists())
+
+    def test_original_base_import_does_not_publish_after_native_file_scope_hides_and_returns(self):
+        self.path.write_bytes(encode_file(self.record))
+
+        @contextmanager
+        def late_close(path):
+            with self.fixture_source(path) as evidence:
+                yield evidence
+                self.display_round()
+
+        self.read.side_effect = late_close
+        self.assertEqual(self.api.import_personal_preset_file_locally(), {"status": "unavailable"})
+        self.write.assert_not_called()
 
     def test_import_old_dialog_cannot_read_or_fill_the_new_window_round(self):
         def old_picker(*args, **kwargs):
