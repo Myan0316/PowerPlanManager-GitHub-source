@@ -278,9 +278,23 @@
     <section id="monitor" aria-label="实时硬件状态" tabindex="0"></section>
     <details id="monitor-cpu-history" hidden>
       <summary>近期 CPU 利用率</summary>
-      <p class="muted">只保留本页可见时的有效读数，近 2 分钟内最多 60 条，不保存。</p>
-      <p id="monitor-cpu-history-status"></p>
-      <ol id="monitor-cpu-history-rows" tabindex="0" aria-label="CPU 利用率样本，最新在前" hidden></ol>
+      <div id="monitor-cpu-history-body">
+        <p class="muted">只保留本页可见时的有效读数，近 2 分钟内最多 60 条，不保存。</p>
+        <p id="monitor-cpu-history-status"></p>
+        <figure id="monitor-cpu-history-chart" aria-hidden="true" hidden>
+          <div class="cpu-history-axis"><span>100%</span><span>50%</span><span>0%</span></div>
+          <svg viewBox="0 0 320 60" preserveAspectRatio="none">
+            <path class="cpu-history-grid" vector-effect="non-scaling-stroke" d="M4 7H316 M4 30H316 M4 53H316"/>
+            <g id="monitor-cpu-history-marks"></g>
+          </svg>
+          <figcaption>
+            <time id="monitor-cpu-history-first"></time>
+            <span id="monitor-cpu-history-single" hidden>仅一条读数，暂无趋势</span>
+            <time id="monitor-cpu-history-last" hidden></time>
+          </figcaption>
+        </figure>
+        <ol id="monitor-cpu-history-rows" tabindex="0" aria-label="CPU 利用率样本，最新在前" hidden></ol>
+      </div>
     </details>
     <section id="monitor-comparison-panel" aria-labelledby="monitor-comparison-heading" tabindex="0" hidden>
       <h3 id="monitor-comparison-heading" tabindex="-1">CPU 利用率前后对照</h3>

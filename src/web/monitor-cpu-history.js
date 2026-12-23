@@ -58,12 +58,28 @@ function createMonitorCpuHistory() {
   return {view, clear, observe};
 }
 
+// Plot only actual observations on a time axis; never connect or invent samples.
+function projectMonitorCpuHistory(points) {
+  if (!points.length) return [];
+  const start = points[0].at, span = points.at(-1).at - start;
+  return points.map(({at, value}) => ({
+    x: span ? 4 + 312 * (at - start) / span : 160,
+    y: 53 - 46 * value / 100,
+  }));
+}
+
 window.monitorCpuHistory = (() => {
   const page = document.getElementById("monitor-view");
   const details = document.getElementById("monitor-cpu-history");
   if (!page || !details) return null;
   const status = document.getElementById("monitor-cpu-history-status");
   const list = document.getElementById("monitor-cpu-history-rows");
+  const chart = document.getElementById("monitor-cpu-history-chart");
+  const marks = document.getElementById("monitor-cpu-history-marks");
+  const firstTime = document.getElementById("monitor-cpu-history-first");
+  const lastTime = document.getElementById("monitor-cpu-history-last");
+  const single = document.getElementById("monitor-cpu-history-single");
+  const svg = "http://www.w3.org/2000/svg";
   const labels = {
     waiting: "等待本次打开后的有效读数。",
     missing: "当前没有有效 CPU 读数，未补入旧值。",
@@ -77,6 +93,32 @@ window.monitorCpuHistory = (() => {
   const shown = () => !!scope && !page.hidden && !comparisonOpen() &&
     window.desktopVisible !== false && !document.hidden && document.hasFocus?.() !== false;
 
+  function writeTime(stamp, point) {
+    if (!point) {
+      stamp.removeAttribute("datetime");
+      stamp.textContent = "";
+      return;
+    }
+    const date = new Date(point.at);
+    stamp.dateTime = date.toISOString();
+    stamp.textContent = date.toLocaleTimeString();
+  }
+
+  function renderChart(points) {
+    chart.hidden = !points.length;
+    single.hidden = points.length !== 1;
+    lastTime.hidden = points.length < 2;
+    writeTime(firstTime, points[0]);
+    writeTime(lastTime, points.length > 1 ? points.at(-1) : null);
+    marks.replaceChildren(...projectMonitorCpuHistory(points).map(({x, y}) => {
+      const dot = document.createElementNS(svg, "path");
+      dot.setAttribute("vector-effect", "non-scaling-stroke");
+      // A round cap on a zero-length path stays the same size on narrow windows.
+      dot.setAttribute("d", "M" + x.toFixed(2) + " " + y.toFixed(2) + "h0");
+      return dot;
+    }));
+  }
+
   function render({points, state}) {
     details.hidden = !shown();
     if (details.hidden) details.open = false;
@@ -86,15 +128,15 @@ window.monitorCpuHistory = (() => {
       ? "尚无新样本 · 现有 " + points.length + " 条"
       : points.length + " 条 · Windows 系统计时（单处理器组）");
     if (details.hidden || !details.open || !points.length) {
+      renderChart([]);
       list.replaceChildren();
       list.hidden = true;
       return;
     }
+    renderChart(points);
     list.replaceChildren(...points.slice().reverse().map(point => {
       const item = document.createElement("li"), stamp = document.createElement("time");
-      const date = new Date(point.at);
-      stamp.dateTime = date.toISOString();
-      stamp.textContent = date.toLocaleTimeString();
+      writeTime(stamp, point);
       item.append(stamp, document.createTextNode(" · " + point.value.toFixed(1) + "%"));
       return item;
     }));

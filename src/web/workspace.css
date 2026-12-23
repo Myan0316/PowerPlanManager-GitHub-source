@@ -260,6 +260,58 @@ article { display: flex; flex-direction: column; min-height: 0; overflow: hidden
 #monitor-cpu-history { flex: none; min-width: 0; padding-inline: 2px; }
 #monitor-cpu-history summary { cursor: pointer; color: var(--ink); }
 #monitor-cpu-history p:first-of-type { margin-block: 4px; }
+/* The scatterplot repeats the accessible readings below it, never interpolating them. */
+#monitor-cpu-history-chart {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 7px;
+  margin: 5px 0 4px; max-width: 31rem; color: var(--ink);
+  font-size: .78rem; font-variant-numeric: tabular-nums;
+}
+.cpu-history-axis {
+  display: flex; flex-direction: column; justify-content: space-between; line-height: 1;
+}
+#monitor-cpu-history-chart svg { width: 100%; height: 56px; overflow: visible; }
+.cpu-history-grid { fill: none; stroke: var(--line); }
+#monitor-cpu-history-marks path {
+  fill: none; stroke: currentColor; stroke-width: 5; stroke-linecap: round;
+}
+#monitor-cpu-history-chart figcaption {
+  grid-column: 2; display: flex; justify-content: space-between;
+  flex-wrap: wrap; gap: 2px 8px; color: var(--muted);
+}
+@media (max-height: 470px) {
+  #monitor-view:has(#monitor-cpu-history[open]:not([hidden])) {
+    container-type: size; gap: 2px; padding-top: 3px;
+  }
+  #monitor-view:has(#monitor-cpu-history[open]:not([hidden])) > .section {
+    flex: none; display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 4px;
+  }
+  #monitor-view:has(#monitor-cpu-history[open]:not([hidden])) > .section > :is(h2, button) {
+    margin: 0; white-space: nowrap; line-height: 1.2;
+  }
+  #monitor-view:has(#monitor-cpu-history[open]:not([hidden])) > .section button {
+    padding: 3px 4px; font-size: .76rem;
+  }
+  #monitor-view:has(#monitor-cpu-history[open]:not([hidden])) #sample-time,
+  #monitor-view:has(#monitor-cpu-history[open]:not([hidden])) > p {
+    font-size: .74rem; line-height: 1.2;
+  }
+  #monitor-view:has(#monitor-cpu-history[open]:not([hidden])) #monitor {
+    min-height: 41px; margin: 0; padding-block: 1px;
+  }
+  #monitor-view:has(#monitor-cpu-history[open]:not([hidden])) #monitor > div {
+    padding-block: 1px; column-gap: 8px; line-height: 1.15;
+  }
+  #monitor-cpu-history[open] { margin: 0; }
+  #monitor-cpu-history[open] summary:focus-visible { outline-offset: -2px; }
+  #monitor-cpu-history-body { max-height: clamp(46px, calc(100cqh - 120px), 128px); overflow-y: auto; }
+  #monitor-cpu-history-chart { font-size: .67rem; line-height: 1; }
+  #monitor-cpu-history-chart svg { height: clamp(23px, calc(100cqh - 144px), 56px); }
+  #monitor-cpu-history #monitor-cpu-history-rows { max-height: none; overflow: visible; }
+}
+@media (forced-colors: active) {
+  #monitor-cpu-history-chart { color: CanvasText; }
+  .cpu-history-grid { stroke: GrayText; }
+}
 #monitor-cpu-history-rows {
   max-height: min(22vh, 9rem); overflow: auto; margin: 4px 0 0;
   padding-inline-start: 1.6rem; font-variant-numeric: tabular-nums;

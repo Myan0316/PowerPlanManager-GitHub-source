@@ -82,3 +82,12 @@ test("ambiguous metrics cannot be substituted for CPU utilization", () => {
   thermal.sensorSnapshot.metrics[0] = {...thermal.sensorSnapshot.metrics[0], target:"system.thermal_zone"};
   assert.equal(model.observe(thermal, 11000, 11000).state, "missing");
 });
+
+test("chart projection uses recorded time and a fixed 0–100 scale without interpolation", () => {
+  const project = points => JSON.parse(JSON.stringify(window.projectMonitorCpuHistory(points)));
+  assert.deepEqual(project([]), []);
+  assert.deepEqual(project([{at: 18000, value: 0}]), [{x: 160, y: 53}]);
+  assert.deepEqual(project([
+    {at: 10000, value: 0}, {at: 12000, value: 100}, {at: 18000, value: 50},
+  ]), [{x: 4, y: 53}, {x: 82, y: 7}, {x: 316, y: 30}]);
+});

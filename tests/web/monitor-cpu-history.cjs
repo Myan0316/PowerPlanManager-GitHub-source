@@ -60,6 +60,10 @@ function fixture() {
     const summary = details.locator("summary");
     const list = details.locator("ol");
     const status = page.locator("#monitor-cpu-history-status");
+    const chart = page.locator("#monitor-cpu-history-chart");
+    const marks = chart.locator("#monitor-cpu-history-marks path");
+    const times = chart.locator("time");
+    const dots = () => marks.evaluateAll(nodes => nodes.map(node => node.getAttribute("d")));
     const waitStatus = text => status.getByText(text, {exact:true}).waitFor();
     const n = () => page.evaluate(() => cpuHistoryAudit.requests.length);
     const count = expected => page.waitForFunction(value => cpuHistoryAudit.requests.length === value, expected);
@@ -67,7 +71,14 @@ function fixture() {
       cpuHistoryAudit.pending[i](k === "null" ? null : window.cpuPacket(v,k,t ?? Date.now())), [index,value,kind,at ?? null]);
     const advance = async () => { const expected = await n() + 1; await page.clock.runFor(2000); await count(expected); };
     const rows = () => list.locator("li").allTextContents();
-    const empty = async () => { assert.equal(await list.isHidden(), true); assert.deepEqual(await rows(), []); };
+    const empty = async () => {
+      assert.equal(await list.isHidden(), true);
+      assert.deepEqual(await rows(), []);
+      assert.equal(await chart.isHidden(), true);
+      assert.deepEqual(await dots(), []);
+      assert.deepEqual(await times.allTextContents(), ["", ""]);
+      assert.equal(await times.first().getAttribute("datetime"), null);
+    };
     const expand = async () => {
       await summary.focus();
       await page.keyboard.press("Enter");
@@ -82,22 +93,30 @@ function fixture() {
     assert.equal(await details.evaluate(el => el.open), false);
     await expand();
     await waitStatus("等待本次打开后的有效读数。");
+    await empty();
     // Opening this disclosure does not request another sample.
     assert.equal(await n(), 1);
     const first = await page.evaluate(() => Date.now());
     await answer(0, 0, "valid", first);
     await waitStatus("1 条 · Windows 系统计时（单处理器组）");
     assert.match((await rows())[0], /0\.0%/);
+    assert.deepEqual(await dots(), ["M160.00 53.00h0"]);
+    assert.equal(await chart.getByText("仅一条读数，暂无趋势").isVisible(), true);
     await advance();
     await answer(1, 0, "valid", first);
     await waitStatus("尚无新样本 · 现有 1 条");
     assert.equal((await rows()).length, 1);
+    assert.deepEqual(await dots(), ["M160.00 53.00h0"]);
 
     await advance();
     await answer(2, 57.5, "valid");
     await waitStatus("2 条 · Windows 系统计时（单处理器组）");
     assert.match((await rows())[0], /57\.5%/);
     assert.match((await rows())[1], /0\.0%/);
+    assert.deepEqual(await dots(), ["M4.00 53.00h0", "M316.00 26.55h0"]);
+    assert.equal(await chart.getByText("仅一条读数，暂无趋势").isHidden(), true);
+    assert.equal(await chart.locator("svg").evaluate(n => getComputedStyle(n).animationName),"none");
+    assert.equal(await chart.getAttribute("aria-hidden"), "true");
     assert.equal(await article.evaluate(node => node.scrollWidth <= node.clientWidth), true);
     assert.equal(await summary.evaluate(node => node === document.activeElement), true);
 
@@ -176,6 +195,65 @@ function fixture() {
     assert.ok((await rows()).every(value => /46\.0%/.test(value)));
     assert.notEqual(await list.locator("time").nth(0).getAttribute("datetime"),
       await list.locator("time").nth(1).getAttribute("datetime"));
+    // The last sample arrives later than the regular cadence. Its real
+    // timestamp, not sample index, sets the middle dot's horizontal position.
+    await page.clock.runFor(2600);
+    await count(16);
+    await answer(15, 100, "valid");
+    await waitStatus("3 条 · Windows 系统计时（单处理器组）");
+    const points = await dots();
+    const timesNewestFirst = await list.locator("time").evaluateAll(nodes => nodes.map(node => Date.parse(node.dateTime)));
+    const [lastAt, middleAt, firstAt] = timesNewestFirst;
+    const middleX = (4 + 312 * (middleAt - firstAt) / (lastAt - firstAt)).toFixed(2);
+    assert.notEqual(middleX, "160.00");
+    assert.deepEqual(points, ["M4.00 31.84h0", "M"+middleX+" 31.84h0", "M316.00 7.00h0"]);
+    assert.deepEqual(await times.evaluateAll(nodes => nodes.map(n => Date.parse(n.dateTime))), [firstAt,lastAt]);
+    assert.equal(await chart.evaluate(n => n.scrollWidth <= n.clientWidth),true);
+
+    // At a short zoomed layout, graph and text share local scroll while
+    // live readings and the keyboard-operable disclosure remain available.
+    for (const [width,height] of [[364,361],[604,301]]) {
+      await page.setViewportSize({width,height});
+      const compact = await article.evaluate(n => {
+        const graph = n.querySelector("#monitor-cpu-history-chart");
+        const body = n.querySelector("#monitor-cpu-history-body");
+        const summary = n.querySelector("summary");
+        const monitor = n.querySelector("#monitor");
+        const reading = monitor.querySelector("div:nth-child(2) span");
+        const back = n.querySelector("#back-monitor");
+        const bounds = n.getBoundingClientRect(), live = monitor.getBoundingClientRect();
+        const hit = el => {
+          const r = el.getBoundingClientRect();
+          return el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+        };
+        return {fits:n.scrollWidth<=n.clientWidth && n.scrollHeight<=n.clientHeight+1,
+          live:live.height>=33 && live.bottom<=bounds.bottom && hit(reading), controls:hit(summary) && hit(back),
+          scroll:body.scrollHeight>body.clientHeight && graph.getBoundingClientRect().height<=body.clientHeight};
+      });
+      assert.deepEqual(compact,{fits:true,live:true,controls:true,scroll:true},`${width}×${height}`);
+    }
+    const body = page.locator("#monitor-cpu-history-body");
+    const clip = await body.boundingBox(), figure = await chart.boundingBox();
+    await page.mouse.move(clip.x+clip.width/2,clip.y+clip.height/2);
+    await page.mouse.wheel(0, Math.ceil(figure.y-clip.y));
+    await page.waitForFunction(() => {
+      const body = document.querySelector("#monitor-cpu-history-body").getBoundingClientRect();
+      const graph = document.querySelector("#monitor-cpu-history-chart").getBoundingClientRect();
+      return graph.top >= body.top - 1 && graph.bottom <= body.bottom + 1;
+    }, null, {polling:100});
+    assert.equal(await summary.evaluate(n => n.matches(":focus-visible") &&
+      getComputedStyle(n).outlineStyle !== "none" && getComputedStyle(n).outlineOffset === "-2px"),true);
+    if (process.env.PPM_CPU_PLOT_SCREENSHOT) await page.screenshot({path:process.env.PPM_CPU_PLOT_SCREENSHOT});
+    assert.equal(await n(),16);
+    await summary.focus();
+    await page.keyboard.press("Enter");
+    await chart.waitFor({state:"hidden"});
+    await page.waitForFunction(() => !document.querySelector("#monitor-cpu-history-marks").childElementCount);
+    await empty();
+    await expand();
+    await page.waitForFunction(() => document.querySelector("#monitor-cpu-history-marks").childElementCount === 3);
+    assert.deepEqual(await dots(),points);
+    assert.equal(await n(),16);
     assert.deepEqual(await page.evaluate(() => cpuHistoryAudit.comparisonCalls), []);
     assert.deepEqual(errors, []);
     console.log("CPU history: existing monitor cadence, bounded/cleared readings, and narrow keyboard-only Chromium view passed");
