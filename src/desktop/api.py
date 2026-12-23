@@ -220,6 +220,12 @@ class PlanApi:
         from query_cli import execute
         return execute([name])[1]
 
+    def get_cpu_topology(self):
+        """Read one local topology snapshot without granting external access."""
+        from core.read_queries import ReadOnlyQueries
+
+        return ReadOnlyQueries().get_cpu_topology()
+
     def review_plan_locally(self, plan_id):
         from core.read_queries import ReadOnlyQueries
 

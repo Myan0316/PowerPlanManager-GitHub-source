@@ -88,6 +88,8 @@ jobs:
           $env:PPM_BROWSER_OUTPUT = Join-Path $env:RUNNER_TEMP 'ppm-workspace-layout'
           node tests/web/workspace-flow.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests/web/cpu-topology.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test and build portable ZIP
         run: |
           python -X utf8 scripts/build-python.py --dist "$env:RUNNER_TEMP/ppm-dist" --work "$env:RUNNER_TEMP/ppm-work"

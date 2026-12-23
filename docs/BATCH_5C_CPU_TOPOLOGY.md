@@ -28,3 +28,6 @@
 [组关系](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-group_relationship)、
 [组信息布局](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-processor_group_info)、
 [处理器组编号](https://learn.microsoft.com/en-us/windows/win32/procthread/processor-groups)。
+# 桌面只读入口
+
+进入「专业模式 → 工具 → CPU 拓扑」。打开时读一次，需要时手动重新读取；读取失败不显示旧数据。入口不依赖 Agent 授权，不启动硬件监控、不提权、不修改优先级或亲和性。硬件类型和 CCD 缺证据时保持未知，核心序号只适用于当前快照。
