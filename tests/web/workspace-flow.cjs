@@ -29,7 +29,7 @@ function fixture() {
       Restore: "previous", RestorePlan: null, CooldownSeconds: 8, IntervalSeconds: 4}},
     copies: {}, writes: [], scans: [], samples: 0, pauses: 0, controls: [], reads: [],
     active: 1, overview: "ready", history: [], mark: false, previewDelay: 0,
-    rules: [], ruleDrafts: [], draftSimulations: [], configReviews: [], draftMoves: [], draftRevision: 0, snapshots: Array.from({length: 26}, (_, i) => ({
+    rules: [], ruleDrafts: [], draftSimulations: [], configReviews: [], stagedRuleRequests: [], stagedRules: false, draftMoves: [], draftRevision: 0, snapshots: Array.from({length: 26}, (_, i) => ({
       Name: ["关闭显示器时间", "睡眠时间", "最大处理器状态"][i] || "设置选项 " + (i + 1),
       GroupName: ["显示", "睡眠", "处理器"][i] || "其他设置", GroupId: key(15 + Math.min(i, 3)),
       SettingId: key(100 + i), AcValue: 20, DcValue: 10, Min: 0, Max: 100,
@@ -183,11 +183,21 @@ function fixture() {
     review_saved_auto_rule_configuration:async confirmed=>{
       test.configReviews.push(confirmed);
       if(confirmed!==true) throw Error("Missing explicit read-only review");
-      return {status:"blocked",reason:"rule_blocked",read_only:true,legacy_round_active:true,interval_seconds:4,
+      const ready=!!test.configurationStageReady;
+      return {status:ready?"review_ready":"blocked",reason:ready?null:"rule_blocked",read_only:true,
+        activation_available:false,legacy_round_active:true,interval_seconds:4,
+        stage_state:test.stagedRules?"already_staged":ready?"available":"blocked",
+        stage_review_id:ready&&!test.stagedRules?"stage-review-fixture":undefined,
         rules:test.ruleDrafts.map((row,i)=>({...row,
           target_name:test.plans.find(p=>p.id===row.target)?.name,
           restore_name:null,
-          findings:i===1?["path_matching_unavailable","missing_restore"]:[]}))};
+          findings:i===1&&!ready?["path_matching_unavailable","missing_restore"]:[]}))};
+    },
+    stage_saved_auto_rule_configuration:async reviewId=>{
+      test.stagedRuleRequests.push(reviewId);
+      if(reviewId!=="stage-review-fixture"||test.stagedRules) throw Error("Invalid staging receipt");
+      test.stagedRules=true;
+      return {status:"staged",armed:false,activation_available:false,rule_count:test.ruleDrafts.length};
     },
     preview_processes: async (existing, incoming) => {
       const names = [...new Set([...existing,...incoming.map(name=>name.toLowerCase())])];
@@ -614,6 +624,26 @@ function geometry(scale) {
     assert.deepEqual(await read("ruleDrafts"),draftsBeforeSimulation);
     assert.deepEqual(await read("writes"),beforeTrial);
     assert.deepEqual(await read("rules"),[]);
+    const stageConfiguration=settingsDialog.getByRole("button",{name:"另存为待用配置（不启用）",exact:true});
+    assert.equal(await stageConfiguration.count(),0);
+    await p.evaluate(()=>{fixture.configurationStageReady=true;});
+    await settingsDialog.getByRole("button",{name:"审查已存多规则配置"}).click();
+    await settingsIdle();
+    await stageConfiguration.waitFor();
+    assert.deepEqual(await read("stagedRuleRequests"),[]);
+    await stageConfiguration.click();
+    await settingsIdle();
+    await settingsDialog.getByText("已另存 2 条待用规则，尚未启用。旧规则保持原状态，没有切换计划。",{exact:true}).waitFor();
+    assert.deepEqual(await read("stagedRuleRequests"),["stage-review-fixture"]);
+    assert.deepEqual(await read("draftSimulations"),[true]);
+    assert.deepEqual(await read("ruleDrafts"),draftsBeforeSimulation);
+    assert.deepEqual(await read("writes"),beforeTrial);
+    assert.deepEqual(await read("rules"),[]);
+    await settingsDialog.getByRole("button",{name:"审查已存多规则配置"}).click();
+    await settingsIdle();
+    await settingsDialog.getByText("已有待用配置，不会覆盖。旧规则保持原状态，待用规则未启用。",{exact:true}).waitFor();
+    assert.equal(await stageConfiguration.count(),0);
+    assert.equal(await settingsDialog.getByText("本次快照 · 假设开启新一轮",{exact:true}).count(),1);
     await settingsDialog.getByRole("button",{name:"查看已存草稿"}).click();
     await settingsIdle();
     assert.equal(await settingsDialog.getByText("本次快照 · 假设开启新一轮",{exact:true}).count(),0);
@@ -699,7 +729,7 @@ function geometry(scale) {
     await click("#control-rule");
     await idle();
     assert.equal((await read("controls")).at(-1)[0],"resume");
-    report.checks.push("one-shot matching, disabled draft save, editable draft priority, independent configuration review and hypothetical ranked preview, rule choices and resume");
+    report.checks.push("one-shot matching, disabled draft save, editable draft priority, independent configuration review, explicit dormant save and hypothetical ranked preview, rule choices and resume");
     await p.evaluate(()=>{fixture.partial=true;});
     await preview("performance");
     await click("#apply-preview");

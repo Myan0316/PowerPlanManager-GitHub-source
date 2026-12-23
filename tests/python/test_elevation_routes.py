@@ -218,6 +218,98 @@ class PlanApiTests(unittest.TestCase):
              patch.object(api_module.power_plans, "list_plans", return_value=[]):
             self.assertEqual(self.api.review_saved_auto_rule_configuration(True)["reason"], "drafts_changed")
 
+    def stage_rule_fixture(self):
+        self.api.save_auto_rule_draft("游戏", {"Enabled": True, "Processes": ["game.exe"],
+                                     "TargetPlan": es.PLAN_B, "Restore": "previous"})
+        path = Path(self.temp.name) / "PowerPlanManager"
+        plans = [{"id": es.PLAN_A, "active": True, "name": "日常"},
+                 {"id": es.PLAN_B, "active": False, "name": "游戏计划"}]
+        return path, plans
+
+    def test_explicit_staging_preserves_active_legacy_rule_drafts_and_settings(self):
+        from core.rule_book import DraftRuleStore
+        from core.rule_candidate_store import RuleCandidateStore
+
+        root, plans = self.stage_rule_fixture()
+        path = root / "staged-auto-rules.json"
+        drafts = DraftRuleStore(root / "auto-rule-drafts.json")
+        original_drafts, book = drafts.read()
+        self.api._settings["AutoSwitch"].update(Enabled=True, Processes=["legacy.exe"], TargetPlan=es.PLAN_A)
+        prior_settings = api_module.app_settings.save_settings(self.api._settings)
+        raw_settings = (root / "settings.json").read_bytes()
+        runtime = {"engaged": True, "round": 2, "overridden": False}
+        with patch.object(api_module.power_plans, "list_plans", return_value=plans), \
+                patch.object(self.api._switcher, "status", return_value=runtime), \
+                patch.object(self.api._switcher, "configure") as configure, \
+                patch.object(api_module.power_plans, "activate") as activate, \
+                patch.object(api_module.app_settings, "save_settings") as save:
+            with self.assertRaisesRegex(ValueError, "配置审查"):
+                self.api.stage_saved_auto_rule_configuration({"confirmed": True})
+            result = self.api.review_saved_auto_rule_configuration(True)
+            self.assertEqual(result["stage_state"], "available")
+            self.assertFalse(path.exists())
+            receipt = self.api.stage_saved_auto_rule_configuration(result["stage_review_id"])
+            self.assertEqual(receipt, {"status": "staged", "armed": False,
+                                       "activation_available": False, "rule_count": 1})
+            self.assertEqual(RuleCandidateStore(path).read()[1], book)
+            saved_bytes = path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "配置审查"):
+                self.api.stage_saved_auto_rule_configuration(result["stage_review_id"])
+            existing = self.api.review_saved_auto_rule_configuration(True)
+            self.assertEqual(existing["stage_state"], "already_staged")
+            self.assertNotIn("stage_review_id", existing)
+            self.assertEqual(path.read_bytes(), saved_bytes)
+            configure.assert_not_called()
+            activate.assert_not_called()
+            save.assert_not_called()
+        self.assertEqual(drafts.read()[0], original_drafts)
+        self.assertEqual((root / "settings.json").read_bytes(), raw_settings)
+        self.assertEqual(self.api._settings, prior_settings)
+
+    def test_staging_rejects_changed_drafts_changed_plans_expiry_and_unknown_state(self):
+        root, plans = self.stage_rule_fixture()
+        path = root / "staged-auto-rules.json"
+        with patch.object(api_module.power_plans, "list_plans", return_value=plans) as inventory, \
+                patch.object(api_module.time, "monotonic", return_value=10) as clock:
+            review = self.api.review_saved_auto_rule_configuration(True)
+            self.api.save_auto_rule_draft("另一条", {"Enabled": False, "Processes": ["game.exe"],
+                                          "TargetPlan": es.PLAN_B})
+            with self.assertRaisesRegex(ValueError, "草稿已变化"):
+                self.api.stage_saved_auto_rule_configuration(review["stage_review_id"])
+            self.assertFalse(path.exists())
+            for changed_inventory in (plans[:1], [plans[0], {**plans[1], "name": "另一个名称"}]):
+                inventory.return_value = plans
+                review = self.api.review_saved_auto_rule_configuration(True)
+                inventory.return_value = changed_inventory
+                with self.assertRaisesRegex(ValueError, "计划或配置核对结果已变化"):
+                    self.api.stage_saved_auto_rule_configuration(review["stage_review_id"])
+                self.assertFalse(path.exists())
+            inventory.return_value = plans
+            review = self.api.review_saved_auto_rule_configuration(True)
+            clock.return_value = 132
+            with self.assertRaisesRegex(ValueError, "审查已过期"):
+                self.api.stage_saved_auto_rule_configuration(review["stage_review_id"])
+            review = self.api.review_saved_auto_rule_configuration(True)
+            self.api._unknown_state = True
+            with self.assertRaisesRegex(RuntimeError, "结果未确认"):
+                self.api.stage_saved_auto_rule_configuration(review["stage_review_id"])
+            self.assertNotIn("stage_review_id", self.api.review_saved_auto_rule_configuration(True))
+            self.assertFalse(path.exists())
+
+    def test_staging_does_not_overwrite_a_candidate_created_after_review(self):
+        from core.rule_book import DraftRuleStore
+        from core.rule_candidate_store import RuleCandidateStore
+
+        root, plans = self.stage_rule_fixture()
+        with patch.object(api_module.power_plans, "list_plans", return_value=plans):
+            review = self.api.review_saved_auto_rule_configuration(True)
+            existing = root / "staged-auto-rules.json"
+            RuleCandidateStore(existing).create(DraftRuleStore(root / "auto-rule-drafts.json").read()[1])
+            file_before = existing.read_bytes()
+            with self.assertRaisesRegex(ValueError, "已存在"):
+                self.api.stage_saved_auto_rule_configuration(review["stage_review_id"])
+            self.assertEqual(existing.read_bytes(), file_before)
+
     def test_saved_drafts_preview_is_explicit_sorted_and_does_not_touch_live_rule(self):
         game = {"Enabled": True, "Processes": ["game.exe"], "TargetPlan": es.PLAN_B,
                 "Restore": "plan", "RestorePlan": es.PLAN_C, "CooldownSeconds": 13}

@@ -724,7 +724,29 @@ const preferences = (() => {
             }
             configuration.append(rules);
           }
-          configuration.append(element("p", "此处仅审查，不能启用或应用多规则配置；没有写入或切换计划。"));
+          configuration.append(element("p", "此处仅审查，不能启用或应用多规则配置；本次审查没有写入或切换计划。"));
+          if (result.stage_state === "already_staged") {
+            configuration.append(element("p", "已有待用配置，不会覆盖。旧规则保持原状态，待用规则未启用。"));
+          } else if (result.stage_state === "unverified") {
+            configuration.append(element("p", "无法核对现有待用配置，未提供另存入口。"));
+          } else if (result.stage_state === "blocked") {
+            configuration.append(element("p", "当前不能另存待用配置；请处理上面的待核对项目并重新审查。"));
+          } else if (result.stage_state === "available" && typeof result.stage_review_id === "string" &&
+                     api.stage_saved_auto_rule_configuration) {
+            const disposition = element("p");
+            disposition.setAttribute("role", "status");
+            const stage = button("另存为待用配置（不启用）", () => work(async () => {
+              stage.disabled = true;
+              disposition.textContent = "";
+              const saved = await api.stage_saved_auto_rule_configuration(result.stage_review_id);
+              if (saved.status !== "staged" || saved.armed !== false) {
+                throw Error("未能确认另存结果，请重新审查后核对是否已有待用配置。");
+              }
+              stage.remove();
+              disposition.textContent = "已另存 " + saved.rule_count + " 条待用规则，尚未启用。旧规则保持原状态，没有切换计划。";
+            }));
+            configuration.append(element("p", "另存会写入独立的本机文件；不改变旧规则，也不会启动新规则。"), stage, disposition);
+          }
         })), configuration);
       }
       root.append(library);

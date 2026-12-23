@@ -47,6 +47,9 @@ class PlanApi:
         self._draft_summary = []
         self._draft_revision = -1
         self._copy_preflight = CopyPreflight()
+        self._rule_stage_lock = threading.Lock()
+        self._rule_stage_generation = 0
+        self._rule_stage_review = None
         self._allow_background = False
         self._desktop_visible = True
         self._monitor = None
@@ -427,12 +430,18 @@ class PlanApi:
         from core.paths import data_directory
         from core.rule_activation_review import review_activation
         from core.rule_book import DraftRuleStore
+        from core.rule_candidate_store import RuleCandidateStore
 
         if requested is not True:
             raise ValueError("请先明确选择审查已存配置。")
+        with self._rule_stage_lock:
+            self._rule_stage_generation += 1
+            generation = self._rule_stage_generation
+            self._rule_stage_review = None
         scope = {"read_only": True, "activation_available": False}
         try:
-            store = DraftRuleStore(data_directory() / "auto-rule-drafts.json")
+            root = data_directory()
+            store = DraftRuleStore(root / "auto-rule-drafts.json")
             revision, book = store.read()
         except (OSError, RuntimeError, ValueError):
             return {**scope, "status": "blocked", "reason": "drafts_unverified"}
@@ -449,10 +458,67 @@ class PlanApi:
         if revision != current:
             return {**scope, "status": "blocked", "reason": "drafts_changed"}
         result = review_activation(book, plans)
-        return {**result, **scope, "write_unconfirmed": self._unknown_state,
-                "legacy_round_active": bool(before["engaged"] or after["engaged"]),
-                "legacy_round_changed": (before["engaged"], before["round"], before["overridden"])
-                != (after["engaged"], after["round"], after["overridden"])}
+        changed_round = (before["engaged"], before["round"], before["overridden"]) != (
+            after["engaged"], after["round"], after["overridden"]
+        )
+        review = {**result, **scope, "write_unconfirmed": self._unknown_state,
+                  "legacy_round_active": bool(before["engaged"] or after["engaged"]),
+                  "legacy_round_changed": changed_round}
+        try:
+            staged, _ = RuleCandidateStore(root / "staged-auto-rules.json").read()
+        except (OSError, ValueError):
+            return {**review, "stage_state": "unverified"}
+        if staged is not None:
+            return {**review, "stage_state": "already_staged"}
+        if (result["status"] != "review_ready" or self._unknown_state or self._config_issue
+                or changed_round or not self._desktop_visible):
+            return {**review, "stage_state": "blocked"}
+        with self._rule_stage_lock:
+            if generation != self._rule_stage_generation:
+                return {**review, "stage_state": "blocked"}
+            token = uuid.uuid4().hex
+            self._rule_stage_review = token, revision, deepcopy(result), time.monotonic() + 120
+        return {**review, "stage_state": "available", "stage_review_id": token}
+
+    def stage_saved_auto_rule_configuration(self, token):
+        """Explicitly save one reviewed disabled copy, never changing the live engine."""
+        from core.paths import data_directory
+        from core.rule_activation_review import review_activation
+        from core.rule_book import DraftRuleStore, _writer_lock
+        from core.rule_candidate_store import RuleCandidateStore
+
+        with self._exclusive():
+            self._ensure_config()
+            self._require_known_state()
+            if not self._desktop_visible:
+                raise ValueError("请从可见的本机窗口另存已审查配置。")
+            with self._rule_stage_lock:
+                receipt = self._rule_stage_review
+                if type(token) is not str or receipt is None or token != receipt[0]:
+                    raise ValueError("缺少有效的配置审查，请重新审查。")
+                self._rule_stage_review = None
+            _, expected, reviewed, expires = receipt
+            if time.monotonic() > expires:
+                raise ValueError("配置审查已过期，请重新审查。")
+            root = data_directory()
+            drafts = DraftRuleStore(root / "auto-rule-drafts.json")
+            candidate = RuleCandidateStore(root / "staged-auto-rules.json")
+            with _writer_lock(drafts.path.with_name(f".{drafts.path.name}.lock")):
+                current, book = drafts.read()
+                if current != expected:
+                    raise ValueError("草稿已变化，请重新审查后再另存。")
+                try:
+                    plans = power_plans.list_plans()
+                except (OSError, RuntimeError, ValueError):
+                    raise ValueError("无法重新核对计划，未另存。") from None
+                if review_activation(book, plans) != reviewed:
+                    raise ValueError("计划或配置核对结果已变化，请重新审查。")
+                self._require_known_state()
+                if time.monotonic() > expires:
+                    raise ValueError("配置审查已过期，请重新审查。")
+                _, saved = candidate.create(book)
+            return {"status": "staged", "armed": False, "activation_available": False,
+                    "rule_count": len(saved.rules)}
 
     def save_auto_rule_draft(self, name, draft):
         """Append a disabled, independent draft; never update live AutoSwitch state."""
