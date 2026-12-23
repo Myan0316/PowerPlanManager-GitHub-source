@@ -21,7 +21,8 @@ class GpuMergeTests(unittest.TestCase):
     def test_nvidia_single_gpu_joins_by_pci_not_list_position(self):
         native = [{"name": "NVIDIA", "_pci": NVIDIA, "usage": 7, "watts": 20}]
         result = hardware.merge_gpus(native, [{"_adapter": A, "usage": 30}], {A: NVIDIA})
-        self.assertEqual([{"name": "NVIDIA", "usage": 7, "watts": 20}], result)
+        self.assertEqual([{"name": "NVIDIA", "usage": 7, "watts": 20,
+                           "sources": {"usage": "nvidia.nvml", "watts": "nvidia.nvml"}}], result)
         self.assertEqual(NVIDIA, native[0]["_pci"])
 
     def test_intel_or_amd_single_gpu_keeps_zero_and_needs_no_vendor_library(self):

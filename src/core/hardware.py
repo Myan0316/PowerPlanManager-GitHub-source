@@ -8,6 +8,7 @@ import threading
 import time
 from collections import defaultdict
 
+from core.gpu_observations import NVML, PDH_GPU_ENGINE, source_values
 from core.system_power import PowerStatus
 
 UINT = ct.c_uint32
@@ -237,7 +238,10 @@ def engine_loads(values, identified=False):
     engines = defaultdict(float)
     for name, usage in values.items():
         match = re.search(r"luid_(.+?_phys_\d+)_eng_(\d+)", name)
-        if match and math.isfinite(usage) and usage >= 0:
+        # PDH's NOCAP100 preserves outliers. A single process/engine
+        # occupancy cannot take more than the whole interval. Drop impossible
+        # instances before summing; the combined result is capped separately.
+        if match and type(usage) in (int, float) and 0 <= usage <= 100:
             engines[match.groups()] += usage
     adapters = defaultdict(float)
     for (adapter, _), usage in engines.items():
@@ -247,9 +251,22 @@ def engine_loads(values, identified=False):
 
 
 def merge_gpus(nvidia, windows, addresses=None):
-    """Join only unique PCI identities; retain unassociated source readings."""
-    native = [dict(gpu) for gpu in nvidia]
-    counters = [dict(gpu) for gpu in windows]
+    """Join only unique PCI identities and preserve provenance per field."""
+    def mark_duplicate(gpu, note):
+        gpu["possibleDuplicate"] = True
+        gpu.setdefault("note", note)
+
+    def with_sources(readings, source, identity_fields):
+        result = []
+        for gpu in readings:
+            values = source_values(gpu, source)
+            if values:
+                identity = {key: gpu[key] for key in identity_fields if key in gpu}
+                result.append({**identity, **values, "sources": dict.fromkeys(values, source)})
+        return result
+
+    native = with_sources(nvidia, NVML, ("_pci", "name"))
+    counters = with_sources(windows, PDH_GPU_ENGINE, ("_adapter",))
     if native and addresses:
         for gpu in counters:
             try:
@@ -262,6 +279,10 @@ def merge_gpus(nvidia, windows, addresses=None):
         for index, gpu in enumerate(readings):
             if gpu.get("_pci") is not None:
                 grouped[gpu["_pci"]].append(index)
+        for indices in grouped.values():
+            if len(indices) > 1:
+                for index in indices:
+                    mark_duplicate(readings[index], "同一数据源报告多个相同 PCI 身份的读数，可能重复")
         groups.append(grouped)
     paired = {}
     for pci in groups[0].keys() & groups[1].keys():
@@ -277,19 +298,24 @@ def merge_gpus(nvidia, windows, addresses=None):
     results = []
     for index, gpu in enumerate(native):
         gpu.setdefault("name", "NVIDIA GPU " + str(index))
-        if index in paired:
+        match = paired.get(index)
+        if match is not None:
             if gpu.get("usage") is None:
-                gpu["usage"] = counters[paired[index]]["usage"]
-        elif overlaps(gpu, [counters[i] for i in unused]):
-            gpu["name"] += " · NVIDIA 读数"
-            gpu["note"] = "身份未关联，可能与 Windows 读数重复"
+                gpu["usage"] = counters[match]["usage"]
+                gpu["sources"]["usage"] = PDH_GPU_ENGINE
+        if (overlaps(gpu, [other for i, other in enumerate(counters) if i != match])
+                or match is not None and overlaps(counters[match], native[:index] + native[index + 1:])):
+            if match is None:
+                gpu["name"] += " · NVIDIA 读数"
+                mark_duplicate(gpu, "身份未关联，可能与 Windows 读数重复")
+            else:
+                mark_duplicate(gpu, "存在未关联的 GPU 读数，可能重复")
         results.append(gpu)
-    unmatched = [gpu for index, gpu in enumerate(native) if index not in paired]
     for index in unused:
         gpu = counters[index]
         gpu["name"] = "GPU " + str(index) + " · Windows 读数"
-        if overlaps(gpu, unmatched):
-            gpu["note"] = "身份未关联，可能与 NVIDIA 读数重复"
+        if overlaps(gpu, native):
+            mark_duplicate(gpu, "身份未关联，可能与 NVIDIA 读数重复")
         results.append(gpu)
     return [{key: value for key, value in gpu.items() if not key.startswith("_")}
             for gpu in results]

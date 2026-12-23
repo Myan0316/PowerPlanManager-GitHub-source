@@ -3,6 +3,8 @@
 from collections.abc import Mapping
 import math
 
+from core.gpu_observations import project_gpu_observations
+
 
 MAX_SAMPLE_AGE_MS = 5000
 
@@ -55,6 +57,7 @@ def project_sample(data, now):
     rows.append({"metric": "temperature", "target": "cpu.package", "unit": "°C", "source": None,
                  "value": None, "observed_at_ms": None, "status": "unavailable",
                  "reason": "enhanced_provider_not_enabled"})
+    rows.extend(project_gpu_observations(data.get("gpu"), observed_at))
     has_metrics = any(row["status"] == "available" for row in rows)
     return result("available" if has_metrics else "unavailable",
                   None if has_metrics else "no_valid_metrics", observed_at, rows)

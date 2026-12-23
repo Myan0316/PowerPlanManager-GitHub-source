@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import os
 import time
 
+from core.gpu_observations import NVML, PDH_GPU_ENGINE
 from core.monitor_metrics import project_sample
 from core.plan_review import review_snapshot
 from core.read_power_settings import project
@@ -79,6 +80,7 @@ class ReadOnlyQueries:
                 for name in QUERY_NAMES
             },
             "sensor_provider": "windows_builtin" if self._supported else None,
+            "gpu_sensor_source_candidates": [PDH_GPU_ENGINE, NVML] if self._supported else [],
             "sensor_scope": "single_sample",
             "history_dependent_metrics": ["cpu.utilization", "system.thermal_zone.temperature"],
             "enhanced_monitoring": False,
