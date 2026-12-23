@@ -725,6 +725,20 @@ class PlanApi:
             "candidate_count": candidate_count, "legacy": legacy_status, "blockers": blockers,
         }
 
+    def review_rule_recovery_locally(self):
+        """Inspect local history and a fresh inventory without changing either."""
+        from core.rule_write_journal import PlanObservation
+        from desktop.rule_recovery_view import review_rule_recovery
+
+        with self._exclusive():
+            try:
+                # Do not use plan_overview: a ready refresh can change
+                # scheduling or reconcile another application operation.
+                observation = PlanObservation.from_plans(power_plans.list_plans(), 0)
+            except (OSError, RuntimeError, ValueError):
+                observation = None
+            return review_rule_recovery(observation)
+
     def save_auto_rule_draft(self, name, draft):
         """Append a disabled, independent draft; never update live AutoSwitch state."""
         from core.rule_book import DraftRuleStore, MAX_RULES, draft_book_view, migrate_legacy, parse_book, to_object
