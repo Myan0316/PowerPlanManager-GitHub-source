@@ -229,6 +229,24 @@ class PersonalPresetStore:
             raise PersonalPresetError("changed")
         return record
 
+    @contextmanager
+    def hold_selected(self, key, expected, *, open_source):
+        """Re-read the exact listed record and keep it guarded through publication."""
+        if type(key) is not str or not ID.fullmatch(key) or expected is None:
+            raise PersonalPresetError("changed")
+        try:
+            with self._writer(create=False):
+                with open_source(self.directory / (key + ".json")) as stream:
+                    try:
+                        _, version = self._read_open(key, stream)
+                    except (OSError, ValueError, RecursionError):
+                        raise PersonalPresetError("changed") from None
+                    if version != expected:
+                        raise PersonalPresetError("changed")
+                    yield
+        except FileNotFoundError:
+            raise PersonalPresetError("changed") from None
+
     def delete(self, key, expected, *, open_locked, publication):
         """Open, re-read and delete only this version through a trusted native handle."""
         if type(key) is not str or not ID.fullmatch(key) or expected is None:

@@ -62,6 +62,36 @@ def _ntfs(handle):
 
 
 @contextmanager
+def pin_local_ntfs_directory(parent):
+    """Keep an exact fixed-drive NTFS destination and its ancestors from moving."""
+    if os.name != "nt" or not parent.is_absolute() or not parent.name or ".." in parent.parts:
+        raise PersonalPresetError("unavailable")
+    kernel = startup._kernel()
+    drive_type = kernel.GetDriveTypeW
+    drive_type.argtypes, drive_type.restype = [W.LPCWSTR], W.UINT
+    if drive_type(parent.anchor) != 3:  # DRIVE_FIXED
+        raise PersonalPresetError("unavailable")
+    ancestors = []
+    try:
+        # No delete sharing, one component at a time, so a parent cannot
+        # be moved between checking it and opening its child.
+        for part in (*reversed(parent.parents), parent):
+            if not part.name:  # drive root is not renameable
+                continue
+            ancestor = _open(part, 0x80, 3, 0x02200000)
+            ancestors.append(ancestor)
+            attributes = _exact(ancestor, part).dwFileAttributes
+            if not attributes & _DIR or attributes & _REPARSE:
+                raise PersonalPresetError("unavailable")
+        if not ancestors or not _ntfs(ancestors[-1]):
+            raise PersonalPresetError("unavailable")
+        yield
+    finally:
+        for handle in reversed(ancestors):
+            kernel.CloseHandle(handle)
+
+
+@contextmanager
 def open_locked(path):
     """Pin directories and one regular, single-link NTFS file; deny other opens.
 
@@ -73,26 +103,20 @@ def open_locked(path):
             path.parent.name != FOLDER or path.parent.parent.name != _APP or
             path.suffix != ".json" or not ID.fullmatch(path.stem)):
         raise PersonalPresetError("unavailable")
+    open_reparse = 0x00200000
+    kernel = startup._kernel()
+    with pin_local_ntfs_directory(path.parent):
+        with _open_delete_file(path, kernel, open_reparse) as record:
+            yield record
+
+
+@contextmanager
+def _open_delete_file(path, kernel, open_reparse):
     import msvcrt
 
-    open_reparse, directory = 0x00200000, 0x02000000
-    kernel = startup._kernel()
-    ancestors = []
     handle = fd = None
     marked = False
     try:
-        # No delete sharing, one component at a time, so a parent cannot
-        # be moved between checking it and opening its child.
-        for part in reversed(path.parents):
-            if not part.name:  # drive root is not renameable
-                continue
-            ancestor = _open(part, 0x80, 3, open_reparse | directory)
-            ancestors.append(ancestor)
-            attributes = _exact(ancestor, part).dwFileAttributes
-            if not attributes & _DIR or attributes & _REPARSE:
-                raise PersonalPresetError("unavailable")
-        if not ancestors or not _ntfs(ancestors[-1]):
-            raise PersonalPresetError("unavailable")
         handle = _open(path, 0x80010000, 0, open_reparse)  # GENERIC_READ | DELETE, no sharing
         info = _exact(handle, path)
         if info.dwFileAttributes & (_DIR | _UNSUPPORTED) or info.nNumberOfLinks != 1:
@@ -120,11 +144,7 @@ def open_locked(path):
             raise PersonalPresetError("outcome_unknown") from None
         raise
     finally:
-        try:
-            if fd is not None:
-                os.close(fd)
-            if handle is not None:
-                kernel.CloseHandle(handle)
-        finally:
-            for ancestor in reversed(ancestors):
-                kernel.CloseHandle(ancestor)
+        if fd is not None:
+            os.close(fd)
+        if handle is not None:
+            kernel.CloseHandle(handle)

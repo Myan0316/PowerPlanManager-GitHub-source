@@ -394,26 +394,29 @@ class PlanApi:
         epoch = self._ordinary_personal_preset_epoch()
         if epoch is None:
             return {"status": "unavailable"}
-        pending = (epoch, None, {})
+        pending = (epoch, None, {}, {})
         try:
             with self._personal_preset_publication(epoch):
-                self._personal_preset_delete_snapshot = pending
+                self._personal_preset_file_snapshot = pending
 
             store = PersonalPresetStore()
             directory = trusted_directory(store.directory)
             versions = {}
             result = store.list() if directory is None else store.list(versions=versions)
-            tickets = {}
+            tickets, exports = {}, {}
             for row in result["items"] if versions else ():
                 if row["id"] in versions:
                     ticket = uuid.uuid4().hex
                     tickets[ticket] = row["id"], versions[row["id"]]
                     row["delete_ticket"] = ticket
+                    export = uuid.uuid4().hex
+                    exports[export] = row["id"], versions[row["id"]]
+                    row["export_ticket"] = export
             with self._desktop_visibility_lock:
                 if (self._closing or not self._desktop_visible or self._desktop_visibility_epoch != epoch or
-                        self._personal_preset_delete_snapshot is not pending):
+                        self._personal_preset_file_snapshot is not pending):
                     return {"status": "unavailable"}
-                self._personal_preset_delete_snapshot = (epoch, directory, tickets)
+                self._personal_preset_file_snapshot = (epoch, directory, tickets, exports)
             return result
         except (OSError, RuntimeError, ValueError):
             return {"status": "unavailable"}
@@ -428,7 +431,7 @@ class PlanApi:
         try:
             with self._exclusive():
                 with self._personal_preset_publication(epoch):
-                    snapshot = getattr(self, "_personal_preset_delete_snapshot", None)
+                    snapshot = getattr(self, "_personal_preset_file_snapshot", None)
                     if snapshot is None or snapshot[0] != epoch or ticket not in snapshot[2]:
                         return {"status": "changed"}
                     key, version = snapshot[2].pop(ticket)
@@ -440,7 +443,7 @@ class PlanApi:
                 @contextmanager
                 def current():
                     with self._personal_preset_publication(epoch):
-                        if self._personal_preset_delete_snapshot is not snapshot:
+                        if self._personal_preset_file_snapshot is not snapshot:
                             raise PersonalPresetError("changed")
                         yield
 
@@ -467,6 +470,118 @@ class PlanApi:
         except OperationBusy:
             return {"status": "busy"}
         except (OSError, RuntimeError, ValueError, RecursionError, AttributeError, TypeError):
+            return {"status": "unavailable"}
+
+    def export_personal_preset_file_locally(self, ticket):
+        from core.personal_draft_file import encode_file
+        from core.personal_preset_store import PersonalPresetError, PersonalPresetStore
+        from desktop import personal_preset_file_win as files
+        from desktop.personal_preset_delete_win import trusted_directory
+
+        epoch = self._ordinary_personal_preset_epoch()
+        if epoch is None or type(ticket) is not str or len(ticket) != 32:
+            return {"status": "unavailable"}
+        try:
+            with self._exclusive():
+                with self._personal_preset_publication(epoch):
+                    current_list = getattr(self, "_personal_preset_file_snapshot", None)
+                    if current_list is None or current_list[0] != epoch or ticket not in current_list[3]:
+                        return {"status": "changed"}
+                    key, version = current_list[3].pop(ticket)
+                directory = current_list[1]
+                if trusted_directory(PersonalPresetStore().directory) != directory or not webview.windows:
+                    return {"status": "unavailable"}
+                store = PersonalPresetStore(directory)
+                encoded = encode_file(store.selected(key, version))
+
+                @contextmanager
+                def current():
+                    with self._personal_preset_publication(epoch):
+                        if self._personal_preset_file_snapshot is not current_list:
+                            raise PersonalPresetError("changed")
+                        yield
+
+                with current():
+                    pass
+                path = files.choose(webview.windows[0], exporting=True)
+                with current():
+                    pass
+                if path is None:
+                    return {"status": "cancelled"}
+                if (self._ordinary_personal_preset_epoch() != epoch or
+                        trusted_directory(PersonalPresetStore().directory) != directory):
+                    return {"status": "unavailable"}
+                # Don't even stage known-stale data; recheck again after staging.
+                store.selected(key, version)
+
+                @contextmanager
+                def publication():
+                    # Verify after the destination has been staged. Keep the
+                    # selected file pinned against write/delete until the
+                    # destination rename completes; never claim two-file atomicity.
+                    with store.hold_selected(key, version, open_source=files.open_saved_source):
+                        with current():
+                            yield
+
+                return files.write(path, encoded, publication)
+        except PersonalPresetError as error:
+            return {"status": str(error)}
+        except OperationBusy:
+            return {"status": "busy"}
+        except (OSError, RuntimeError, ValueError, RecursionError, AttributeError, TypeError):
+            return {"status": "unavailable"}
+
+    def import_personal_preset_file_locally(self):
+        from core.personal_draft_file import parse_file
+        from core.personal_preset_store import PersonalPresetError, PersonalPresetStore
+        from core.preset_draft import preview_draft
+        from desktop import personal_preset_file_win as files
+        from desktop.personal_preset_delete_win import trusted_directory
+        import json
+
+        epoch = self._ordinary_personal_preset_epoch()
+        if epoch is None:
+            return {"status": "unavailable"}
+        try:
+            with self._exclusive():
+                directory = trusted_directory(PersonalPresetStore().directory)
+                if directory is None or not webview.windows or self._visible_desktop_epoch() != epoch:
+                    return {"status": "unavailable"}
+                path = files.choose(webview.windows[0], exporting=False)
+                if self._ordinary_personal_preset_epoch() != epoch:
+                    return {"status": "unavailable"}
+                if path is None:
+                    return {"status": "cancelled"}
+                if trusted_directory(PersonalPresetStore().directory) != directory:
+                    return {"status": "unavailable"}
+                blob = files.read(path)
+                if self._visible_desktop_epoch() != epoch:
+                    return {"status": "unavailable"}
+                try:
+                    item = parse_file(blob)
+                except ValueError:
+                    return {"status": "invalid_file"}
+                observed = {}
+
+                def read_base(plan):
+                    observed.update(self.list_draft_parameters_locally(plan))
+                    return observed
+
+                checked = preview_draft(json.dumps(item["draft"]), read_base)
+                if self._visible_desktop_epoch() != epoch:
+                    return {"status": "unavailable"}
+                if observed.get("reason") == "plan_not_found":
+                    return {"status": "base_missing"}
+                if checked["status"] != "preview_only":
+                    if checked["issues"] == ["没有实际变化，不会创建副本。"]:
+                        return {"status": "unchanged"}
+                    return {"status": "parameters_unavailable"}
+                return {"status": "draft_only", "name": item["name"], "draft": item["draft"]}
+        except PersonalPresetError as error:
+            return {"status": str(error)}
+        except OperationBusy:
+            return {"status": "busy"}
+        except (OSError, RuntimeError, ValueError, RecursionError, AttributeError, TypeError, KeyError):
             return {"status": "unavailable"}
 
     def load_personal_preset_locally(self, preset_id):

@@ -116,16 +116,21 @@ function appendPersonalPresetPicker(body, loadDraft, loadPermit) {
   let generation = 0;
   let disposed = false;
   let deleting = false;
-  let interrupted = false;
+  let exporting = false;
+  let interrupted = "";
   const deletionUncertain = "暂时无法确认删除结果。请重新查看个人预设列表，不要重复删除。";
   const hidden = () => document.hidden || window.desktopVisible === false;
   const active = () => !disposed && section.isConnected && section.open && el("panel").open && !hidden();
+  const exportUncertain = "无法确认是否已导出。请先查看所选位置是否出现草案文件。";
+  const resetImport = appendDraftFileImport(section, active, loadDraft, loadPermit);
   function reset() {
     generation++;
-    interrupted ||= deleting;
-    deleting = false;
+    if (deleting) interrupted = deletionUncertain;
+    if (exporting) interrupted = exportUncertain;
+    deleting = exporting = false;
+    resetImport();
     inspect.disabled = false;
-    state.textContent = interrupted ? deletionUncertain : "";
+    state.textContent = interrupted;
     options.replaceChildren();
   }
   const resetIfHidden = () => { if (hidden()) reset(); };
@@ -138,7 +143,7 @@ function appendPersonalPresetPicker(body, loadDraft, loadPermit) {
   inspect.onclick = () => { if (active() && !inspect.disabled) readList(); };
   async function readList(notice = "") {
     if (!active()) return;
-    interrupted = false;
+    interrupted = "";
     const request = ++generation;
     const current = () => request === generation && active();
     inspect.disabled = true;
@@ -177,6 +182,7 @@ function appendPersonalPresetPicker(body, loadDraft, loadPermit) {
           const revision = ++selection;
           const stillSelected = () => current() && revision === selection && selectedRow() === row;
           deleting = inspect.disabled = select.disabled = load.disabled = remove.disabled = true;
+          if (exportFile) exportFile.disabled = true;
           state.textContent = "请在本机确认是否删除这份个人预设。";
           let response;
           try {
@@ -200,10 +206,49 @@ function appendPersonalPresetPicker(body, loadDraft, loadPermit) {
           }
         };
       }
+      let exportFile;
+      if (typeof api.export_personal_preset_file_locally === "function" && result.items.some(row => row.export_ticket)) {
+        exportFile = element("button", "导出所选草案");
+        exportFile.type = "button";
+        exportFile.disabled = true;
+        options.append(exportFile);
+        exportFile.onclick = async () => {
+          const row = selectedRow();
+          if (!current() || exportFile.disabled || !row?.export_ticket) return;
+          const revision = ++selection;
+          const stillSelected = () => current() && revision === selection && selectedRow() === row;
+          exporting = inspect.disabled = select.disabled = load.disabled = exportFile.disabled = true;
+          if (remove) remove.disabled = true;
+          state.textContent = "请在本机选择新草案文件的保存位置。";
+          const ticket = row.export_ticket;
+          row.export_ticket = null;
+          let result;
+          try {
+            result = await api.export_personal_preset_file_locally(ticket);
+          } catch {
+            // A lost response can follow a completed native export.
+          }
+          if (!stillSelected()) return;
+          exporting = inspect.disabled = select.disabled = load.disabled = false;
+          if (remove) remove.disabled = !row.delete_ticket;
+          const messages = new Map([
+            ["exported", "已导出个人草案文件。没有改动个人预设或电源计划。"],
+            ["cancelled", "已取消导出。再次导出前请重新查看个人预设列表。"],
+            ["exists", "该文件已存在，原文件未改动。请重新查看列表后选择新文件名。"],
+            ["changed", "所选预设已变化，未导出。请重新查看列表。"],
+            ["cleanup_unknown", "导出结果未确认。所选文件夹可能留有以 .ppm-draft- 开头的临时草案，请先核对，不要直接重试。"],
+            ["invalid_selection", "请选择固定本机磁盘上的 .ppm-draft.json 新文件。"],
+            ["unavailable", "无法安全写入所选本机位置，未导出。请重新查看列表。"],
+            ["busy", "已有本机操作，未导出。请重新查看列表。"],
+          ]);
+          state.textContent = messages.get(result?.status) || exportUncertain;
+        };
+      }
       select.onchange = () => {
         selection++;
         const row = selectedRow();
-        if (remove) remove.disabled = deleting || !row?.delete_ticket;
+        if (remove) remove.disabled = deleting || exporting || !row?.delete_ticket;
+        if (exportFile) exportFile.disabled = deleting || exporting || !row?.export_ticket;
         base.textContent = row ? "原基底 GUID：" + row.plan_id : "";
         load.disabled = !row;
       };
@@ -219,6 +264,7 @@ function appendPersonalPresetPicker(body, loadDraft, loadPermit) {
         const stillSelected = () => current() && revision === selection && select.value === selected;
         load.disabled = true;
         if (remove) remove.disabled = true;
+        if (exportFile) exportFile.disabled = true;
         state.textContent = "";
         try {
           const item = await api.load_personal_preset_locally(selected);
@@ -242,6 +288,7 @@ function appendPersonalPresetPicker(body, loadDraft, loadPermit) {
           if (stillSelected()) {
             load.disabled = false;
             if (remove) remove.disabled = !selectedRow()?.delete_ticket;
+            if (exportFile) exportFile.disabled = !selectedRow()?.export_ticket;
           }
         }
       };
@@ -258,6 +305,64 @@ function appendPersonalPresetPicker(body, loadDraft, loadPermit) {
     document.removeEventListener("visibilitychange", resetIfHidden);
     window.removeEventListener("ppm-desktop-visibility", resetIfHidden);
     reset();
+  };
+}
+
+function appendDraftFileImport(section, active, loadDraft, loadPermit) {
+  if (typeof api.import_personal_preset_file_locally !== "function") return () => {};
+  const entry = element("button", "从文件载入草案");
+  entry.type = "button";
+  const state = element("p");
+  state.setAttribute("role", "status");
+  section.append(element("p", "草案文件（.ppm-draft.json）不是 Windows 电源计划（.pow）。文件里的原基底必须在本机可核对。"),
+    entry, state);
+  let generation = 0;
+  entry.onclick = async () => {
+    if (!active() || entry.disabled) return;
+    const canReplace = loadPermit();
+    if (!canReplace) {
+      state.textContent = "已有未保存的输入。请先保留或清空，再从文件载入。";
+      return;
+    }
+    const request = ++generation;
+    const current = () => request === generation && active();
+    entry.disabled = true;
+    state.textContent = "请在本机选择个人草案文件。";
+    const fallback = "无法核对所选个人草案文件，未载入。";
+    try {
+      const result = await api.import_personal_preset_file_locally();
+      if (!current()) return;
+      if (!canReplace()) {
+        state.textContent = "草案编辑已变化，未载入文件。";
+        return;
+      }
+      if (result?.status === "draft_only" && result.draft) {
+        const payload = JSON.stringify(result.draft, null, 2);
+        if (payload.length <= 8192 && loadDraft(payload)) {
+          state.textContent = "文件已载入为草案，未保存或应用。下一步点击“核对并预览”。";
+          return;
+        }
+      }
+      const messages = new Map([
+        ["cancelled", "已取消打开草案文件。"],
+        ["invalid_selection", "请选择固定本机磁盘上的 .ppm-draft.json 文件。"],
+        ["invalid_file", "这不是受支持的个人草案文件，或内容过大、损坏。未载入。"],
+        ["base_missing", "这台电脑没有文件中的原电源计划，未载入。不会自动替换成其他计划。"],
+        ["parameters_unavailable", "无法核对原供电侧的参数、值域或单位，未载入。"],
+        ["unchanged", "原供电侧的设置已经相同，没有需要载入的变更。"],
+        ["busy", "已有本机操作，未载入文件。"],
+      ]);
+      state.textContent = messages.get(result?.status) || fallback;
+    } catch {
+      if (current()) state.textContent = fallback;
+    } finally {
+      if (current()) entry.disabled = false;
+    }
+  };
+  return () => {
+    generation++;
+    entry.disabled = false;
+    state.textContent = "";
   };
 }
 
