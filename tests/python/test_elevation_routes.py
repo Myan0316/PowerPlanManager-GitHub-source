@@ -252,6 +252,67 @@ class PlanApiTests(unittest.TestCase):
             save.assert_not_called()
             runtime.assert_not_called()
 
+    def test_edit_one_stopped_rule_keeps_identity_and_rejects_stale_or_hidden_save(self):
+        named = {"Processes": ["keep.exe"], "TargetPlan": es.PLAN_B}
+        self.api.save_auto_rule_draft("保留的草稿", named)
+        original_path = r"C:\Local\Private\game.exe"
+        other_path = r"C:\Render\loader.exe"
+        fields = {"Paths": [original_path, other_path], "FileNames": ["loader.exe"], "TargetPlan": es.PLAN_B,
+                  "Restore": "previous", "RestorePlan": None, "CooldownSeconds": 8, "IntervalSeconds": 4}
+        before = self.api.save_auto_rule_path_draft("原有路径草稿", fields)
+        base, selected = before["rules"]
+        desired = {**fields, "CooldownSeconds": 13}
+        file = self.api._rule_backup_source()
+        raw = file.read_bytes()
+        old_live = self.api._settings["AutoSwitch"].copy()
+        staged = file.with_name("staged-auto-rules.json")
+        staged.write_bytes(b"current staged candidate")
+        update = self.api.update_auto_rule_draft_locally
+        rule_id, revision = selected["id"], before["revision"]
+        self.assertEqual(update(rule_id, "0" * 64, "更新名称", desired), {"status": "changed"})
+        self.assertEqual(update(rule_id, revision, "更新名称", {**desired, "Paths": []}), {"status": "invalid"})
+        self.assertEqual(update(rule_id, revision, "更新名称", {
+            **desired, "Paths": [other_path], "FileNames": ["loader.exe", " GAME.EXE "],
+        }), {"status": "path_downgrade"})
+        self.assertEqual(update(rule_id, revision, base["name"], desired), {"status": "name_conflict"})
+        self.assertEqual(update(rule_id, revision, selected["name"], fields),
+                         {"status": "unchanged", "updated_id": rule_id, "revision": revision})
+        self.assertEqual(self.window.dialogs, [])
+        self.window.confirm = False
+        self.assertEqual(update(rule_id, revision, "更新名称", desired), {"status": "cancelled"})
+        self.assertNotIn(original_path, self.window.dialogs[-1][1])
+        self.assertEqual(file.read_bytes(), raw)
+        self.window.confirm = True
+        flush = os.fsync
+
+        def hide_and_show(fd):
+            flush(fd)
+            self.api._display_changed(False)
+            self.api._display_changed(True)
+
+        with patch("core.rule_book.os.fsync", side_effect=hide_and_show):
+            self.assertEqual(update(rule_id, revision, "更新名称", desired), {"status": "changed"})
+        self.assertEqual(file.read_bytes(), raw)
+        with patch.object(api_module.power_plans, "activate") as activate, \
+                patch.object(api_module.processes, "process_names") as scan, \
+                patch.object(api_module.app_settings, "save_settings") as save:
+            result = update(rule_id, revision, "更新名称", desired)
+            expected_row = {**selected, "name": "更新名称", "cooldown": 13}
+            view = self.api.list_auto_rule_drafts()
+            self.assertEqual(result, {"status": "updated", "updated_id": rule_id,
+                                      "revision": view["revision"], "draft": expected_row})
+            self.assertEqual(view["rules"], [base, expected_row])
+            result = update(base["id"], view["revision"], base["name"],
+                            {**fields, "Paths": [], "FileNames": ["new.exe"]})
+            expected_name = {**base, "matches": [{"kind":"name", "value":"new.exe"}]}
+            self.assertEqual(result["draft"], expected_name)
+            self.assertEqual(self.api.list_auto_rule_drafts()["rules"], [expected_name, expected_row])
+            self.assertEqual(self.api._settings["AutoSwitch"], old_live)
+            self.assertEqual(staged.read_bytes(), b"current staged candidate")
+            activate.assert_not_called()
+            scan.assert_not_called()
+            save.assert_not_called()
+
     def test_move_rule_priority_keeps_disabled_contents_and_rejects_stale_or_invalid_moves(self):
         game = {"Enabled": True, "Processes": ["game.exe"], "TargetPlan": es.PLAN_B,
                 "Restore": "plan", "RestorePlan": es.PLAN_C, "CooldownSeconds": 13}

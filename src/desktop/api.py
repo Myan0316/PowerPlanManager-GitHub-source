@@ -1496,21 +1496,12 @@ class PlanApi:
 
     def save_auto_rule_path_draft(self, name, draft):
         """Save exact path text as an inactive local draft, without opening any EXE."""
-        from core.rule_preview import Match
-
         epoch = self._rule_backup_visibility_epoch()
         if epoch is None:
             raise ValueError("请在可见的本机窗口另存草稿。")
-        settings = {"TargetPlan", "Restore", "RestorePlan", "CooldownSeconds", "IntervalSeconds"}
-        if type(draft) is not dict or set(draft) != settings | {"Paths", "FileNames"}:
-            raise ValueError("完整路径草稿字段无效。")
-        paths, names = draft["Paths"], draft["FileNames"]
-        if (type(paths) is not list or type(names) is not list
-                or not paths or len(paths) + len(names) > app_settings.MAX_PROCESSES):
-            raise ValueError("请至少填写一个完整路径，应用总数不得超过 64 个。")
-        matches = [{"kind": "path", "value": Match.exact(value).path} for value in paths]
-        matches.extend({"kind": "name", "value": Match.filename(value).name} for value in names)
-        candidate = app_settings.validate_autoswitch({key: draft[key] for key in settings})
+        candidate, paths, names = self._local_rule_match_fields(draft, require_path=True)
+        matches = [{"kind": "path", "value": item.path} for item in paths]
+        matches.extend({"kind": "name", "value": item.name} for item in names)
 
         @contextmanager
         def visible_publication():
@@ -1521,6 +1512,106 @@ class PlanApi:
 
         saved = self._append_auto_rule_draft(name, candidate, matches, publish_guard=visible_publication)
         return {**saved, "status": "saved", "activation_available": False}
+
+    @staticmethod
+    def _local_rule_match_fields(draft, *, require_path):
+        from core.rule_preview import Match
+
+        settings = {"TargetPlan", "Restore", "RestorePlan", "CooldownSeconds", "IntervalSeconds"}
+        if type(draft) is not dict or set(draft) != settings | {"Paths", "FileNames"}:
+            raise ValueError("规则草稿字段无效。")
+        paths, names = draft["Paths"], draft["FileNames"]
+        if (type(paths) is not list or type(names) is not list or (require_path and not paths)
+                or not 1 <= len(paths) + len(names) <= app_settings.MAX_PROCESSES):
+            raise ValueError("请填写匹配应用，合计不超过 64 个；完整路径规则须保留完整路径。")
+        return (app_settings.validate_autoswitch({key: draft[key] for key in settings}),
+                tuple(Match.exact(value) for value in paths), tuple(Match.filename(value) for value in names))
+
+    def update_auto_rule_draft_locally(self, rule_id, expected_revision, name, draft):
+        """Replace one explicitly selected stopped draft without touching staged or live rules."""
+        from dataclasses import replace
+        from hashlib import sha256
+
+        from core.rule_book import DraftRuleStore, RuleBook, draft_book_view, parse_book, to_object
+        from core.validation import resolve_guid
+
+        with self._exclusive():
+            epoch = self._rule_backup_visibility_epoch()
+            if epoch is None or self._unknown_state is not False:
+                return {"status": "blocked"}
+            if (type(expected_revision) is not str or len(expected_revision) != 64
+                    or any(char not in "0123456789abcdef" for char in expected_revision)):
+                return {"status": "changed"}
+            try:
+                rule_id = resolve_guid(rule_id)
+                store = DraftRuleStore(self._rule_backup_source())
+                raw, book = store.read()
+            except (OSError, ValueError):
+                return {"status": "changed"}
+            original = next((row for row in book.rules if row.id == rule_id), None)
+            if (raw is None or sha256(raw).hexdigest() != expected_revision or original is None
+                    or any(row.enabled for row in book.rules)):
+                return {"status": "changed"}
+            try:
+                original_paths = {item.name for item in original.matches if item.path is not None}
+                original_names = {item.name for item in original.matches if item.path is None}
+                settings, paths, filenames = self._local_rule_match_fields(draft, require_path=bool(original_paths))
+                if ({item.name for item in filenames} - original_names) & original_paths:
+                    return {"status": "path_downgrade"}
+                if (type(name) is not str or settings["IntervalSeconds"] != book.interval_seconds
+                        or not settings["TargetPlan"]
+                        or (settings["Restore"] == "plan" and not settings["RestorePlan"])):
+                    return {"status": "invalid"}
+                if any(row.id != rule_id and row.name.casefold() == name.strip().casefold() for row in book.rules):
+                    return {"status": "name_conflict"}
+                # Preserve existing interleaving when the form keeps both lists
+                # unchanged. Match modes are never translated into one another.
+                queues = {True: deque(paths), False: deque(filenames)}
+                matches = []
+                for item in original.matches:
+                    queue = queues[item.path is not None]
+                    if queue:
+                        matches.append(queue.popleft())
+                matches.extend(queues[True])
+                matches.extend(queues[False])
+                edited = replace(original, name=name, matches=tuple(matches), target=settings["TargetPlan"],
+                                 restore=settings["Restore"], restore_plan=settings["RestorePlan"],
+                                 cooldown=settings["CooldownSeconds"])
+                candidate = parse_book(to_object(RuleBook(book.interval_seconds, tuple(
+                    edited if row.id == rule_id else row for row in book.rules))))
+            except ValueError:
+                return {"status": "invalid"}
+            if self._rule_backup_visibility_epoch() != epoch or self._unknown_state is not False:
+                return {"status": "blocked"}
+            if candidate == book:
+                return {"status": "unchanged", "updated_id": rule_id, "revision": expected_revision}
+            try:
+                confirm = self._native_rule_session_confirmation(
+                    "保存对停用规则草稿的修改",
+                    f"更新「{original.name}」这份已存草稿？其顺序不变，运行中的规则、待用配置和电源计划不会更改。")
+            except (OSError, RuntimeError, ValueError):
+                return {"status": "blocked"}
+            if not confirm:
+                return {"status": "cancelled"}
+
+            @contextmanager
+            def visible_publication():
+                with self._rule_backup_visibility_guard(epoch) as visible:
+                    if not visible or self._unknown_state is not False:
+                        raise ValueError("本机窗口或操作状态已变化。")
+                    yield
+
+            if self._rule_backup_visibility_epoch() != epoch or self._unknown_state is not False:
+                return {"status": "blocked"}
+            try:
+                raw, stored = store.save(candidate, expected=raw, publish_guard=visible_publication)
+            except ValueError:
+                return {"status": "changed"}
+            except OSError:
+                return {"status": "unconfirmed"}
+            view = draft_book_view(raw, stored)
+            return {"status": "updated", "updated_id": rule_id, "revision": view["revision"],
+                    "draft": next(row for row in view["rules"] if row["id"] == rule_id)}
 
     def _append_auto_rule_draft(self, name, candidate, matches, *, publish_guard=nullcontext):
         from core.rule_book import DraftRuleStore, MAX_RULES, draft_book_view, parse_book, to_object

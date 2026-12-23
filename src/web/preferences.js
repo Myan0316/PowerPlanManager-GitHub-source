@@ -933,6 +933,12 @@ const preferences = (() => {
             item.append(element("span", " · 含完整路径，当前版本不能启用。"));
           }
           item.append(load);
+          if (pathDraft && typeof api.update_auto_rule_draft_locally === "function" &&
+              validDraftRevision(book.revision) && rule.enabled === false) {
+            const edit = button("编辑此草稿", () => pathDraft.load(rule, book, true));
+            edit.setAttribute("aria-label", "编辑此草稿 " + rule.name);
+            item.append(edit);
+          }
           if (api.move_auto_rule_draft && book.revision) {
             function move(action, label, disabled) {
               const control = button(label, () => work(async () => {
@@ -1021,6 +1027,11 @@ const preferences = (() => {
       if (typeof api.save_auto_rule_path_draft === "function") {
         pathDraft = rulePathDraftPane = appendRulePathDraft(library, api, {
           button, work, renderDrafts, markDirty: markPathDraft,
+          invalidateDraftList() {
+            sequence?.beforeDraftEdit();
+            clearDraftResults();
+            drafts.replaceChildren();
+          },
         });
       }
       if (api.preview_rule_draft_backup && api.export_rule_draft_backup) {

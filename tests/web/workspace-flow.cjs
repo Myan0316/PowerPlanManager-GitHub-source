@@ -2102,6 +2102,63 @@ function geometry(scale) {
     assert.equal(await pathInput.inputValue(),"C:\\Games\\Late\\private.exe");
     assert.equal(await seq.evaluate(()=>fixture.mark),true);
     report.checks.push("delete confirms a single stopped draft, clears uncertain results without replay, and preserves live state, other ranks and local edits");
+    const editRule = dialog.getByRole("button",{name:"编辑此草稿 渲染",exact:true});
+    assert.equal(await editRule.count(),0);
+    await seq.evaluate(() => {
+      fixture.edits = [];
+      api.update_auto_rule_draft_locally = async (id, revision, name, draft) => {
+        fixture.edits.push([id,revision,name,draft]);
+        if (fixture.editDraftReply === "lost") throw Error("private local exception");
+        if (fixture.editDraftReply === "path_downgrade") return {status:"path_downgrade"};
+        const row = fixture.ruleDrafts.find(item => item.id === id);
+        Object.assign(row,{name,matches:draft.FileNames.map(value=>({kind:"name",value}))});
+        fixture.draftRevision++;
+        return {status:"updated",updated_id:id,draft:row,revision:(await api.list_auto_rule_drafts()).revision};
+      };
+      fixture.editDraftReply = "path_downgrade";
+    });
+    await savedPaths.click();
+    await dialog.getByRole("button",{name:"编辑此草稿 仅路径匹配 副本",exact:true}).click();
+    const pathEditSave = pathEditor.getByRole("button",{name:"保存此草稿的修改",exact:true});
+    await pathEditor.getByRole("textbox",{name:"文件名匹配（每行一个）",exact:true}).fill("private.exe");
+    await pathEditSave.click();
+    await dialog.getByText(/不能新增范围更宽的文件名匹配/).waitFor();
+    assert.equal(await pathInput.inputValue(),"C:\\Games\\Other\\private.exe");
+    assert.equal(await pathEditSave.isEnabled(),true);
+    await seq.evaluate(()=>{fixture.edits=[]; fixture.editDraftReply="lost";});
+    const editBefore = await testState();
+    const editRevision = await seq.evaluate(async()=> (await api.list_auto_rule_drafts()).revision);
+    await editRule.click();
+    const editName = pathEditor.getByRole("textbox",{name:"草稿名称",exact:true});
+    const matchName = pathEditor.getByRole("textbox",{name:"文件名匹配（每行一个）",exact:true});
+    const saveEdit = pathEditor.getByRole("button",{name:"保存此草稿的修改",exact:true});
+    assert.equal(await editName.inputValue(),"渲染");
+    assert.equal(await pathInput.inputValue(),"");
+    await editName.fill("渲染新版");
+    await matchName.fill("new-render.exe");
+    await saveEdit.click();
+    await dialog.getByText(/未收到可核对的保存结果/).waitFor();
+    assert.equal(await editName.inputValue(),"渲染新版");
+    assert.equal(await saveEdit.isDisabled(),true);
+    assert.equal(await editRule.count(),0);
+    assert.equal(await seq.evaluate(()=>fixture.edits.length),1);
+    await savedPaths.click();
+    await editRule.click();
+    await editName.fill("渲染新版");
+    await matchName.fill("new-render.exe");
+    await seq.evaluate(()=>{fixture.editDraftReply="updated";});
+    await saveEdit.click();
+    await dialog.getByText(/已更新停用草稿/).waitFor();
+    const edited = editBefore.drafts.find(row=>row.name==="渲染");
+    const edits = await seq.evaluate(()=>fixture.edits);
+    assert.deepEqual(edits.at(-1),[edited.id,editRevision,"渲染新版",{
+      Paths:[],FileNames:["new-render.exe"],TargetPlan:IDs.b,Restore:"previous",
+      RestorePlan:null,CooldownSeconds:8,IntervalSeconds:4,
+    }]);
+    assert.deepEqual(await testState(),{...editBefore,drafts:editBefore.drafts.map(row=>row.id===edited.id ?
+      {...row,name:"渲染新版",matches:[{kind:"name",value:"new-render.exe"}]} : row)});
+    assert.equal(await seq.evaluate(()=>fixture.mark),false);
+    report.checks.push("edit replaces only the selected stopped draft, keeps its identity and priority, and fences unknown receipts");
     await seq.close();
 
     // The shipped bridge can truthfully be present without an admitted runtime.
