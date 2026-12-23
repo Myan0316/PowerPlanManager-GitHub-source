@@ -39,6 +39,25 @@ jobs:
         run: python -X utf8 -m unittest discover -s tests/python -p "test_draft_copy_*.py" -v
       - name: Read real Windows plan and sensor state without writes
         run: python -X utf8 tests/windows/read_query_smoke.py
+      - name: Verify native Windows CPU Set home mapping (read only)
+        if: ${{ runner.environment == 'github-hosted' && runner.os == 'Windows' && runner.arch == 'X64' }}
+        timeout-minutes: 2
+        working-directory: tests/python
+        env:
+          PPM_NATIVE_CPU_SET_MAP_READ_ONLY: '1'
+        run: |
+          $verify = @'
+          import unittest
+          from test_cpu_set_map import WindowsCpuSetMapReadOnlyTests
+
+          suite = unittest.defaultTestLoader.loadTestsFromTestCase(WindowsCpuSetMapReadOnlyTests)
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if result.testsRun != 1 or result.skipped or not result.wasSuccessful():
+              raise SystemExit("CPU Set home mapping not verified on this runner; no affinity claim")
+          print("PPM_NATIVE_CPU_SET_MAP_PASS scope=system_home_processor_snapshot", flush=True)
+          '@
+          python -B -X utf8 -c $verify
+          exit $LASTEXITCODE
   test-and-build:
     runs-on: windows-latest
     timeout-minutes: 45
