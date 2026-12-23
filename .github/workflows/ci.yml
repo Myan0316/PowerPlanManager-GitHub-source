@@ -7,6 +7,48 @@ permissions:
   contents: read
   actions: read
 jobs:
+  local-system-child-relative-read:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Observe one existing system child relative to a held root without writes
+        timeout-minutes: 2
+        shell: pwsh
+        working-directory: tests/python
+        env:
+          PPM_CI_RULE_PROFILE_CHILD_READ: '1'
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') {
+            throw 'Relative child observation requires a GitHub-hosted Windows x64 runner; not verified.'
+          }
+          $verify = @'
+          import contextlib
+          import io
+          import sys
+          import unittest
+
+          name = 'test_rule_profile_relative_child_windows.WindowsRelativeDirectoryChildTests.test_existing_system_child_and_uncreated_sibling'
+          loader = unittest.TestLoader()
+          suite = loader.loadTestsFromName(name)
+          tests = list(suite)
+          if loader.errors or len(tests) != 1 or not isinstance(tests[0], unittest.TestCase) or tests[0].id() != name:
+              raise SystemExit('The exact native relative child test could not be loaded; not verified.')
+          observed = io.StringIO()
+          with contextlib.redirect_stdout(observed):
+              result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if result.testsRun != 1 or result.skipped or result.expectedFailures or not result.wasSuccessful():
+              raise SystemExit('The native relative child observation did not pass; not verified.')
+          if observed.getvalue() != 'PPM_NATIVE_RULE_PROFILE_CHILD_PASS scope=existing_system_child sibling=not_found writes=none\n':
+              raise SystemExit('The native test did not emit the exact expected evidence; not verified.')
+          sys.stdout.write(observed.getvalue())
+          '@
+          python -B -X utf8 -c $verify
+          exit $LASTEXITCODE
   local-fixed-ntfs-root-observation:
     runs-on: windows-latest
     timeout-minutes: 5
