@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 import support
 from core import processes
-from core import process_default_cpu_sets
+from core import process_default_cpu_sets, process_hard_affinity
 from desktop.app_priority_inspector import PriorityInspector, _Windows
 
 
@@ -71,6 +71,34 @@ class AppPriorityTests(unittest.TestCase):
         self.assertEqual(self.port.observe(view, 1)["status"], "available")
         self.assertEqual(self.win.open.call_count, 2)
         self.win.close.assert_not_called()
+
+    def test_hard_mask_read_uses_only_selected_retained_handle_and_rechecks_identity(self):
+        scope, allowed = object(), Mock(return_value=True)
+        view = self.refresh(scope=scope)["view"]
+        unavailable = {"status": "unavailable", "reason": "multiple_groups"}
+        available = {"status": "available", "scope": "single_group_process_mask", "group_id": 0,
+                     "active_logical_processor_count": 2, "allowed_logical_processors": [1]}
+        with patch.object(process_hard_affinity, "observe_hard_affinity", return_value=unavailable) as read:
+            for token, index, epoch in ((view, True, scope), (view, {"pid": 2}, scope),
+                                        ("old", 0, scope), (view, 0, object())):
+                self.assertEqual(self.port.observe_hard_affinity(token, index, scope=epoch, allowed=allowed),
+                                 {"status": "unavailable"})
+            read.assert_not_called()
+            self.assertEqual(self.port.observe_hard_affinity(view, 1, scope=scope, allowed=allowed), unavailable)
+            read.assert_called_once_with(20)
+            self.assertEqual(self.port.observe(view, 1, scope=scope)["priority"], "below_normal")
+            read.return_value = available
+            self.assertEqual(self.port.observe_hard_affinity(view, 1, scope=scope), available)
+            allowed.side_effect = [True, False]
+            self.assertEqual(self.port.observe_hard_affinity(view, 1, scope=scope, allowed=allowed),
+                             {"status": "unavailable"})
+            self.win.identity.side_effect = [(2, 100), (2, 102)]
+            self.assertEqual(self.port.observe_hard_affinity(view, 1, scope=scope), {"status": "unavailable"})
+            self.assertEqual(self.port.observe_hard_affinity(view, 1, scope=scope), {"status": "unavailable"})
+            self.assertEqual([call.args for call in read.call_args_list], [(20,)] * 4)
+        self.win.close.assert_called_once_with(20)
+        self.assertEqual(self.scan.call_count, 1)
+        self.assertEqual(self.win.open.call_count, 2)
 
     def test_default_read_refuses_stale_scope_hidden_or_new_window_identity(self):
         scope = object()

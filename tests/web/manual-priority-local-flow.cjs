@@ -47,7 +47,7 @@ async function hiddenRound(browser, source) {
     await page.getByRole("navigation", {name:"专业模式导航"})
       .getByRole("button", {name:"进程工具",exact:true}).click();
     const entry = page.getByRole("button", {name:"读取应用进程信息"});
-    const dialog = page.getByRole("dialog", {name:"应用优先级"});
+    const dialog = page.getByRole("dialog", {name:"应用进程信息"});
     const ready = () => dialog.getByRole("status").getByText(/选择窗口后/).waitFor();
     const visibility = hidden => page.evaluate(([origin, value]) => {
       if (origin === "document") {
@@ -102,7 +102,7 @@ async function hiddenRound(browser, source) {
     await page.getByRole("navigation", {name:"专业模式导航"})
       .getByRole("button", {name:"进程工具",exact:true}).click();
     const entry = page.getByRole("button", {name:"读取应用进程信息"});
-    const dialog = page.getByRole("dialog", {name:"应用优先级"});
+    const dialog = page.getByRole("dialog", {name:"应用进程信息"});
     const windowSelect = dialog.getByRole("combobox");
     const lower = page.locator("#lower-app-priority-locally");
     const restore = page.locator("#restore-app-priority-locally");

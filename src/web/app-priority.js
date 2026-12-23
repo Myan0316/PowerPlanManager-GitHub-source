@@ -2,7 +2,7 @@
   const el = id => document.getElementById(id);
   const panel = el("app-priority-dialog"), menu = el("tools-menu");
   const list = el("priority-app"), status = el("app-priority-status"), read = el("read-app-priority");
-  const readSets = el("read-app-default-cpu-sets");
+  const readSets = el("read-app-default-cpu-sets"), readAffinity = el("read-app-hard-affinity");
   const reload = el("reload-priority-apps");
   const processButton = el("process-app-priority");
   const labels = new Map([["idle", "空闲"], ["below_normal", "低于正常"], ["normal", "正常"],
@@ -35,6 +35,7 @@
   }
   const priorityResult = addResult("app-priority-result", "进程优先级");
   const setsResult = addResult("app-default-cpu-sets-result", "默认 CPU Set");
+  const affinityResult = addResult("app-hard-affinity-result", "硬亲和性（允许的逻辑处理器）");
   results.append(resultTitle, listResults);
   reload.after(results);
 
@@ -92,7 +93,7 @@
     lower.disabled = !available || blockedForNow || adjustment?.applied === true;
     restore.disabled = !available || blockedForNow || adjustment?.applied !== true;
     intro.textContent = available
-      ? "读取不会修改设置。默认 CPU Set 不是硬锁，也不代表线程实际运行在哪个核心。"
+      ? readOnlyIntro + " 调整优先级是单独的操作。"
       : readOnlyIntro;
     manualHelp.textContent = available
       ? "仅调整所选窗口的进程，每次都需本机确认。离开或超时不会自动恢复。"
@@ -130,7 +131,7 @@
     if (binding.view !== view || binding.index !== index) return;
     const current = () => local() && generation === request && currentView === view && adjustment === binding;
     manualPending++;
-    list.disabled = reload.disabled = read.disabled = readSets.disabled = true;
+    list.disabled = reload.disabled = read.disabled = readSets.disabled = readAffinity.disabled = true;
     updateManual();
     manualStatus.textContent = "等待本机确认…";
     try {
@@ -171,13 +172,14 @@
 
   function clearResults() {
     results.hidden = true;
-    priorityResult.textContent = setsResult.textContent = "";
+    priorityResult.textContent = setsResult.textContent = affinityResult.textContent = "";
   }
 
   function beginResult(target) {
     if (results.hidden) {
       priorityResult.textContent = typeof bridge()?.read_app_priority === "function" ? "未读取" : "当前连接不支持";
       setsResult.textContent = typeof bridge()?.read_app_default_cpu_sets === "function" ? "未读取" : "当前连接不支持";
+      affinityResult.textContent = typeof bridge()?.read_app_hard_affinity === "function" ? "未读取" : "当前连接不支持";
       results.hidden = false;
     }
     target.textContent = "正在读取…";
@@ -188,7 +190,7 @@
     generation++;
     clearResults();
     updateManual();
-    list.disabled = read.disabled = readSets.disabled = reload.disabled = true;
+    list.disabled = read.disabled = readSets.disabled = readAffinity.disabled = reload.disabled = true;
     status.textContent = restart;
   }
 
@@ -215,7 +217,7 @@
     updateManual();
     clearResults();
     list.replaceChildren();
-    list.disabled = read.disabled = readSets.disabled = true;
+    list.disabled = read.disabled = readSets.disabled = readAffinity.disabled = true;
     reload.disabled = blocked;
     status.textContent = blocked ? restart : "";
   }
@@ -225,7 +227,7 @@
     if (blocked) return;
     if (!local() || typeof bridge()?.list_priority_apps !== "function" ||
         typeof bridge()?.prepare_priority_scan !== "function") {
-      status.textContent = "当前桌面连接不支持读取应用优先级。";
+      status.textContent = "当前桌面连接不支持读取应用进程信息。";
       return;
     }
     const request = generation;
@@ -299,6 +301,7 @@
     const missing = blocked || !currentView || list.value === "" || list.selectedOptions[0]?.disabled;
     read.disabled = missing || typeof bridge()?.read_app_priority !== "function";
     readSets.disabled = missing || typeof bridge()?.read_app_default_cpu_sets !== "function";
+    readAffinity.disabled = missing || typeof bridge()?.read_app_hard_affinity !== "function";
   }
 
   function describeSets(reply) {
@@ -316,6 +319,25 @@
     return {message:"本次读取的默认 CPU Set：" + value + "。", value};
   }
 
+  function describeAffinity(reply) {
+    if (reply?.status === "unavailable") {
+      if (reply.reason === "multiple_groups") return {
+        message:"本机有多个处理器组。当前版本不显示范围不完整的硬亲和性结果。", value:"当前不支持多处理器组",
+      };
+      if (reply.reason === "unsupported_platform") return {
+        message:"当前桌面环境不支持读取单组进程掩码。", value:"当前环境不支持",
+      };
+      return null;
+    }
+    const numbers = reply?.allowed_logical_processors, total = reply?.active_logical_processor_count;
+    if (reply?.status !== "available" || reply.scope !== "single_group_process_mask" || reply.group_id !== 0 ||
+        !Number.isInteger(total) || total < 1 || total > 64 ||
+        !Array.isArray(numbers) || !numbers.length || numbers.length > total ||
+        numbers.some((item, i) => !Number.isInteger(item) || item < 0 || item >= 64 || (i > 0 && item <= numbers[i - 1]))) return null;
+    return {message:"已读取本次进程掩码。再次点击可刷新。",
+            value:`组 0 · 逻辑处理器 ${numbers.join("、")}（允许 ${numbers.length} / ${total} 个）`};
+  }
+
   async function readSelected(method, target, loading, unavailable, describe) {
     if (blocked || !local() || !currentView || list.value === "" || list.selectedOptions[0]?.disabled ||
         typeof bridge()?.[method] !== "function") return;
@@ -326,7 +348,7 @@
     readPending = true;
     updateManual();
     beginResult(target);
-    read.disabled = readSets.disabled = true;
+    read.disabled = readSets.disabled = readAffinity.disabled = true;
     function show(outcome) {
       status.textContent = outcome?.message ?? unavailable;
       target.textContent = outcome?.value ?? "未知（未能核对）";
@@ -351,6 +373,9 @@
       ? {message:"当前进程优先级：" + labels.get(reply.priority) + "。", value:labels.get(reply.priority)} : null));
   readSets.addEventListener("click", () => readSelected("read_app_default_cpu_sets", setsResult, "正在读取默认 CPU Set…",
     "默认 CPU Set 未知。窗口可能已关闭，或 Windows 未能提供可核对的配置。请重新扫描后再试。", describeSets));
+
+  readAffinity.addEventListener("click", () => readSelected("read_app_hard_affinity", affinityResult, "正在读取硬亲和性…",
+    "硬亲和性未能核对。窗口可能已关闭、受保护或权限不足，也可能是 CPU 拓扑已变化。可重新扫描后再读。", describeAffinity));
 
   reload.addEventListener("click", refresh);
   function open(fromMenu) {

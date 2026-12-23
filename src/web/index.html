@@ -126,7 +126,7 @@
     <dialog id="tools-menu" aria-labelledby="tools-title"><h2 id="tools-title">工具</h2>
       <button data-tool="diagnostics">睡眠问题诊断</button>
       <button id="show-cpu-topology" type="button" aria-haspopup="dialog">CPU 拓扑</button>
-      <button id="show-app-priority" type="button" aria-haspopup="dialog">应用优先级</button>
+      <button id="show-app-priority" type="button" aria-haspopup="dialog">应用进程信息</button>
       <button data-tool="visibility">管理 Windows 隐藏项</button>
       <button data-tool="files">备份与恢复</button>
       <form method="dialog"><button>返回</button></form>
@@ -157,7 +157,7 @@
             <svg aria-hidden="true"><use href="#icon-monitor"/></svg><span><b>硬件监控</b><small>查看可用读数与来源</small></span><i aria-hidden="true">›</i>
           </button>
           <button type="button" class="professional-feature" data-mark="violet" data-workspace="processes"
-                  data-keywords="CPU 拓扑 逻辑处理器 应用优先级 默认 CPU Set 睡眠诊断 睡眠记录 唤醒 定时器">
+                  data-keywords="CPU 拓扑 逻辑处理器 应用优先级 默认 CPU Set 硬亲和性 睡眠诊断 睡眠记录 唤醒 定时器">
             <svg aria-hidden="true"><use href="#icon-chip"/></svg><span><b>诊断与进程工具</b><small>查看拓扑、优先级与默认 CPU Set</small></span><i aria-hidden="true">›</i>
           </button>
         </div>
@@ -228,7 +228,7 @@
     <div class="workspace-tasks">
       <div class="workspace-task"><h2>认识本机的 CPU 拓扑</h2><p>查看处理器组、物理核心、逻辑处理器及 SMT。</p>
         <button type="button" id="process-cpu-topology" aria-haspopup="dialog">查看 CPU 拓扑</button></div>
-      <div class="workspace-task"><h2>检查一个正在运行的应用</h2><p>选一个可见窗口，读取该进程的优先级或默认 CPU Set。</p>
+      <div class="workspace-task"><h2>检查一个正在运行的应用</h2><p>选一个可见窗口，查看优先级、默认 CPU Set 或 Windows 允许该进程使用的逻辑处理器。</p>
         <button type="button" id="process-app-priority" aria-haspopup="dialog">读取应用进程信息</button></div>
       <div class="workspace-task"><h2>排查睡眠问题</h2><p>先看最近何时进入睡眠和唤醒，再检查当前的睡眠条件。</p>
         <button type="button" id="open-sleep-wake-timeline" aria-haspopup="dialog">查看睡眠和唤醒记录</button>
@@ -246,13 +246,14 @@
     </div>
   </dialog>
   <dialog id="app-priority-dialog" aria-labelledby="app-priority-title">
-    <h2 id="app-priority-title" tabindex="-1" autofocus>应用优先级</h2>
-    <p>仅查看所选进程的优先级和默认 CPU Set，不修改设置。默认 CPU Set 不是硬锁，也不代表线程实际运行在哪个核心。</p>
+    <h2 id="app-priority-title" tabindex="-1" autofocus>应用进程信息</h2>
+    <p>只读所选进程，不修改设置。默认 CPU Set 不是硬锁。硬亲和性显示 Windows 允许该进程使用的逻辑处理器（仅支持单处理器组），不代表独占、物理核心编号或各线程的位置。</p>
     <label for="priority-app">可见应用窗口</label>
     <select id="priority-app" disabled style="max-inline-size: 100%"></select>
     <p id="app-priority-status" role="status"></p>
     <button id="read-app-priority" type="button" disabled>读取当前优先级</button>
     <button id="read-app-default-cpu-sets" type="button" disabled>读取默认 CPU Set</button>
+    <button id="read-app-hard-affinity" type="button" disabled>读取硬亲和性</button>
     <button id="reload-priority-apps" type="button">重新扫描窗口</button>
     <form method="dialog"><button>关闭</button></form>
   </dialog>

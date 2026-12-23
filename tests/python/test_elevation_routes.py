@@ -94,6 +94,7 @@ class PlanApiTests(unittest.TestCase):
                     self.assertEqual(self.api.list_priority_apps(unused), refused)
                     self.assertEqual(self.api.read_app_priority(view, 0), refused)
                     self.assertEqual(self.api.read_app_default_cpu_sets(view, 0), refused)
+                    self.assertEqual(self.api.read_app_hard_affinity(view, 0), refused)
                     win.open.assert_called_once()
                     win.priority.assert_called_once_with(77)
                     self.assertEqual([call.args for call in execute.call_args_list], [("appearance",)] * 4)

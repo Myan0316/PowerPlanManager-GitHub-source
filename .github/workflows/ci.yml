@@ -381,7 +381,7 @@ jobs:
         with:
           python-version: '3.11'
           architecture: x64
-      - name: Verify hard affinity and exact restore on one disposable owned child
+      - name: Verify hard affinity, product readback and exact restore on one disposable owned child
         timeout-minutes: 2
         shell: pwsh
         working-directory: tests/python
@@ -399,7 +399,7 @@ jobs:
 
           name = 'test_hard_affinity_windows.OwnedHardAffinityWindowsAcceptance.test_owned_child_hard_mask_roundtrip'
           prefix = 'PPM_NATIVE_OWNED_HARD_AFFINITY_PASS'
-          wanted = prefix + ' scope=single_group_process_mask assigned=one restored=original child=closed\n'
+          wanted = prefix + ' scope=single_group_process_mask assigned=one restored=original child=closed product_reader=query_limited\n'
           loader = unittest.TestLoader()
           loading = io.StringIO()
           errors = io.StringIO()

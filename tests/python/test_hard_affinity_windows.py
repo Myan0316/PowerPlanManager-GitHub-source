@@ -140,7 +140,34 @@ class OwnedHardAffinityWindowsAcceptance(unittest.TestCase):
                 harness._wait_for_proof(child.dwProcessId,
                                         lambda: harness._wait_on(kernel, child.hProcess, 0) == harness._WAIT_TIMEOUT,
                                         marker, nonce)
-                _roundtrip(*_ports(kernel, job, child))
+                # Duplicate only QUERY_LIMITED_INFORMATION | SYNCHRONIZE for
+                # the product reader, preserving the exact child object rather
+                # than re-opening by a possibly recycled PID. The existing CI
+                # control handle remains the only writer.
+                from core.process_hard_affinity import observe_hard_affinity
+
+                duplicate = bind(kernel, "DuplicateHandle",
+                                 [void, void, void, ctypes.POINTER(void), dword, boolean, dword], boolean)
+                caller = bind(kernel, "GetCurrentProcess", [], void)()
+                limited = void()
+                checked(duplicate(caller, child.hProcess, caller, ctypes.byref(limited), 0x101000, False, 0)
+                        and limited.value, "DuplicateHandle(query-only owned child)")
+                try:
+                    identity, read_masks, write = _ports(kernel, job, child)
+
+                    def read_both():
+                        expected = read_masks()
+                        mask, system = expected
+                        product = observe_hard_affinity(limited)
+                        if product != {"status": "available", "scope": "single_group_process_mask", "group_id": 0,
+                                       "active_logical_processor_count": system.bit_count(),
+                                       "allowed_logical_processors": [n for n in range(64) if mask & (1 << n)]}:
+                            raise AssertionError("product query-only snapshot does not match the independent owned child mask")
+                        return expected
+
+                    _roundtrip(identity, read_both, write)
+                finally:
+                    checked(close(limited), "CloseHandle(query-only child)")
             finally:
                 try:
                     if child.hProcess:
@@ -153,7 +180,7 @@ class OwnedHardAffinityWindowsAcceptance(unittest.TestCase):
                 finally:
                     if child.hThread:
                         checked(close(child.hThread), "CloseHandle(primary thread)")
-        print("PPM_NATIVE_OWNED_HARD_AFFINITY_PASS scope=single_group_process_mask assigned=one restored=original child=closed",
+        print("PPM_NATIVE_OWNED_HARD_AFFINITY_PASS scope=single_group_process_mask assigned=one restored=original child=closed product_reader=query_limited",
               flush=True)
 
 

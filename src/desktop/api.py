@@ -380,6 +380,12 @@ class PlanApi:
         result = self._priority_inspector.observe_cpu_sets(view, index, scope=epoch, allowed=allowed)
         return result if allowed() else {"status": "unavailable"}
 
+    def read_app_hard_affinity(self, view, index):
+        """Read the selected window's current process mask; no write authority."""
+        epoch, allowed = self._priority_view_gate()
+        result = self._priority_inspector.observe_hard_affinity(view, index, scope=epoch, allowed=allowed)
+        return result if allowed() else {"status": "unavailable"}
+
     def lower_app_priority_locally(self, view, index):
         epoch, allowed = self._priority_view_gate()
         return self._priority_inspector.change_manual(view, index, restore=False, scope=epoch, allowed=allowed)

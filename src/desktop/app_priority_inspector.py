@@ -305,6 +305,12 @@ class PriorityInspector:
         return self._observe(view, index, lambda _api, handle: observe_defaults(handle),
                              scope=scope, allowed=allowed)
 
+    def observe_hard_affinity(self, view, index, *, scope=None, allowed=lambda: True):
+        from core.process_hard_affinity import observe_hard_affinity
+
+        return self._observe(view, index, lambda _api, handle: observe_hard_affinity(handle),
+                             scope=scope, allowed=allowed)
+
     def _observe(self, view, index, read, *, scope=None, allowed=lambda: True):
         with self._lock:
             if self._cleanup_unknown:

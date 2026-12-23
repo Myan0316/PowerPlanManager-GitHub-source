@@ -249,8 +249,8 @@ function fixture() {
       });
       window.pywebview.api.close_priority_view = async view => { audit.closes.push(view); };
     });
-    const priorityPanel = page.getByRole("dialog", {name:"应用优先级"});
-    const priorityEntry = page.getByRole("button", {name:"应用优先级",exact:true});
+    const priorityPanel = page.getByRole("dialog", {name:"应用进程信息"});
+    const priorityEntry = page.getByRole("button", {name:"应用进程信息",exact:true});
     const priorityList = priorityPanel.getByRole("combobox");
     const priorityRead = priorityPanel.getByRole("button", {name:"读取当前优先级"});
     const setRead = priorityPanel.getByRole("button", {name:"读取默认 CPU Set"});
@@ -417,7 +417,7 @@ function fixture() {
     await direct.getByRole("button", {name:"读取应用进程信息"}).click();
     await direct.getByRole("option", {name:/测试应用/}).waitFor({state:"attached"});
     await direct.keyboard.press("Escape");
-    await direct.getByRole("dialog", {name:"应用优先级"}).waitFor({state:"hidden"});
+    await direct.getByRole("dialog", {name:"应用进程信息"}).waitFor({state:"hidden"});
     // DOM focus can return before the queued dialog close has crossed the
     // bridge. Wait for the exact native request, then allow its reply.
     await direct.waitForFunction(() => typeof fixture.releasePriorityClose === "function", null, {timeout:4000});

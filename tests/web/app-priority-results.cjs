@@ -28,6 +28,7 @@ function fixture() {
     close_priority_view: async view => { state.closes.push(view); },
     read_app_priority: reply("priority"),
     read_app_default_cpu_sets: reply("cpu-set"),
+    read_app_hard_affinity: reply("hard-mask"),
   }};
 }
 
@@ -47,13 +48,21 @@ function fixture() {
     await page.getByRole("navigation", {name:"专业模式导航"})
       .getByRole("button", {name:"进程工具",exact:true}).click();
     const entry = page.getByRole("button", {name:"读取应用进程信息"});
-    const dialog = page.getByRole("dialog", {name:"应用优先级"});
+    const dialog = page.getByRole("dialog", {name:"应用进程信息"});
     const select = dialog.getByRole("combobox");
     const priority = dialog.getByRole("button", {name:"读取当前优先级"});
     const sets = dialog.getByRole("button", {name:"读取默认 CPU Set"});
+    const affinity = dialog.getByRole("button", {name:"读取硬亲和性"});
     const results = page.locator("#app-priority-results");
     const p = results.locator("#app-priority-result");
     const s = results.locator("#app-default-cpu-sets-result");
+    const h = results.locator("#app-hard-affinity-result");
+    const hardMask = {status:"available", scope:"single_group_process_mask", group_id:0,
+      active_logical_processor_count:3, allowed_logical_processors:[0, 63]};
+    const hiddenByHost = shown => page.evaluate(visible => {
+      window.desktopVisible = visible;
+      window.dispatchEvent(new CustomEvent("ppm-desktop-visibility", {detail:visible}));
+    }, shown);
     const calls = () => page.evaluate(() => priorityResultsAudit.calls);
     const resolve = (n, result) => page.evaluate(([index, outcome]) => priorityResultsAudit.pending[index](outcome),
                                                   [n, result]);
@@ -68,6 +77,7 @@ function fixture() {
       assert.equal(await results.isHidden(), true);
       assert.equal(await p.textContent(), "");
       assert.equal(await s.textContent(), "");
+      assert.equal(await h.textContent(), "");
     }
     await open();
     await cleared();
@@ -76,6 +86,7 @@ function fixture() {
     await priority.focus();
     await page.keyboard.press("Enter");
     assert.equal(await sets.isDisabled(), true);
+    assert.equal(await affinity.isDisabled(), true);
     assert.equal(await p.textContent(), "正在读取…");
     assert.equal(await s.textContent(), "未读取");
     await resolve(0, {status:"available",priority:"normal"});
@@ -87,7 +98,7 @@ function fixture() {
     await s.getByText(/组 1 · 逻辑处理器 4/).waitFor();
     assert.equal(await p.textContent(), "正常");
     assert.match(await results.innerText(), /非实时/);
-    assert.match(await dialog.innerText(), /不是硬锁/);
+    assert.match(await dialog.innerText(), /不是硬锁.*不代表独占、物理核心编号或各线程的位置/);
     assert.equal(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth), true);
     await sets.click();
     await resolve(2, {status:"available",selection:"unselected",coordinates:[]});
@@ -124,9 +135,60 @@ function fixture() {
     await resolve(7, {status:"available",priority:"below_normal"});
     await p.getByText("低于正常", {exact:true}).waitFor();
     assert.equal(await s.textContent(), "当前连接不支持");
+    assert.equal(await h.textContent(), "未读取");
+    await affinity.click();
+    await resolve(8, hardMask);
+    await h.getByText("组 0 · 逻辑处理器 0、63（允许 2 / 3 个）", {exact:true}).waitFor();
+    assert.equal(await p.textContent(), "低于正常");
+    assert.equal(await s.textContent(), "当前连接不支持");
+    assert.equal(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+    await affinity.focus();
+    await page.keyboard.press("Enter");
+    assert.equal(await h.textContent(), "正在读取…");
+    await resolve(9, {status:"unavailable", reason:"multiple_groups"});
+    await h.getByText("当前不支持多处理器组", {exact:true}).waitFor();
+
+    await affinity.click();
+    await resolve(10, {...hardMask, allowed_logical_processors:[63, 63]});
+    await h.getByText("未知（未能核对）", {exact:true}).waitFor();
+    await affinity.click();
+    await select.selectOption("1");
+    await cleared();
+    await affinity.click();
+    await resolve(11, hardMask);
+    assert.equal(await h.textContent(), "正在读取…");
+    await resolve(12, {...hardMask, allowed_logical_processors:[17]});
+    await h.getByText("组 0 · 逻辑处理器 17（允许 1 / 3 个）", {exact:true}).waitFor();
+
+    // A fresh view stays independent of an old successful hidden receipt.
+    await affinity.click();
+    await hiddenByHost(false);
+    await dialog.waitFor({state:"hidden"});
+    await cleared();
+    await hiddenByHost(true);
+    await open();
+    await select.selectOption("0");
+    await affinity.click();
+    await resolve(13, hardMask);
+    assert.equal(await h.textContent(), "正在读取…");
+    await resolve(14, {status:"unavailable", reason:"process_unavailable"});
+    await h.getByText("未知（未能核对）", {exact:true}).waitFor();
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({state:"hidden"});
+    await page.evaluate(() => { delete window.pywebview.api.read_app_hard_affinity; });
+    await open();
+    await select.selectOption("0");
+    assert.equal(await affinity.isDisabled(), true);
+    await priority.click();
+    await resolve(15, {status:"available", priority:"normal"});
+    await p.getByText("正常", {exact:true}).waitFor();
+    assert.equal(await h.textContent(), "当前连接不支持");
+
     assert.deepEqual(await calls(), [
       ["priority","view1",0], ["cpu-set","view1",0], ["cpu-set","view1",0], ["cpu-set","view1",0],
       ["priority","view1",0], ["cpu-set","view1",1], ["priority","view2",0], ["priority","view3",0],
+      ...Array.from({length:4}, () => ["hard-mask","view3",0]),
+      ["hard-mask","view3",1], ["hard-mask","view3",1], ["hard-mask","view4",0], ["priority","view5",0],
     ]);
     assert.equal(await page.evaluate(() => priorityResultsAudit.operations.some(([action]) => action !== "appearance")), false);
     assert.deepEqual(errors, []);
