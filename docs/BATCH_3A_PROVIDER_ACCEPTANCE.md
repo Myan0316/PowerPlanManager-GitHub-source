@@ -15,3 +15,11 @@
 - [Intel 温度代码](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/master/LibreHardwareMonitorLib/Hardware/Cpu/IntelCpu.cs) 的 CPU Package 与 [AMD 温度代码](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/master/LibreHardwareMonitorLib/Hardware/Cpu/Amd17Cpu.cs) 的 Tctl/Tdie、CCD 标签各有含义。不凭字符串相似或最大温度推定测量对象。
 
 实机验收最少记录：型号、来源和版本、对象及单位、窗口和更新间隔。测试恒定读数、接口暂停但仍应答、拒绝、进程退出、重启、来源切换；同时证明没有新增后台轮询、写入或授权弹窗。未覆盖设备保留“不可用”，不基于模拟数据承诺通用兼容。
+
+## 首个封装温度候选：Intel + LibreHardwareMonitor v0.9.6
+
+- [固定版本的 Intel 温度实现](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/v0.9.6/LibreHardwareMonitorLib/Hardware/Cpu/IntelCpu.cs#L398-L413) 将封装 DTS 单独标为 `CPU Package` 温度；只在识别架构且处理器宣告支持封装 DTS 时创建。[实际读取分支](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/v0.9.6/LibreHardwareMonitorLib/Hardware/Cpu/IntelCpu.cs#L604-L618) 校验封装寄存器的读回和有效位，失败则清空。不能用同名的功耗、核心最大/平均、AMD Tctl/Tdie、CCD 或 Windows 热区来替代。
+- [v0.9.6 的 data.json 输出](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/v0.9.6/LibreHardwareMonitor/Utilities/HttpServer.cs#L784-L831) 提供 ID、类型和当前缓存的格式化读数，名称可改，但没有逐项的成功观测时间。历史时间也不是瞬时值：[传感器实现](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/v0.9.6/LibreHardwareMonitorLib/Hardware/Sensor.cs#L117-L135) 把四次读数做均值。HTTP 应答、文件时间、标签和数组下标均不能证明当前封装温度有效。
+- 可在源码环境下用 `python -m core.lhm_package_capture <已抓取JSON> --version 0.9.6 --hardware-id /intelcpu/<实机记录的编号>` 核对候选 ID（需要将 `src` 加入模块路径）；独立核对后可传 `--sensor-pin <已核对ID>`。版本须另核对，来源 JSON 本身不证明版本；退出码 0 仅指找到结构候选，结果始终是不可用，不会打印抓取到的温度、复制机器名称、联网或启动提供者。该探针未接入 GUI/MCP。
+
+**下一关：** 在任一已获准的、暴露 Intel 封装 DTS 的 Windows 实体测试机上，用已经批准且在运行的提供者。要求提供者在上述**实际封装寄存器有效的分支**生成封装专属成功序列号及源观测时间，并与同一次数值原子发布；失败发布无值及原因。另核对提供者程序版本、进程和启动标记、CPU 组、确切传感器 ID 与默认温度校准参数。对照同机空闲和载荷读数，再验证恒定值仍有新成功序列、服务还应答但单项采样失败/冻结不会沿用旧值、进程退出及重启不会重新采用旧序列。只有出现这一实际证据才进入界面和 MCP 的联调；当前未取得。这里不默认安装、加载或启动驱动/监控软件，测试机与任何额外权限需要单独批准。
