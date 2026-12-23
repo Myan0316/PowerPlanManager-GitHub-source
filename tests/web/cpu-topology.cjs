@@ -131,6 +131,20 @@ function fixture() {
     await page.evaluate(() => window.fixture.pending.shift()());
     await expectCleared();
     await expectStatus("Windows 返回的拓扑不完整或不一致，未显示结果。");
+    await behavior("deferred");
+    await reload.click();
+    await expectStatus("正在读取 CPU 拓扑…");
+    // Reopen in the same task before HTML dispatches the old close event.
+    await page.evaluate(() => {
+      window.fixture.behavior = "invalid_topology";
+      document.getElementById("cpu-topology-dialog").close();
+      document.getElementById("tools-menu").showModal();
+      document.getElementById("show-cpu-topology").click();
+    });
+    await expectStatus("Windows 返回的拓扑不完整或不一致，未显示结果。");
+    await page.evaluate(() => window.fixture.pending.shift()());
+    await expectCleared();
+    await expectStatus("Windows 返回的拓扑不完整或不一致，未显示结果。");
     for (const [mode, message] of [
       ["unsupported_process_width", "当前程序不是 64 位，无法可靠读取处理器组。"],
       ["rejected", "暂时无法读取 CPU 拓扑，请重新读取。"],
@@ -142,12 +156,12 @@ function fixture() {
       await expectCleared();
     }
     assert.doesNotMatch(await modal.innerText(), /private exception/);
-    assert.deepEqual(await calls(), [[], [], [], [], [], []]);
+    assert.deepEqual(await calls(), [[], [], [], [], [], [], [], []]);
     await page.evaluate(() => { delete window.pywebview.api.get_cpu_topology; });
     await reload.click();
     await expectStatus("当前桌面连接不支持读取 CPU 拓扑。");
     await expectCleared();
-    assert.deepEqual(await calls(), [[], [], [], [], [], []]);
+    assert.deepEqual(await calls(), [[], [], [], [], [], [], [], []]);
     assert.deepEqual(await page.evaluate(() => window.fixture.operations.map(item => item[0])), ["appearance"]);
     assert.deepEqual(errors, []);
     console.log("Read-only CPU topology UI: keyboard, narrow layout, multi-group, unknown labels, reload and stale/failure checks passed.");

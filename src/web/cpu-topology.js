@@ -73,6 +73,14 @@
     result.replaceChildren();
   }
 
+  function invalidate() {
+    request++;
+    loading = false;
+    reload.removeAttribute("aria-disabled");
+    clear();
+    status.textContent = "";
+  }
+
   async function read() {
     if (loading || !dialog.open || document.documentElement.dataset.mode !== "pro") return;
     clear();
@@ -108,6 +116,8 @@
   reload.addEventListener("click", read);
   openButton.addEventListener("click", () => {
     if (document.documentElement.dataset.mode !== "pro" || !menu.open || dialog.open) return;
+    // A queued HTML close event may not have fired before a new open.
+    invalidate();
     menu.close();
     dialog.showModal();
     title.focus();
@@ -115,11 +125,7 @@
   });
   dialog.addEventListener("close", () => {
     if (dialog.open) return;
-    request++;
-    loading = false;
-    reload.removeAttribute("aria-disabled");
-    clear();
-    status.textContent = "";
+    invalidate();
     if (document.documentElement.dataset.mode === "pro") byId("more-tools").focus();
   });
 })();
