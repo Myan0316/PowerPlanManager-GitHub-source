@@ -6,11 +6,13 @@ window.workspace = (() => {
   const active = () => planStatus === "ready" ? plans.find(plan => plan.active) : null;
   const text = error => error?.message || String(error);
   const narrow = matchMedia("(max-width: 719px)");
+  const shortDaily = matchMedia("(max-height: 520px)");
   let home = {};
   let statusSequence = 0;
   let screen = "overview";
   let changingMode = false;
   let scenario;
+  let presetSelection;
   let previewSequence = 0;
   let previewQueue = Promise.resolve();
   let visibleRefresh = false;
@@ -18,11 +20,20 @@ window.workspace = (() => {
   let checkingFocus = false;
   let monitorReturn;
 
+  function placeAssistant() {
+    const assistant = el("draft-assistant");
+    const inline = root.dataset.mode === "normal" && !shortDaily.matches;
+    const assistantSlot = el(inline ? "normal-assistant-slot" : "global-utility");
+    if (assistant.parentElement !== assistantSlot) {
+      const focused = assistant === document.activeElement;
+      assistantSlot.prepend(assistant);
+      if (focused && assistant.getClientRects().length) assistant.focus();
+    }
+  }
+
   function layout() {
     const pro = root.dataset.mode === "pro";
-    const statusBar = el("workspace-status");
-    if (pro && statusBar.nextElementSibling) statusBar.parentElement.append(statusBar);
-    if (!pro && statusBar.nextElementSibling !== el("normal-view")) el("normal-view").before(statusBar);
+    placeAssistant();
     el("normal-view").hidden = pro;
     el("workspace-nav").hidden = !pro;
     el("pro-view").hidden = !pro || screen !== "plans";
@@ -248,20 +259,28 @@ window.workspace = (() => {
     el("control-rule").hidden = !state.enabled;
     el("control-rule").disabled = working || busy || (state.paused && home.unknown);
     el("control-rule").textContent = state.paused ? "继续监测" : "暂停";
-    el("apply-preview").disabled = !scenario?.ready || busy || working || !current || !!home.unknown;
+    const canPreview = !busy && !working && !changingMode && verified && typeof api?.preview_scenario === "function";
+    el("apply-preview").disabled = !scenario?.ready || busy || working || !verified;
+    el("preview-selected").disabled = !presetSelection || !canPreview || !!scenario;
+    el("scenario-selection").hidden = !!scenario;
+    el("scenario-selected-name").textContent = presetSelection?.querySelector("strong").textContent || "尚未选择";
+    const currentScenario = verified && home.copies?.[current.id]?.preset;
+    el("scenario-selected-note").textContent = !presetSelection ? "选好场景后再预览。" :
+      currentScenario === presetSelection.dataset.preset ? "这是当前启用的场景。" : "当前只是选中，未切换。";
     for (const button of el("scenarios").children) {
       const key = button.dataset.preset;
-      const pressed = scenario?.key === key;
+      const pressed = presetSelection === button;
       const copies = Object.entries(home.copies || {}).filter(([id, info]) => info.preset === key && find(id));
       const now = verified ? copies.find(([id]) => current.id === id) : null;
       const badges = [];
       if (pressed) badges.push("已选中");
       if (now) badges.push("当前启用");
       if (now?.[1].custom || (!now && copies.some(([, v]) => v.custom))) badges.push(now ? "自定义" : "有自定义副本");
-      button.querySelector("small").textContent = badges.join(" · ");
+      const badge = button.querySelector("small");
+      badge.textContent = badge.title = badges.join(" · ");
       button.setAttribute("aria-pressed", String(pressed));
       button.dataset.current = String(!!now);
-      button.disabled = busy || working || !current || !!home.unknown || !api?.preview_scenario;
+      button.disabled = !canPreview;
     }
     el("normal-view").dataset.preview = String(!!scenario);
     el("scenario-preview").hidden = !scenario;
@@ -301,6 +320,13 @@ window.workspace = (() => {
     el("preview-impact").replaceChildren();
     renderStatus();
     if (focus) document.querySelector('[data-preset="' + key + '"]').focus();
+  }
+
+  function chooseScenario(button) {
+    if (button.disabled || changingMode || root.dataset.mode !== "normal" || presetSelection === button) return;
+    cancelPreview(false);
+    presetSelection = button;
+    renderStatus();
   }
 
   function impact(data) {
@@ -397,7 +423,7 @@ window.workspace = (() => {
     el("preview-copy").scrollTop = 0;
     el("apply-preview").textContent = "确认应用";
     renderStatus();
-    if (!button.getClientRects().length) el("cancel-preview").focus();
+    el("cancel-preview").focus();
     // Only one read can own the native operation guard. Drop superseded reads.
     previewQueue = previewQueue.then(async () => {
       if (request !== previewSequence) return;
@@ -413,7 +439,7 @@ window.workspace = (() => {
   }
 
   function applyPreview() {
-    if (!scenario?.ready || busy || working) return;
+    if (!scenario?.ready || busy || working || !active() || home.unknown || parameters.pending()) return;
     const {key, token, choice, base, button, expired} = scenario;
     if (expired) return preview(button);
     let keepPreview = false;
@@ -691,7 +717,11 @@ window.workspace = (() => {
     el("verify").onclick = refreshPlans;
     el("cancel-preview").onclick = () => cancelPreview();
     el("apply-preview").onclick = applyPreview;
-    for (const button of el("scenarios").children) button.onclick = () => preview(button);
+    el("preview-selected").onclick = () => {
+      if (presetSelection && !changingMode && !el("preview-selected").disabled &&
+          root.dataset.mode === "normal") preview(presetSelection);
+    };
+    for (const button of el("scenarios").children) button.onclick = () => chooseScenario(button);
     el("browse-plans").onclick = () => {
       el("pro-view").dataset.pane = "plans";
       layout();
@@ -714,6 +744,7 @@ window.workspace = (() => {
       else if (screen === "plans" && el("pro-view").dataset.pane === "plans") showDetail();
     });
     narrow.addEventListener("change", () => { layout(); renderStatus(); });
+    shortDaily.addEventListener("change", placeAssistant);
     window.addEventListener("focus", checkOnReturn);
   }
 

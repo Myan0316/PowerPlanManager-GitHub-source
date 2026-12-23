@@ -398,6 +398,7 @@ function fixture() {
     assert.deepEqual(await direct.evaluate(() => fixture.calls), [[]]);
     await direct.evaluate(() => {
       fixture.priority = [];
+      fixture.priorityCloseRequests = [];
       window.pywebview.api.prepare_priority_scan = async () => {
         fixture.priority.push("prepare");
         return {status:"ready",ticket:"direct-ticket"};
@@ -406,13 +407,27 @@ function fixture() {
         fixture.priority.push(ticket);
         return {status:"ready",view:"direct-view",choices:[{index:0, name:"app.exe", title:"测试应用", readable:true}]};
       };
-      window.pywebview.api.close_priority_view = async view => {fixture.priority.push(view);};
+      window.pywebview.api.close_priority_view = async view => {
+        fixture.priorityCloseRequests.push(view);
+        await new Promise(resolve => { fixture.releasePriorityClose = resolve; });
+        fixture.priority.push(view);
+        return {status:"closed"};
+      };
     });
     await direct.getByRole("button", {name:"读取应用进程信息"}).click();
     await direct.getByRole("option", {name:/测试应用/}).waitFor({state:"attached"});
     await direct.keyboard.press("Escape");
+    await direct.getByRole("dialog", {name:"应用优先级"}).waitFor({state:"hidden"});
+    // DOM focus can return before the queued dialog close has crossed the
+    // bridge. Wait for the exact native request, then allow its reply.
+    await direct.waitForFunction(() => typeof fixture.releasePriorityClose === "function", null, {timeout:4000});
+    assert.deepEqual(await direct.evaluate(() => fixture.priorityCloseRequests), ["direct-view"]);
+    assert.deepEqual(await direct.evaluate(() => fixture.priority), ["prepare","direct-ticket"]);
+    await direct.evaluate(() => fixture.releasePriorityClose());
+    await direct.waitForFunction(() => fixture.priority.includes("direct-view"), null, {timeout:4000});
     await direct.waitForFunction(() => document.activeElement.id === "process-app-priority");
     assert.deepEqual(await direct.evaluate(() => fixture.priority), ["prepare","direct-ticket","direct-view"]);
+    assert.deepEqual(await direct.evaluate(() => fixture.priorityCloseRequests), ["direct-view"]);
     assert.deepEqual(await direct.evaluate(() => fixture.operations.map(item => item[0])), ["appearance"]);
     await direct.close();
     console.log("Read-only CPU topology UI: keyboard, narrow layout, multi-group, unknown labels, reload and stale/failure checks passed.");

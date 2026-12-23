@@ -353,7 +353,7 @@ function inspectFrame() {
     panel.querySelectorAll(".section button, #search, #save-all, #save-setting, #visibility, #refresh-settings, .sticky-actions button, .step-nav button, #vis-detail button, .pager button").forEach(check);
     if (panel.scrollWidth > panel.clientWidth + 1 || panel.scrollHeight > panel.clientHeight + 1) issues.push("dialog overflow");
   } else {
-    document.querySelectorAll("header button,#current button,#automation button,#verify,#scenarios button,#scenario-preview button,article button:not(#management button),#back-to-plan,.tools button").forEach(check);
+    document.querySelectorAll("header button,#current button,#automation button,#verify,#scenarios button,#scenario-selection button,#scenario-preview button,article button:not(#management button),#back-to-plan,.tools button").forEach(check);
     for (const node of document.querySelectorAll("#current,#automation,#normal-view,#pro-view,article,#scenarios,.plan-actions,.mode-switch,.utility,#scenario-preview")) {
       const allowedVertical = node.matches("#scenarios, #pro-view article") && canScroll(node);
       if (shown(node) && ((!allowedVertical && node.scrollHeight > node.clientHeight + 1) ||
@@ -446,15 +446,25 @@ function geometry(scale) {
     const card = name => '[data-preset="' + name + '"]';
     const preview = async name => {
       await click(card(name));
-      await p.waitForFunction(() => !document.querySelector("#preview-impact").textContent.includes("正在核对"));
+      await click("#preview-selected");
+      await p.waitForFunction(() => !document.querySelector("#scenario-preview").hidden &&
+        !document.querySelector("#preview-impact").textContent.includes("正在核对"));
     };
     const checkFrame = async name => assert.deepEqual(await p.evaluate(inspectFrame),[],name);
     assert.equal(await read("samples"),0);
     assert.equal(await p.locator("#workspace-status").evaluate(node =>
-      node.getBoundingClientRect().bottom <= document.getElementById("normal-view").getBoundingClientRect().top),true);
+      node.getBoundingClientRect().top >= document.getElementById("normal-view").getBoundingClientRect().bottom),true);
     assert.equal(await p.locator("#scenarios [data-preset]").count(),4);
     assert.match(await p.locator("#rule-summary").textContent(),/自动切换已关闭/);
     assert.equal(await p.locator("#current").getAttribute("data-verified"),"true");
+    assert.equal(await p.locator("#preview-selected").isDisabled(),true);
+    await p.locator(card("quiet")).focus();
+    await p.keyboard.press("Enter");
+    assert.equal(await p.locator(card("quiet")).getAttribute("aria-pressed"),"true");
+    assert.equal(await p.locator("#scenario-preview").isHidden(),true);
+    assert.match(await p.locator("#scenario-selection-status").textContent(),/当前只是选中，未切换/);
+    assert.deepEqual(await read("reads"),[]);
+    assert.equal(await read("samples"),0);
     const activeColor = () => p.locator("#current .status-title").evaluate(node => getComputedStyle(node).color);
     const verifiedColor = await activeColor();
     await p.evaluate(async () => {
@@ -479,12 +489,14 @@ function geometry(scale) {
     assert.equal(await p.locator("#current .status-title").textContent(),"待核对");
     assert.equal(await p.locator("#active-plan").textContent(),"当前计划未确认");
     assert.doesNotMatch(await p.locator("#live-plan").getAttribute("aria-label"),/当前启用|日常办公/);
+    assert.equal(await p.locator("#preview-selected").isDisabled(),true);
     await p.evaluate(() => fixture.releaseHome());
     await idle();
     assert.equal(await p.locator("#current").getAttribute("data-verified"),"true");
     assert.equal(await activeColor(),verifiedColor);
     assert.match(await p.locator("#live-plan").getAttribute("aria-label"),/当前启用.*日常办公/);
     assert.deepEqual(await read("writes"),[]);
+    assert.equal(await p.locator("#preview-selected").isDisabled(),false);
     report.checks.push("cached active plan stays unverified in text, color and ARIA until home readback resolves");
     await shot("home-normal");
     await openAppearance();
@@ -525,22 +537,28 @@ function geometry(scale) {
       assert.deepEqual(await read("reads"), reducedMotion === "reduce" ? ["quiet","overnight","quiet"] : []);
       await p.evaluate(() => {fixture.previewDelay = 100;});
       await click(card("quiet"));
+      await click("#preview-selected");
       await p.evaluate(() => {
         document.querySelector("[data-preset=performance]").click();
         document.querySelector("[data-preset=overnight]").click();
       });
+      assert.equal(await p.locator("#scenario-preview").isHidden(),true);
+      await click("#preview-selected");
       await p.waitForFunction(() => document.querySelector("#apply-preview").disabled === false);
       assert.equal(await p.locator("#preview-title").textContent(),"夜间挂机");
       await p.keyboard.press("Escape");
       assert.equal(await p.evaluate(()=>document.activeElement.dataset.preset),"overnight");
       await p.locator(card("quiet")).focus();
       await p.keyboard.press("Enter");
+      assert.equal(await p.locator("#scenario-preview").isHidden(),true);
+      await p.locator("#preview-selected").focus();
+      await p.keyboard.press("Enter");
       await p.waitForFunction(() => !document.querySelector("#apply-preview").disabled);
       await p.keyboard.press("Escape");
       assert.equal(await p.evaluate(()=>document.activeElement.dataset.preset),"quiet");
       assert.deepEqual(await read("writes"),[]);
     }
-    report.checks.push("press and drag out, superseded previews, keyboard cancellation, focus return, reduced motion");
+    report.checks.push("selection does not read or switch, explicit keyboard preview, superseded previews, cancel/focus return, reduced motion");
     await p.evaluate(() => {fixture.previewDelay = 0;});
     await preview("battery");
     assert.match(await p.locator("#preview-impact").textContent(),/未检测到电池/);
@@ -1187,7 +1205,10 @@ function geometry(scale) {
         await page.setViewportSize({width:size.width,height:size.height});
         await page.evaluate(()=>{ workspace.mode("normal"); el("message").textContent=""; });
         await inspect("normal",size);
-        await page.evaluate(()=>document.querySelector("[data-preset=quiet]").click());
+        await page.evaluate(()=>{
+          document.querySelector("[data-preset=quiet]").click();
+          document.querySelector("#preview-selected").click();
+        });
         await page.waitForFunction(()=>!document.querySelector("#apply-preview").disabled);
         await inspect("preview",size);
         await page.evaluate(()=>workspace.mode("pro"));

@@ -82,7 +82,7 @@ def launch(directory, second):
           const visible = n => n && n.getClientRects().length;
           const errors = [];
           for (const item of document.querySelectorAll(
-            'header button, #current button, #automation button, [data-preset], .plan-actions button, .tools button')) {
+            'header button, #current button, #automation button, [data-preset], #preview-selected, #apply-preview, .plan-actions button, .tools button')) {
             if (!visible(item)) continue;
             const r=item.getBoundingClientRect();
             if (r.left < -1 || r.top < 0 || r.right > innerWidth+1 || r.bottom > innerHeight+1 ||
@@ -126,7 +126,8 @@ def launch(directory, second):
                 report["focusRefreshAndPreset"] = True
                 for key in ("quiet", "performance", "overnight", "battery"):
                     js(f"document.querySelector('[data-preset={key}]').click()")
-                    wait("!el('preview-impact').textContent.includes('正在核对')")
+                    js("el('preview-selected').click()")
+                    wait("!el('scenario-preview').hidden && !el('preview-impact').textContent.includes('正在核对')")
                     report["previews"][key] = js("""({
                       available: !el("apply-preview").disabled, options: !!el("scenario-choice"),
                       supported: !el("preview-impact").textContent.includes("无法预览"),

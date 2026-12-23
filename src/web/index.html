@@ -9,14 +9,15 @@
 <link rel="stylesheet" href="preferences.css">
 <link rel="stylesheet" href="cpu-topology.css">
 <link rel="stylesheet" href="navigation.css">
+<link rel="stylesheet" href="normal-design.css">
 <script>window.performance?.mark?.("frame-start")</script>
 <header>
-  <strong>电源计划管理器<span id="source"></span></strong>
+  <strong><svg class="app-brand-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="m13 2-9 12h7l-1 8 10-12h-7z"/></svg>电源计划管理器<span id="source"></span></strong>
   <div class="mode-switch" role="group" aria-label="工作模式">
     <button id="mode-normal" aria-pressed="true">普通模式</button>
     <button id="mode-pro" aria-pressed="false">专业模式</button>
   </div>
-  <div class="utility"><button id="draft-assistant" data-tool="draft-assistant" aria-haspopup="dialog" hidden>辅助定制</button><button id="settings-button" data-tool="settings" aria-haspopup="dialog">设置</button></div>
+  <div class="utility" id="global-utility"><button id="draft-assistant" data-tool="draft-assistant" aria-haspopup="dialog" hidden>辅助定制</button><button id="settings-button" data-tool="settings" aria-haspopup="dialog"><svg class="settings-mark" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2m10-10 2-2"/></svg>设置</button></div>
 </header>
 <main>
   <div class="feedback">
@@ -32,29 +33,41 @@
     <button type="button" data-workspace="processes" aria-controls="pro-processes">进程工具</button>
     <button type="button" data-task-tool="settings" aria-label="打开设置中心" aria-haspopup="dialog">设置</button>
   </nav>
-  <section id="normal-view" aria-label="场景预设">
-    <div class="scenario-heading"><h2>选择使用场景</h2><span>先预览，确认后应用</span></div>
+  <section id="normal-view" aria-labelledby="scenario-title">
+    <div class="scenario-heading">
+      <span class="scenario-eyebrow">常用场景</span>
+      <h1 id="scenario-title">选择一个使用场景</h1>
+      <p>切换前可以先看改动，原计划不会在预览时改变。</p>
+    </div>
     <div id="scenarios">
       <button data-preset="quiet" aria-pressed="false">
-        <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M8 15h17a5 5 0 1 0-5-5M5 24h31a6 6 0 1 0-6-6M10 33h15a5 5 0 1 1-5 5"/></svg>
-        <span><strong>清凉静音</strong><span>日常办公，优先降低风扇噪声</span></span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 18c-4-8 2-13 12-14 0 10-4 16-11 14m-2 2 8-8"/></svg>
+        <span><strong>清凉静音</strong><span>轻办公，优先降低风扇噪声</span></span>
         <small></small>
       </button>
       <button data-preset="performance" aria-pressed="false">
-        <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M28 5 10 27h12l-2 16 18-23H26z" fill="currentColor"/></svg>
-        <span><strong>高性能</strong><span>插电运行游戏或编译任务</span></span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m13 2-9 12h7l-1 8 10-12h-7z"/></svg>
+        <span><strong>高性能</strong><span>插电游戏、编译或渲染</span></span>
         <small></small>
       </button>
       <button data-preset="overnight" aria-pressed="false">
-        <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M39 30A17 17 0 0 1 18 8a17 17 0 1 0 21 22z"/><path d="m33 6 2 6 6 2-6 2-2 6-2-6-6-2 6-2z" fill="currentColor" stroke="none"/></svg>
-        <span><strong>夜间挂机</strong><span>插电下载，熄屏后保持唤醒</span></span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 15A8.5 8.5 0 0 1 10 4a8.7 8.7 0 1 0 10 11Z"/></svg>
+        <span><strong>夜间挂机</strong><span>插电熄屏后保持任务运行</span></span>
         <small></small>
       </button>
       <button data-preset="battery" aria-pressed="false">
-        <svg viewBox="0 0 48 48" aria-hidden="true"><rect x="5" y="13" width="34" height="22" rx="5"/><path d="M44 21v6"/><rect x="10" y="18" width="19" height="12" rx="2" stroke="none" fill="currentColor"/></svg>
-        <span><strong>离电长续航</strong><span>移动办公，更早熄屏与睡眠</span></span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="17" height="10" rx="1"/><path d="M22 10v4M6 10v4m4-4v4m4-4v4"/></svg>
+        <span><strong>离电长续航</strong><span>移动办公，优先续航</span></span>
         <small></small>
       </button>
+    </div>
+    <div id="scenario-selection">
+      <div id="scenario-selection-status" role="status">
+        <b id="scenario-selected-name">尚未选择</b>
+        <span id="scenario-selected-note">选好场景后再预览。</span>
+      </div>
+      <button id="preview-selected" type="button" class="primary" disabled>预览所选方案</button>
+      <div id="normal-assistant-slot"></div>
     </div>
     <section id="scenario-preview" aria-labelledby="preview-title" hidden>
       <div id="preview-copy" tabindex="0">
@@ -217,6 +230,7 @@
       <span id="reason"></span>
     </button>
     <button id="refresh" title="刷新计划和参数">刷新</button>
+    <span id="current-supply">供电未读取</span>
     <button id="restore-plan" hidden></button>
     <button id="return-drafts" hidden></button>
   </section>
