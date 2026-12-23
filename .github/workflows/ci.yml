@@ -7,6 +7,48 @@ permissions:
   contents: read
   actions: read
 jobs:
+  local-fixed-ntfs-root-observation:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Observe the existing fixed NTFS system volume root without writes
+        timeout-minutes: 2
+        shell: pwsh
+        working-directory: tests/python
+        env:
+          PPM_CI_RULE_PROFILE_ROOT_READ: '1'
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') {
+            throw 'Volume root observation requires a GitHub-hosted Windows x64 runner; not verified.'
+          }
+          $verify = @'
+          import contextlib
+          import io
+          import sys
+          import unittest
+
+          name = 'test_rule_profile_volume_root_windows.WindowsLocalVolumeRootTests.test_existing_local_fixed_ntfs_root_identity'
+          loader = unittest.TestLoader()
+          suite = loader.loadTestsFromName(name)
+          tests = list(suite)
+          if loader.errors or len(tests) != 1 or not isinstance(tests[0], unittest.TestCase) or tests[0].id() != name:
+              raise SystemExit('The exact native volume root test could not be loaded; not verified.')
+          observed = io.StringIO()
+          with contextlib.redirect_stdout(observed):
+              result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if result.testsRun != 1 or result.skipped or result.expectedFailures or not result.wasSuccessful():
+              raise SystemExit('The native volume root observation did not pass; not verified.')
+          if observed.getvalue().splitlines() != ['PPM_NATIVE_RULE_PROFILE_ROOT_PASS scope=existing_fixed_ntfs_root writes=none']:
+              raise SystemExit('The native test did not emit the exact expected evidence; not verified.')
+          sys.stdout.write(observed.getvalue())
+          '@
+          python -B -X utf8 -c $verify
+          exit $LASTEXITCODE
   owned-cpu-set-default-acceptance:
     runs-on: windows-latest
     timeout-minutes: 5
