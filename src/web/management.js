@@ -1,5 +1,6 @@
 // Dialogs keep the target plan fixed while an operation is in progress.
 let working = false;
+let discardDraftPanel;
 const modeQuery = matchMedia("(prefers-color-scheme: dark)");
 const accents = {System: ["系统强调色", "AccentColor"], Ocean: ["海洋蓝", "#2563eb"],
   Forest: ["森林绿", "#16805d"], Iris: ["鸢尾紫", "#7953bf"], Amber: ["暖琥珀", "#aa630e"],
@@ -98,6 +99,8 @@ async function runAction(action) {
 }
 
 function openPanel(title, template) {
+  discardDraftPanel?.();
+  discardDraftPanel = undefined;
   el("panel-title").textContent = title;
   const body = el("panel-body");
   body.replaceChildren();
@@ -110,10 +113,16 @@ function openPanel(title, template) {
 }
 function installCloseHandlers() {
   const panel = document.getElementById("panel");
-  const preventBusy = e => { if (working) e.preventDefault(); };
+  const preventBusy = e => {
+    if (working) e.preventDefault();
+    else discardDraftPanel?.();
+  };
   panel.addEventListener("cancel", preventBusy);
   panel.querySelector("form").onsubmit = preventBusy;
-  panel.addEventListener("close", () => { if (window.workspace) syncMonitor(); });
+  panel.addEventListener("close", () => {
+    if (!panel.open) discardDraftPanel?.();
+    if (window.workspace) syncMonitor();
+  });
   // Keep a WebView reload from bypassing the per-plan native exit prompt.
   window.addEventListener("keydown", e => {
     if ((e.key === "F5" || e.ctrlKey && e.key.toLowerCase() === "r") &&
@@ -452,28 +461,67 @@ function draftAdjustPanel(plan) {
   const mode = element("div", "", "actions");
   const content = element("section");
   body.append(mode, content);
+  discardDraftPanel = () => content.replaceChildren();
   if (!api.list_draft_parameters_locally) return pastedDraftPanel(plan, content, beginCopyAction);
   const local = element("button", "在本机填写");
   const paste = element("button", "粘贴助手草案");
   for (const button of [local, paste]) button.type = "button";
   mode.append(local, paste);
   function choose(view) {
+    if (working || !content.isConnected || !el("panel").open) return;
     local.setAttribute("aria-pressed", String(view === "local"));
     paste.setAttribute("aria-pressed", String(view === "paste"));
-    content.replaceChildren();
+    const revision = element("section");
+    content.replaceChildren(revision);
     el("panel-message").textContent = "";
-    if (view === "paste") return pastedDraftPanel(plan, content, beginCopyAction);
-    return runAction(() => guidedDraftPanel(plan, content, beginCopyAction));
+    if (view === "paste") return pastedDraftPanel(plan, revision, beginCopyAction);
+    return guidedDraftPanel(plan, revision, beginCopyAction);
   }
   local.onclick = () => choose("local");
   paste.onclick = () => choose("paste");
   return choose("local");
 }
 
+function draftPreviewFlow(output) {
+  let generation = 0;
+  const reset = () => {
+    generation++;
+    output.replaceChildren();
+  };
+  async function request(submitted, stillMatching, render) {
+    if (working || !output.isConnected || !el("panel").open) return;
+    reset();
+    const revision = generation;
+    const current = () => revision === generation && output.isConnected && el("panel").open && stillMatching();
+    output.append(element("p", "正在核对草案…"));
+    try {
+      const result = await api.preview_pasted_draft(submitted);
+      if (!current()) return;
+      output.replaceChildren();
+      render(result, current);
+    } catch {
+      if (current()) output.replaceChildren(element("p", "无法核对草案。请检查 JSON 和基底后重试。"));
+    }
+  }
+  return {reset, request};
+}
+
+function appendReviewedDraft(output, submitted, checked, beginCopyAction) {
+  if (typeof appendPersonalDraftPreview === "function") appendPersonalDraftPreview(output, submitted, checked);
+  appendCopyPreflight(output, submitted, beginCopyAction);
+}
+
 async function guidedDraftPanel(plan, content, beginCopyAction) {
   content.append(element("p", "基底：" + plan.name + "。每次可预览一个参数，不需要外部助手。"));
-  const result = await api.list_draft_parameters_locally(plan.id);
-  if (!content.isConnected || !el("panel").open) return "";
+  const current = () => content.isConnected && el("panel").open;
+  let result;
+  try {
+    result = await api.list_draft_parameters_locally(plan.id);
+  } catch {
+    if (current()) content.append(element("p", "暂时无法读取本机参数，请切换回来重试。"));
+    return;
+  }
+  if (!current()) return;
   const rows = result?.plan_id === plan.id && ["available", "partial"].includes(result.status) ?
     result.settings.filter(row => row.value_status === "available" && row.allowed_values) : [];
   if (!rows.length) {
@@ -486,30 +534,36 @@ async function guidedDraftPanel(plan, content, beginCopyAction) {
   const targetArea = element("section");
   const output = element("section", "", "draft-assistant-result");
   output.setAttribute("aria-live", "polite");
+  const flow = draftPreviewFlow(output);
   let target, shownRow;
-  const preview = actionButton("核对并预览", async () => {
-    if (!shownRow || !side.value || !target || !validValue(target)) return "";
-    output.replaceChildren();
-    const proposal = {schema_version: 1, plan_id: plan.id, supply: side.value, changes: [{
-      group_id: shownRow.group_id, setting_id: shownRow.setting_id, value: Number(target.value), unit: shownRow.unit
-    }]};
-    const checked = await api.preview_pasted_draft(JSON.stringify(proposal));
-    const list = describeDraftResult(output, checked);
-    const domain = shownRow.allowed_values;
-    for (const row of checked.changes) {
-      const label = value => domain.kind === "enum" ?
-        (domain.choices.find(choice => choice.value === value)?.label ?? value) : value;
-      list.append(element("li", row.name + "：" + label(row.before) + " → " + label(row.after) + (row.unit || "")));
-    }
-    for (const issue of checked.issues) list.append(element("li", issue));
-    if (checked.status === "preview_only") appendCopyPreflight(output, JSON.stringify(proposal), beginCopyAction);
-    return "没有创建或启用电源计划。";
-  });
+  const preview = element("button", "核对并预览");
+  preview.type = "button";
+  preview.onclick = () => {
+    if (!shownRow || !side.value || !target || !validValue(target)) return;
+    const row = shownRow, supply = side.value, control = target, value = control.value;
+    const submitted = JSON.stringify({schema_version: 1, plan_id: plan.id, supply, changes: [{
+      group_id: row.group_id, setting_id: row.setting_id, value: Number(value), unit: row.unit
+    }]});
+    return flow.request(submitted,
+      () => shownRow === row && side.value === supply && target === control && control.value === value,
+      checked => {
+        const list = describeDraftResult(output, checked);
+        const domain = row.allowed_values;
+        const label = value => domain.kind === "enum" ?
+          (domain.choices.find(choice => choice.value === value)?.label ?? value) : value;
+        for (const change of checked.changes) {
+          list.append(element("li", change.name + "：" + label(change.before) + " → " + label(change.after) +
+            (change.unit || "")));
+        }
+        for (const issue of checked.issues) list.append(element("li", issue));
+        if (checked.status === "preview_only") appendReviewedDraft(output, submitted, checked, beginCopyAction);
+      });
+  };
   function validValue(control) {
     return /^[0-9]{1,10}$/.test(control.value) && Number(control.value) <= 4294967295 && control.checkValidity();
   }
   function refresh() {
-    output.replaceChildren();
+    flow.reset();
     preview.disabled = !side.value || !target || !validValue(target);
   }
   function sync() {
@@ -544,7 +598,7 @@ async function guidedDraftPanel(plan, content, beginCopyAction) {
 }
 
 function pastedDraftPanel(plan, body, beginCopyAction) {
-  body.append(element("p", "粘贴外部助手生成的 JSON 草案。本机会重新核对基底和参数。"));
+  body.append(element("p", "粘贴助手生成或先前保留的 JSON 草案。本机会重新核对基底和参数。"));
   const example = element("details");
   const snippet = element("pre", JSON.stringify({schema_version: 1, plan_id: plan.id, supply: "ac", changes: [{
     group_id: "54533251-82be-4824-96c1-47b60b740d00", setting_id: "bc5038f7-23e0-4960-96da-33abaf5935ec",
@@ -558,45 +612,45 @@ function pastedDraftPanel(plan, body, beginCopyAction) {
   input.placeholder = "粘贴以 { 开头的 JSON 对象";
   const output = element("section", "", "draft-assistant-result");
   output.setAttribute("aria-live", "polite");
-  const refreshPreview = async () => {
-    output.replaceChildren();
+  const flow = draftPreviewFlow(output);
+  const refreshPreview = () => {
     const submitted = input.value;
-    const result = await api.preview_pasted_draft(submitted);
-    if (input.value !== submitted) return "";
-    const list = describeDraftResult(output, result);
-    for (const row of result.changes) {
-      const item = element("li", row.name + "：" + row.before + " → " + row.after + (row.unit || ""));
-      if (result.status === "preview_only" && Number.isInteger(row.input_index)) {
-        const remove = actionButton("移除：" + row.name, async () => {
-          if (input.value !== submitted) return "";
-          const revision = JSON.parse(submitted);
-          if (row.input_index < 0 || row.input_index >= revision.changes.length) return "";
-          revision.changes.splice(row.input_index, 1);
-          input.value = revision.changes.length ? JSON.stringify(revision) : "";
-          input.oninput();
-          try {
-            if (revision.changes.length) return await refreshPreview();
+    if (!submitted.trim() || submitted.length > 8192) return;
+    return flow.request(submitted, () => input.value === submitted, (result, current) => {
+      const list = describeDraftResult(output, result);
+      for (const row of result.changes) {
+        const item = element("li", row.name + "：" + row.before + " → " + row.after + (row.unit || ""));
+        if (result.status === "preview_only" && Number.isInteger(row.input_index)) {
+          const remove = element("button", "移除：" + row.name);
+          remove.type = "button";
+          remove.onclick = () => {
+            if (working || !current()) return;
+            const revision = JSON.parse(submitted);
+            if (row.input_index < 0 || row.input_index >= revision.changes.length) return;
+            revision.changes.splice(row.input_index, 1);
+            input.value = revision.changes.length ? JSON.stringify(revision) : "";
+            input.oninput();
+            input.focus();
+            if (revision.changes.length) return refreshPreview();
             output.append(element("p", "已移除最后一项。没有创建或启用电源计划。"));
-            return "";
-          } finally {
-            requestAnimationFrame(() => { if (input.isConnected) input.focus(); });
-          }
-        });
-        item.append(" ", remove);
+          };
+          item.append(" ", remove);
+        }
+        list.append(item);
       }
-      list.append(item);
-    }
-    for (const row of result.skipped || []) {
-      if (row.reason === "unchanged") list.append(element("li", row.name + "：与当前值相同，不修改。"));
-    }
-    for (const issue of result.issues) list.append(element("li", issue));
-    if (result.status === "preview_only") appendCopyPreflight(output, submitted, beginCopyAction);
-    return "没有创建或启用电源计划。";
+      for (const row of result.skipped || []) {
+        if (row.reason === "unchanged") list.append(element("li", row.name + "：与当前值相同，不修改。"));
+      }
+      for (const issue of result.issues) list.append(element("li", issue));
+      if (result.status === "preview_only") appendReviewedDraft(output, submitted, result, beginCopyAction);
+    });
   };
-  const preview = actionButton("核对并预览", refreshPreview);
+  const preview = element("button", "核对并预览");
+  preview.type = "button";
+  preview.onclick = refreshPreview;
   preview.disabled = true;
   input.oninput = () => {
-    output.replaceChildren();
+    flow.reset();
     const oversized = input.value.length > 8192;
     preview.disabled = oversized || !input.value.trim();
     if (oversized) output.append(element("p", "草案超过 8192 字符。没有截断或送去核对。"));
