@@ -19,6 +19,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import support  # noqa: F401
+from desktop import rule_profile_win_localappdata as appdata
 from desktop import rule_profile_win_system_path as path, rule_profile_win_token as token
 from desktop.rule_profile_binding import DirectoryIdentity
 from desktop.rule_profile_win_directory import DirectoryRead, DirectoryReadStatus
@@ -30,13 +31,21 @@ _U32, _HANDLE, _UTF16 = C.c_uint32, C.c_void_p, C.c_uint16
 _WORKER = "--ppm-hosted-existing-directory-fixture-worker"
 _NONCE = re.compile(r"ppm-system-path-[a-f0-9]{32}")
 _FLAG = "PPM_CI_RULE_SYSTEM_EXISTING_FIXTURE"
+_LOCATION = "PPM_CI_RULE_SYSTEM_EXISTING_FIXTURE_LOCATION"
+_DEFAULT_INDEPENDENT_PATH = 0x400 | 0x200  # KF_FLAG_DEFAULT_PATH | KF_FLAG_NOT_PARENT_RELATIVE
 _STATES = (path.SystemPathStatus.PARENT_ONLY, path.SystemPathStatus.OBSERVED_DIRECTORY)
 _DIRECT_DEVICE = re.compile(path._DEVICE, re.I | re.ASCII)
+
+
+class _FixtureLocation(Enum):
+    KNOWN_FOLDER_TEMP = "known_folder_temp"
+    RUNNER_TEMP = "runner_temp"
 
 
 class _Reason(Enum):
     NOT_SYSTEM_VOLUME = "not_system_volume"
     TEMP_UNVERIFIED = "temp_parent_unverified"
+    KNOWN_FOLDER_REDIRECTED = "known_folder_redirected"
     OWNER_MISMATCH = "owner_mismatch"
     OWNER_UNVERIFIED = "owner_unverified"
     ACTUAL_UNVERIFIED = "actual_app_data_unverified"
@@ -229,7 +238,7 @@ def _runner_parent(ports, ops, candidate):
         verify_parent()
 
 
-def _cleanup_owned(ports, ops, parent, retained, records):
+def _cleanup_owned(ports, ops, parent, retained, records, *, verify_location=None):
     # Reopen using the retained temp parent, verify each exact FileId, and
     # mark only our empty leaf through that same owned handle. No recursion,
     # contents traversal, pathname deletion, or cleanup of unverified names.
@@ -246,13 +255,82 @@ def _cleanup_owned(ports, ops, parent, retained, records):
                 handle = _opened(ports, ops.open_delete, seen, leaf, current, name)
                 if _check_child(ports, handle, seen[current], name) != identity:
                     raise AssertionError("fixture leaf identity changed before cleanup")
+                if verify_location is not None:
+                    verify_location()
                 if not ops.delete_empty(handle):
                     raise AssertionError("owned fixture directory not confirmed empty and removed")
             if _opened(ports, ports.open_existing, seen, ancestors, current, name, optional=True) is not None:
                 raise AssertionError("owned fixture name did not disappear after handle close")
 
 
-def _verify_fixture(ports, ops, candidate, nonce):
+@contextmanager
+def _verified_known_temp_parent(ports, ops, candidate):
+    with ExitStack() as stack:
+        try:
+            proof = stack.enter_context(_runner_parent(ports, ops, candidate))
+        except _Blocked:
+            raise
+        except (path._Rejected, path._InvalidDirectory, AssertionError, OSError, RuntimeError, ValueError):
+            # The fixed parent must already exist with the exact plain, local
+            # identity. A failed open is never permission to create Temp.
+            raise _Blocked(_Reason.TEMP_UNVERIFIED) from None
+        yield proof
+
+
+def _default_local_app_data():
+    def apis_with_default():
+        apis = appdata._windows_apis()
+
+        def find(folder, flags, current_user, output):
+            # The existing wrapper requests no creation/verification, uses the
+            # current user, bounds the spelling and frees the Shell allocation.
+            return apis.find(folder, flags | _DEFAULT_INDEPENDENT_PATH, current_user, output)
+
+        return replace(apis, find=find)
+
+    return appdata.locate_local_app_data(api_factory=apis_with_default)
+
+
+def _fixture_location(environ):
+    try:
+        return _FixtureLocation(environ.get(_LOCATION))
+    except (TypeError, ValueError):
+        return None
+
+
+def _actual_inputs(ports):
+    try:
+        return path._inputs(ports)
+    except path._Rejected:
+        raise _Blocked(_Reason.ACTUAL_UNVERIFIED) from None
+
+
+def _verify_at_location(ports, ops, location, nonce, environ, *, default_known=_default_local_app_data):
+    if location is _FixtureLocation.RUNNER_TEMP:
+        # Keep the original explicitly requested scenario and its failure
+        # contract. A non-system RUNNER_TEMP is not reinterpreted as a pass.
+        return _verify_fixture(ports, ops, environ.get("RUNNER_TEMP"), nonce)
+    if location is not _FixtureLocation.KNOWN_FOLDER_TEMP:
+        raise _Blocked(_Reason.TEMP_UNVERIFIED)
+
+    actual = _actual_inputs(ports)
+    candidate = actual[0] + "\\Temp"  # Fixed sibling of the real PowerPlanManager directory.
+
+    def verify_location():
+        if _actual_inputs(ports) != actual:
+            raise _Blocked(_Reason.ACTUAL_UNVERIFIED)
+        default = default_known()
+        if type(default) is not LocalAppDataRead or default.status is not LocalAppDataStatus.CANDIDATE:
+            raise _Blocked(_Reason.TEMP_UNVERIFIED)
+        if default._candidate != actual[0]:
+            raise _Blocked(_Reason.KNOWN_FOLDER_REDIRECTED)
+
+    verify_location()
+    _verify_fixture(ports, ops, candidate, nonce, verify_location=verify_location)
+    verify_location()
+
+
+def _verify_fixture(ports, ops, candidate, nonce, *, verify_location=None):
     if type(nonce) is not str or not _NONCE.fullmatch(nonce):
         raise AssertionError("invalid randomized fixture identity")
     _, _, app_device, app_parts = path._inputs(ports)
@@ -262,9 +340,16 @@ def _verify_fixture(ports, ops, candidate, nonce):
     common = min(len(actual), len(scratch))
     if app_device == temp_device and actual[:common] == scratch[:common]:
         raise AssertionError("runner temporary directory overlaps the real application directory")
-    with _runner_parent(ports, ops, candidate) as (parent, retained, check):
+    parent_guard = _runner_parent if verify_location is None else _verified_known_temp_parent
+    with parent_guard(ports, ops, candidate) as (parent, retained, check):
         records = []
         uncertain_close = False
+
+        def check_location_before_mutation():
+            check()
+            verify_location()
+
+        guard = check_location_before_mutation if verify_location is not None else None
 
         def close_setup(handle):
             nonlocal uncertain_close
@@ -281,6 +366,8 @@ def _verify_fixture(ports, ops, candidate, nonce):
             with ExitStack() as created:
                 seen, current = dict(retained), parent
                 for part in (nonce, "Local", "PowerPlanManager"):
+                    if guard is not None:
+                        guard()
                     handle = _opened(creator, ops.create, seen, created, current, part)
                     identity = _check_child(ports, handle, seen[current], part)
                     if identity[3] in {item[3] for item in seen.values()}:
@@ -291,6 +378,8 @@ def _verify_fixture(ports, ops, candidate, nonce):
             if path.classify_supplied_system_path(_at_path(ports, local)).classification is not path.SystemPathStatus.OBSERVED_DIRECTORY:
                 raise _Blocked(_Reason.FIXTURE_NOT_OBSERVED)
             check()
+            if verify_location is not None:
+                verify_location()
         finally:
             # A failed structural identity match isn't a cleanup license; only
             # recorded exact identities get considered even after a partial setup.
@@ -299,23 +388,24 @@ def _verify_fixture(ports, ops, candidate, nonce):
             if records:
                 try:
                     check()
-                    _cleanup_owned(ports, ops, parent, retained, records)
+                    _cleanup_owned(ports, ops, parent, retained, records, verify_location=guard)
                 except Exception:
                     raise _Blocked(_Reason.CLEANUP_UNKNOWN) from None
 
 
 def _enabled(environ=os.environ):
     mapped = ChainMap({"PPM_CI_RULE_PROFILE_CHILD_READ": environ.get(_FLAG)}, environ)
-    return source.hosted._opted_in(mapped, sys.platform, C.sizeof(_HANDLE), source.sysconfig.get_platform())
+    return (_fixture_location(environ) is not None
+            and source.hosted._opted_in(mapped, sys.platform, C.sizeof(_HANDLE), source.sysconfig.get_platform()))
 
 
 def _command():
     return [sys.executable, "-E", "-S", "-B", "-X", "utf8", os.path.abspath(__file__), _WORKER]
 
 
-def _evidence(status):
+def _evidence(status, location):
     return ("PPM_NATIVE_RULE_SYSTEM_DIRECTORY_FIXTURE_PASS scope=isolated_empty_fixture "
-            f"status=observed_directory cleanup=confirmed real_app_data={status.value}\n")
+            f"location={location.value} status=observed_directory cleanup=confirmed real_app_data={status.value}\n")
 
 
 def _failure_line(reason):
@@ -339,6 +429,9 @@ def _blocked(reason):
 @unittest.skipUnless(_enabled(), "requires separate opt-in for an isolated hosted Windows directory fixture")
 class WindowsExistingSystemDirectoryFixtureTests(unittest.TestCase):
     def test_isolated_complete_directory_and_actual_host_profile_separately(self):
+        location = _fixture_location(os.environ)
+        if location is None:
+            self.fail(_failure_line(_Reason.TEMP_UNVERIFIED).strip())
         try:
             result = subprocess.run(_command(), stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
                                     timeout=25, close_fds=True, check=False)
@@ -346,7 +439,7 @@ class WindowsExistingSystemDirectoryFixtureTests(unittest.TestCase):
             raise self.failureException(_failure_line(_Reason.WORKER_TIMEOUT).strip()) from None
         except (OSError, UnicodeError):
             raise self.failureException(_failure_line(_Reason.OTHER).strip()) from None
-        if result.returncode != 0 or result.stderr != "" or result.stdout not in {_evidence(status) for status in _STATES}:
+        if result.returncode != 0 or result.stderr != "" or result.stdout not in {_evidence(status, location) for status in _STATES}:
             self.fail(_failure_line(_failed_worker_reason(result)).strip())
         sys.stdout.write(result.stdout)
 
@@ -363,15 +456,16 @@ def _worker():
         actual = path.classify_supplied_system_path(ports).classification
         if actual not in _STATES:
             return _blocked(_Reason.ACTUAL_UNVERIFIED)
-        _verify_fixture(ports, _fixture_ops(kernel, ntdll, advapi, pending_exit), os.environ.get("RUNNER_TEMP"),
-                        "ppm-system-path-" + uuid4().hex)
+        location = _fixture_location(os.environ)
+        _verify_at_location(ports, _fixture_ops(kernel, ntdll, advapi, pending_exit), location,
+                            "ppm-system-path-" + uuid4().hex, os.environ)
         if path.classify_supplied_system_path(ports).classification is not actual:
             return _blocked(_Reason.ACTUAL_UNVERIFIED)
     except _Blocked as failure:
         return _blocked(failure.reason)
     except (Exception, SystemExit):
         return _blocked(_Reason.OTHER)
-    sys.stdout.write(_evidence(actual))
+    sys.stdout.write(_evidence(actual, location))
     return 0
 
 
@@ -447,6 +541,130 @@ class _MemoryVolume:
 
 class SystemDirectoryFixtureContractTests(unittest.TestCase):
     nonce = "ppm-system-path-" + "e" * 32
+
+    @staticmethod
+    def _known_volume():
+        v = _MemoryVolume()
+        parts = tuple(v.known[3:].split("\\"))
+        for depth in range(1, len(parts) + 1):
+            v.nodes[parts[:depth]] = 8 + depth
+        v.nodes[parts + ("Temp",)] = 19
+        v.actual = parts + ("PowerPlanManager",)
+        v.nodes[v.actual] = 21
+        default = Mock(return_value=LocalAppDataRead(LocalAppDataStatus.CANDIDATE, v.known))
+        return v, parts + ("Temp",), default
+
+    def test_fixed_mode_ignores_environment_paths_and_cleans_only_its_three_owned_nodes(self):
+        v, target, default = self._known_volume()
+        original = v.nodes.copy()
+        env = Mock()
+        env.get.side_effect = AssertionError("fixed fixture must not inspect runner path variables")
+        _verify_at_location(v.ports, v.ops, _FixtureLocation.KNOWN_FOLDER_TEMP, self.nonce,
+                            env, default_known=default)
+        own = target + (self.nonce,)
+        self.assertEqual(v.created, [own, own + ("Local",), own + ("Local", "PowerPlanManager")])
+        self.assertEqual(v.deleted, v.created[::-1])
+        self.assertEqual(v.nodes, original)
+        self.assertFalse(v.handles)
+        env.get.assert_not_called()
+        self.assertGreater(default.call_count, 2)
+
+    def test_fixed_location_rejects_missing_reparse_owner_and_redirection_without_fallback(self):
+        for condition, expected in (
+            ("missing", _Reason.TEMP_UNVERIFIED),
+            ("reparse", _Reason.TEMP_UNVERIFIED),
+            ("owner_unknown", _Reason.OWNER_UNVERIFIED),
+            ("owner_mismatch", _Reason.OWNER_MISMATCH),
+            ("known_folder_redirected_same_drive", _Reason.KNOWN_FOLDER_REDIRECTED),
+            ("known_folder_unavailable", _Reason.ACTUAL_UNVERIFIED),
+            ("default_folder_unavailable", _Reason.TEMP_UNVERIFIED),
+            ("configured_app_overlaps_candidate", _Reason.ACTUAL_UNVERIFIED),
+        ):
+            with self.subTest(condition=condition):
+                v, target, default = self._known_volume()
+                if condition == "missing":
+                    del v.nodes[target]
+                elif condition == "reparse":
+                    def inspect(handle):
+                        if v.handles[handle][0] == target:
+                            return DirectoryRead(DirectoryReadStatus.UNSUPPORTED_OBJECT)
+                        return v.inspect(handle)
+                    v.ports = replace(v.ports, directory=inspect)
+                elif condition == "owner_unknown":
+                    v.ops.same_user_owner.return_value = False
+                elif condition == "owner_mismatch":
+                    v.ops.same_user_owner.side_effect = _Blocked(_Reason.OWNER_MISMATCH)
+                elif condition == "known_folder_redirected_same_drive":
+                    default.return_value = LocalAppDataRead(LocalAppDataStatus.CANDIDATE,
+                                                            "C:\\Different\\LocalAppData")
+                elif condition == "known_folder_unavailable":
+                    v.ports.known.return_value = LocalAppDataRead(LocalAppDataStatus.UNAVAILABLE)
+                elif condition == "default_folder_unavailable":
+                    default.return_value = LocalAppDataRead(LocalAppDataStatus.UNAVAILABLE)
+                elif condition == "configured_app_overlaps_candidate":
+                    v.ports.configured.return_value = v.known + "\\Temp\\PowerPlanManager"
+                before = v.nodes.copy()
+                with self.assertRaises(_Blocked) as blocked:
+                    _verify_at_location(v.ports, v.ops, _FixtureLocation.KNOWN_FOLDER_TEMP, self.nonce,
+                                        {"RUNNER_TEMP": v.temp}, default_known=default)
+                self.assertIs(blocked.exception.reason, expected)
+                self.assertFalse(v.created or v.deleted or v.handles)
+                self.assertEqual(v.nodes, before)
+
+    def test_fixed_nonce_collision_and_actual_folder_retargeting_never_delete_unknown_nodes(self):
+        v, target, default = self._known_volume()
+        collision = target + (self.nonce,)
+        v.nodes[collision] = 777
+        before = v.nodes.copy()
+        with self.assertRaises(path._Rejected):
+            _verify_at_location(v.ports, v.ops, _FixtureLocation.KNOWN_FOLDER_TEMP, self.nonce, {},
+                                default_known=default)
+        self.assertEqual(v.nodes, before)
+        self.assertFalse(v.deleted or v.handles)
+
+        v, target, default = self._known_volume()
+        def retarget_after_create(parent, name):
+            handle = v.create(parent, name)
+            v.ports.known.return_value = LocalAppDataRead(LocalAppDataStatus.UNAVAILABLE)
+            return handle
+        ops = replace(v.ops, create=retarget_after_create)
+        with self.assertRaisesRegex(_Blocked, "^cleanup_unknown$"):
+            _verify_at_location(v.ports, ops, _FixtureLocation.KNOWN_FOLDER_TEMP, self.nonce, {},
+                                default_known=default)
+        self.assertEqual(v.created, [target + (self.nonce,)])
+        self.assertFalse(v.deleted or v.handles)
+        self.assertEqual(v.nodes[v.actual], 21)
+
+    def test_legacy_mode_still_refuses_off_system_runner_temp_even_if_fixed_temp_is_valid(self):
+        v, _, default = self._known_volume()
+        v.ports.dos_target.side_effect = lambda drive: v.device if drive == "C:" else "\\Device\\HarddiskVolume9"
+        with self.assertRaisesRegex(_Blocked, "^not_system_volume$"):
+            _verify_at_location(v.ports, v.ops, _FixtureLocation.RUNNER_TEMP, self.nonce,
+                                {"RUNNER_TEMP": "D:\\runner\\scratch"}, default_known=default)
+        self.assertFalse(v.created or v.deleted or v.handles)
+        default.assert_not_called()
+
+    def test_location_modes_never_accept_a_path_or_default_silently(self):
+        self.assertIs(_fixture_location({_LOCATION: "known_folder_temp"}), _FixtureLocation.KNOWN_FOLDER_TEMP)
+        self.assertIs(_fixture_location({_LOCATION: "runner_temp"}), _FixtureLocation.RUNNER_TEMP)
+        for value in (None, "", "C:\\Users\\Runner\\AppData\\Local\\Temp", "KNOWN_FOLDER_TEMP", "auto"):
+            self.assertIsNone(_fixture_location({_LOCATION: value}))
+
+    def test_default_location_uses_shell_safe_flags_without_creation_or_alternate_user(self):
+        units = (_UTF16 * 260)()
+        raw = (_MemoryVolume.known + "\0").encode("utf-16-le")
+        C.memmove(units, raw, len(raw))
+
+        def shell(_folder, flags, user, output):
+            self.assertEqual((flags, user), (0x4600, None))
+            output._obj.value = C.addressof(units)
+            return 0
+
+        free = Mock()
+        with patch.object(appdata, "_windows_apis", return_value=appdata._Apis(shell, free)):
+            self.assertEqual(_default_local_app_data(),
+                             LocalAppDataRead(LocalAppDataStatus.CANDIDATE, _MemoryVolume.known))
+        free.assert_called_once()
 
     def test_existing_fixture_complete_and_only_three_new_empty_directories_removed(self):
         v = _MemoryVolume()
@@ -569,13 +787,14 @@ class SystemDirectoryFixtureContractTests(unittest.TestCase):
                                 timeout=20, close_fds=True, check=False, env=dict(os.environ, **{_FLAG: "0"}))
         self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "", ""))
 
+    @patch.dict(os.environ, {_LOCATION: _FixtureLocation.RUNNER_TEMP.value})
     def test_worker_reports_only_fixed_reason_for_known_and_unknown_exceptions(self):
         v = _MemoryVolume()
         actual = path.SuppliedPathSample(path.SystemPathStatus.PARENT_ONLY)
         for problem, expected in ((_Blocked(_Reason.NOT_SYSTEM_VOLUME), _Reason.NOT_SYSTEM_VOLUME),
                                   (_Blocked(_Reason.OWNER_MISMATCH), _Reason.OWNER_MISMATCH),
                                   (_Blocked(_Reason.CLEANUP_UNKNOWN), _Reason.CLEANUP_UNKNOWN),
-                                  (RuntimeError("D:\\sensitive S-1-5-21-123\n" + _evidence(actual.classification)), _Reason.OTHER)):
+                                  (RuntimeError("D:\\sensitive S-1-5-21-123\n" + _evidence(actual.classification, _FixtureLocation.RUNNER_TEMP)), _Reason.OTHER)):
             stdout, stderr = io.StringIO(), io.StringIO()
             with patch(__name__ + "._enabled", return_value=True), patch.object(sys, "argv", [__file__, _WORKER]), patch.object(
                     C, "WinDLL", create=True, return_value=Mock()), patch.object(
@@ -587,9 +806,10 @@ class SystemDirectoryFixtureContractTests(unittest.TestCase):
             self.assertEqual(stdout.getvalue(), "")
             self.assertEqual(stderr.getvalue(), _failure_line(expected))
 
+    @patch.dict(os.environ, {_LOCATION: _FixtureLocation.RUNNER_TEMP.value})
     def test_parent_keeps_red_failure_and_never_relays_arbitrary_worker_output(self):
         test = WindowsExistingSystemDirectoryFixtureTests("test_isolated_complete_directory_and_actual_host_profile_separately")
-        marker = _evidence(path.SystemPathStatus.PARENT_ONLY)
+        marker = _evidence(path.SystemPathStatus.PARENT_ONLY, _FixtureLocation.RUNNER_TEMP)
         for code, stdout, stderr, reason in (
                 (1, "", _failure_line(_Reason.NOT_SYSTEM_VOLUME), _Reason.NOT_SYSTEM_VOLUME),
                 (1, "", _failure_line(_Reason.OWNER_MISMATCH), _Reason.OWNER_MISMATCH),
@@ -610,6 +830,20 @@ class SystemDirectoryFixtureContractTests(unittest.TestCase):
             test.test_isolated_complete_directory_and_actual_host_profile_separately()
         self.assertEqual(capture.getvalue(), marker)
 
+    def test_parent_rejects_success_from_the_wrong_explicit_location(self):
+        test = WindowsExistingSystemDirectoryFixtureTests("test_isolated_complete_directory_and_actual_host_profile_separately")
+        legacy = _evidence(path.SystemPathStatus.PARENT_ONLY, _FixtureLocation.RUNNER_TEMP)
+        fixed = _evidence(path.SystemPathStatus.PARENT_ONLY, _FixtureLocation.KNOWN_FOLDER_TEMP)
+        with patch.dict(os.environ, {_LOCATION: _FixtureLocation.KNOWN_FOLDER_TEMP.value}), \
+                patch.object(subprocess, "run", side_effect=[subprocess.CompletedProcess([], 0, legacy, ""),
+                                                           subprocess.CompletedProcess([], 0, fixed, "")]), \
+                redirect_stdout(io.StringIO()) as capture:
+            with self.assertRaisesRegex(AssertionError, "^fixture_reason=other$"):
+                test.test_isolated_complete_directory_and_actual_host_profile_separately()
+            test.test_isolated_complete_directory_and_actual_host_profile_separately()
+        self.assertEqual(capture.getvalue(), fixed)
+
+    @patch.dict(os.environ, {_LOCATION: _FixtureLocation.RUNNER_TEMP.value})
     def test_parent_timeout_and_launch_error_suppress_command_or_partial_evidence(self):
         test = WindowsExistingSystemDirectoryFixtureTests("test_isolated_complete_directory_and_actual_host_profile_separately")
         for error, reason in ((subprocess.TimeoutExpired("D:\\private-command", 25, output=b"private evidence"), _Reason.WORKER_TIMEOUT),
