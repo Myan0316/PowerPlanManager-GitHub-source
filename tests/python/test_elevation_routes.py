@@ -453,6 +453,85 @@ class PlanApiTests(unittest.TestCase):
             self.assertEqual(candidate.path.read_bytes(), later)
             self.assertFalse(list(root.glob("archived-auto-rules-*.json")))
 
+    def test_runtime_readiness_ordinary_launch_does_not_probe_plans_or_write(self):
+        root = Path(self.temp.name) / "PowerPlanManager"
+        with patch.object(api_module.power_plans, "list_plans") as inventory, \
+                patch.object(api_module.power_plans, "activate") as activate:
+            for no in (False, 1, None, {"confirmed": True}):
+                with self.subTest(no=no), self.assertRaises(ValueError):
+                    self.api.review_multi_rule_runtime_readiness(no)
+            status = self.api.review_multi_rule_runtime_readiness(True)
+            self.assertEqual((status["session_lease"], status["journal"], status["candidate"]),
+                             ("not_requested", "invalid_provenance", "absent"))
+            self.assertIn("all_launches_not_fenced", status["blockers"])
+            self.assertIn("journal_provenance_unverified", status["blockers"])
+            inventory.assert_not_called()
+            activate.assert_not_called()
+        self.assertFalse(root.exists())
+
+    def test_runtime_readiness_verified_candidate_and_lease_grant_no_activation(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from core.rule_book import DraftRuleStore
+        from core.rule_candidate_store import RuleCandidateStore
+        from core.rule_write_journal import RuleWriteJournal
+
+        root, plans = self.stage_rule_fixture()
+        store = RuleCandidateStore(root / "staged-auto-rules.json")
+        store.create(DraftRuleStore(root / "auto-rule-drafts.json").read()[1])
+        raw = store.path.read_bytes()
+        self.api._session_writer_lease = SimpleNamespace(operation=Mock(side_effect=lambda: nullcontext(True)))
+        ticket = object()
+        self.api._rule_archive_review = self.api._rule_stage_review = ticket
+        self.api._unknown_state = True
+        with patch.object(api_module.power_plans, "list_plans", return_value=plans), \
+                patch.object(api_module.power_plans, "activate") as activate, \
+                patch.object(self.api._switcher, "status", return_value={"engaged": True, "paused": False, "enabled": True}) as live, \
+                patch.object(self.api._switcher, "stop") as stop, \
+                patch.object(RuleWriteJournal, "initialize") as initialize:
+            status = self.api.review_multi_rule_runtime_readiness(True)
+            self.assertEqual((status["session_lease"], status["candidate_count"], status["candidate"]),
+                             ("opt_in_held", 1, "verified_snapshot"))
+            self.assertEqual(status["legacy"], "round_active")
+            self.assertEqual(status["status"], "blocked")
+            self.assertTrue(status["read_only"])
+            self.assertFalse(status["armed"])
+            self.assertFalse(status["activation_available"])
+            self.assertIn("power_write_unconfirmed", status["blockers"])
+            self.assertIn("runtime_not_connected", status["blockers"])
+            self.assertIn("legacy_round_active", status["blockers"])
+            self.assertIn("journal_not_connected", status["blockers"])
+            self.assertNotIn("stage_review_id", status)
+            self.assertNotIn("archive_review_id", status)
+            self.api._unknown_state = False
+            live.return_value = {"engaged": False, "paused": False, "enabled": False}
+            static_only = self.api.review_multi_rule_runtime_readiness(True)
+            self.assertFalse(static_only["activation_available"])
+            self.assertEqual(set(static_only["blockers"]), {
+                "all_launches_not_fenced", "runtime_not_connected", "journal_not_connected", "journal_provenance_unverified",
+            })
+            activate.assert_not_called()
+            stop.assert_not_called()
+            initialize.assert_not_called()
+        self.assertEqual(store.path.read_bytes(), raw)
+        self.assertIs(self.api._rule_archive_review, ticket)
+        self.assertIs(self.api._rule_stage_review, ticket)
+
+    def test_runtime_readiness_reports_invalid_staged_data_and_unverified_lease(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+
+        root, _ = self.stage_rule_fixture()
+        path = root / "staged-auto-rules.json"
+        path.write_bytes(b"invalid")
+        self.api._session_writer_lease = SimpleNamespace(operation=lambda: nullcontext(False))
+        with patch.object(api_module.power_plans, "list_plans") as inventory:
+            status = self.api.review_multi_rule_runtime_readiness(True)
+            self.assertEqual((status["session_lease"], status["candidate"]), ("unverified", "unverified"))
+            self.assertIn("candidate_not_verified", status["blockers"])
+            inventory.assert_not_called()
+        self.assertEqual(path.read_bytes(), b"invalid")
+
     def test_saved_drafts_preview_is_explicit_sorted_and_does_not_touch_live_rule(self):
         game = {"Enabled": True, "Processes": ["game.exe"], "TargetPlan": es.PLAN_B,
                 "Restore": "plan", "RestorePlan": es.PLAN_C, "CooldownSeconds": 13}

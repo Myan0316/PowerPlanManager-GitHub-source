@@ -113,11 +113,13 @@ class LeaseLifecycleTests(unittest.TestCase):
     def test_lease_claim_precedes_construction_and_releases_after_drain(self):
         self.module.run(require_writer_lease=True)
         self.assertEqual(self.events, ["acquire", "construct", "window", "start", "drain", "release"])
+        self.assertIs(self.create.call_args.kwargs["api"]._session_writer_lease, self.lease)
 
     def test_default_does_not_acquire_lease(self):
         self.module.run()
         self.claim.assert_not_called()
         self.assertEqual(self.events, ["construct", "window", "start", "drain"])
+        self.assertIsNone(self.create.call_args.kwargs["api"]._session_writer_lease)
 
     def test_contention_or_native_failure_never_constructs_or_starts_a_writer(self):
         self.claim.side_effect = None

@@ -582,10 +582,13 @@ const preferences = (() => {
       configuration.setAttribute("aria-live", "polite");
       const stagedSnapshot = element("section");
       stagedSnapshot.setAttribute("aria-live", "polite");
+      const runtime = element("section");
+      runtime.setAttribute("aria-live", "polite");
       function renderDrafts(book, movedId, direction) {
         simulation.replaceChildren();
         configuration.replaceChildren();
         stagedSnapshot.replaceChildren();
+        runtime.replaceChildren();
         let refocus;
         drafts.replaceChildren(...book.rules.map((rule, index) => {
           const targetName = plans.find(plan => plan.id === rule.target)?.name || "目标待核对";
@@ -753,6 +756,7 @@ const preferences = (() => {
               }
               stage.remove();
               stagedSnapshot.replaceChildren();
+              runtime.replaceChildren();
               disposition.textContent = "已另存 " + saved.rule_count + " 条待用规则，尚未启用。旧规则保持原状态，没有切换计划。";
             }));
             configuration.append(element("p", "另存会写入独立的本机文件；不改变旧规则，也不会启动新规则。"), stage, disposition);
@@ -783,6 +787,7 @@ const preferences = (() => {
                 if (outcome.status === "cancelled") return "已取消，待用配置未移动。";
                 if (outcome.status !== "archived") throw Error("无法确认归档结果，请重新查看待用配置。");
                 configuration.replaceChildren();
+                runtime.replaceChildren();
                 stagedSnapshot.replaceChildren(
                   element("h4", "待用配置已归档（未启用）"),
                   element("p", "原配置仍保存在本机归档文件，没有删除或启用任何规则。"),
@@ -802,6 +807,51 @@ const preferences = (() => {
           }
           stagedSnapshot.append(element("p", "查看不会把快照载入编辑器，不会改写任何配置或切换计划。"));
         })), stagedSnapshot);
+      }
+      if (api.review_multi_rule_runtime_readiness) {
+        library.append(button("检查多规则运行条件", () => work(async () => {
+          runtime.replaceChildren();
+          const checked = await api.review_multi_rule_runtime_readiness(true);
+          runtime.append(element("h4", "多规则运行条件（只读）"));
+          const lease = {
+            opt_in_held: "当前试验会话已取得写入租约；它不能约束普通启动、旧版本或外部工具。",
+            not_requested: "本次为普通启动，没有取得试验写入租约。",
+            unverified: "本次会话的试验写入租约无法核对。",
+          };
+          const legacy = {
+            round_active: "旧单规则仍有一轮未结束，本次检查不会停止或接管。",
+            configured_enabled: "旧单规则配置为启用，本次检查不改变它。",
+            paused: "旧单规则处于暂停，本次检查不会使它恢复。",
+            disabled: "旧单规则未配置启用。",
+          };
+          const candidates = {
+            verified_snapshot: "待用配置及其计划引用已核对，仍未启用。",
+            absent: "没有待用配置。可在审查草稿后另存；另存不会启用规则。",
+            changed: "读取时待用配置已变化，请重新检查。",
+            inventory_unverified: "无法完整核对当前电源计划。",
+            rule_blocked: "待用配置的计划引用或匹配方式有问题，请查看待用快照。",
+            unverified: "待用配置无法核对，未读取为可用规则。",
+          };
+          runtime.append(element("p", lease[checked.session_lease] || "无法核对本次会话的写入租约。"));
+          runtime.append(element("p", legacy[checked.legacy] || "无法核对旧规则状态。"));
+          const candidate = candidates[checked.candidate] || "待用配置仍有项目无法核对。";
+          runtime.append(element("p", (checked.candidate_count ? checked.candidate_count + " 条 · " : "") + candidate));
+          const reasons = {
+            all_launches_not_fenced: "尚未把所有启动路径纳入同一写入互斥。",
+            runtime_not_connected: "多规则运行器尚未接管旧规则。",
+            journal_not_connected: "写入日志尚未接入桌面启动恢复。",
+            journal_provenance_unverified: "无法确认过去是否启用过多规则；没有日志也不能视为安全。",
+            session_lease_unverified: "本次会话缺少已核对的试验租约。",
+            candidate_not_verified: "缺少已核对且仍停用的待用配置。",
+            legacy_round_active: "必须先处理旧单规则正在运行或尚未结束的一轮。",
+            power_write_unconfirmed: "有计划写入结果未确认；请先在现有页面刷新核对。",
+            legacy_settings_unverified: "旧规则设置无法核对；请先核对现有设置。",
+          };
+          const list = element("ul");
+          list.setAttribute("aria-label", "阻止多规则运行的条件");
+          for (const code of checked.blockers || []) list.append(element("li", reasons[code] || "仍有条件无法核对。"));
+          runtime.append(list, element("p", "本页不能启用或停止规则。检查未写入设置、日志，也未切换电源计划。"));
+        })), runtime);
       }
       root.append(library);
     }

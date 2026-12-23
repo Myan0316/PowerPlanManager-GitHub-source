@@ -52,6 +52,7 @@ class PlanApi:
         self._rule_stage_review = None
         self._rule_archive_generation = 0
         self._rule_archive_review = None
+        self._session_writer_lease = None
         self._allow_background = False
         self._desktop_visible = True
         self._monitor = None
@@ -607,6 +608,89 @@ class PlanApi:
                     raise ValueError("未能确认归档结果；请重新查看待用配置和本机归档。没有自动重试。") from error
             return {"status": "archived", "archive_name": name, "activation_available": False}
 
+
+    def review_multi_rule_runtime_readiness(self, requested):
+        """Check local prerequisites without attaching a controller or arming writes."""
+        from core.paths import data_directory
+        from core.rule_activation_review import review_activation
+        from core.rule_candidate_store import RuleCandidateStore
+        from core.rule_write_journal import FILENAME as JOURNAL_FILENAME, RuleWriteJournal
+
+        if requested is not True:
+            raise ValueError("请明确选择检查多规则运行条件。")
+
+        lease_status = "not_requested"
+        lease = self._session_writer_lease
+        if lease is not None:
+            lease_status = "unverified"
+            try:
+                with lease.operation() as owned:
+                    if owned is True:
+                        lease_status = "opt_in_held"
+            except (OSError, RuntimeError, ValueError):
+                pass
+
+        candidate_status, candidate_count = "unverified", 0
+        journal_status = "invalid_provenance"
+        try:
+            root = data_directory()
+        except (OSError, RuntimeError, ValueError):
+            root = None
+        if root is not None:
+            # This app has no independently proven durable startup provenance.
+            # In particular the absence of a journal does not prove clean history.
+            journal_status = RuleWriteJournal(root / JOURNAL_FILENAME).startup(known_active=None).status
+            store = RuleCandidateStore(root / "staged-auto-rules.json")
+            try:
+                observed, candidate = store.read()
+                if candidate is None:
+                    candidate_status = "absent"
+                else:
+                    try:
+                        plans = power_plans.list_plans()
+                    except (OSError, RuntimeError, ValueError):
+                        plans = []
+                    current, _ = store.read()
+                    if current != observed:
+                        candidate_status = "changed"
+                    else:
+                        reviewed = review_activation(candidate, plans)
+                        candidate_count = len(reviewed["rules"])
+                        candidate_status = ("verified_snapshot" if reviewed["status"] == "review_ready"
+                                            else reviewed["reason"] or "unverified")
+            except (OSError, RuntimeError, ValueError):
+                pass
+
+        live = self._switcher.status()
+        if live["engaged"]:
+            legacy_status = "round_active"
+        elif live["paused"]:
+            legacy_status = "paused"
+        elif live["enabled"]:
+            legacy_status = "configured_enabled"
+        else:
+            legacy_status = "disabled"
+
+        # An optional lifetime claim is not a global fence. These are real
+        # integration gaps, not options an external renderer can authorize.
+        blockers = ["all_launches_not_fenced", "runtime_not_connected", "journal_not_connected"]
+        if lease_status != "opt_in_held":
+            blockers.append("session_lease_unverified")
+        if journal_status == "invalid_provenance":
+            blockers.append("journal_provenance_unverified")
+        if candidate_status != "verified_snapshot":
+            blockers.append("candidate_not_verified")
+        if legacy_status == "round_active":
+            blockers.append("legacy_round_active")
+        if self._unknown_state:
+            blockers.append("power_write_unconfirmed")
+        if self._config_issue:
+            blockers.append("legacy_settings_unverified")
+        return {
+            "status": "blocked", "read_only": True, "armed": False, "activation_available": False,
+            "session_lease": lease_status, "journal": journal_status, "candidate": candidate_status,
+            "candidate_count": candidate_count, "legacy": legacy_status, "blockers": blockers,
+        }
 
     def save_auto_rule_draft(self, name, draft):
         """Append a disabled, independent draft; never update live AutoSwitch state."""

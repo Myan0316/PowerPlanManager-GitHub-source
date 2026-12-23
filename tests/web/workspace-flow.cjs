@@ -29,7 +29,7 @@ function fixture() {
       Restore: "previous", RestorePlan: null, CooldownSeconds: 8, IntervalSeconds: 4}},
     copies: {}, writes: [], scans: [], samples: 0, pauses: 0, controls: [], reads: [],
     active: 1, overview: "ready", history: [], mark: false, previewDelay: 0,
-    rules: [], ruleDrafts: [], draftSimulations: [], configReviews: [], stagedRuleRequests: [], stagedRules: false, stagedCandidate: [], stagedInspections: [], archiveRequests: [], archives: [], draftMoves: [], draftRevision: 0, snapshots: Array.from({length: 26}, (_, i) => ({
+    rules: [], ruleDrafts: [], draftSimulations: [], configReviews: [], stagedRuleRequests: [], stagedRules: false, stagedCandidate: [], stagedInspections: [], readinessChecks: [], archiveRequests: [], archives: [], draftMoves: [], draftRevision: 0, snapshots: Array.from({length: 26}, (_, i) => ({
       Name: ["关闭显示器时间", "睡眠时间", "最大处理器状态"][i] || "设置选项 " + (i + 1),
       GroupName: ["显示", "睡眠", "处理器"][i] || "其他设置", GroupId: key(15 + Math.min(i, 3)),
       SettingId: key(100 + i), AcValue: 20, DcValue: 10, Min: 0, Max: 100,
@@ -219,6 +219,14 @@ function fixture() {
       test.stagedRules=false;
       test.stagedCandidate=[];
       return {status:"archived",archive_name:"archived-auto-rules-fixture.json",activation_available:false};
+    },
+    review_multi_rule_runtime_readiness:async confirmed=>{
+      test.readinessChecks.push(confirmed);
+      if(confirmed!==true) throw Error("Missing explicit readiness inspection");
+      return {status:"blocked",read_only:true,armed:false,activation_available:false,session_lease:"opt_in_held",
+        candidate:"verified_snapshot",candidate_count:test.stagedCandidate.length,journal:"invalid_provenance",
+        legacy:"round_active",blockers:["all_launches_not_fenced","runtime_not_connected",
+          "journal_not_connected","journal_provenance_unverified","legacy_round_active"]};
     },
     preview_processes: async (existing, incoming) => {
       const names = [...new Set([...existing,...incoming.map(name=>name.toLowerCase())])];
@@ -693,6 +701,19 @@ function geometry(scale) {
     assert.equal(await stagedOrder.getByText(/第三份草稿/).count(),0);
     assert.equal(await stagedOrder.getByText(/已存 GUID：/).count(),2);
     assert.deepEqual(await read("stagedInspections"),[true,true]);
+    assert.deepEqual(await read("readinessChecks"),[]);
+    await settingsDialog.getByRole("button",{name:"检查多规则运行条件",exact:true}).click();
+    await settingsIdle();
+    await settingsDialog.getByRole("heading",{name:"多规则运行条件（只读）"}).waitFor();
+    await settingsDialog.getByText(/当前试验会话已取得写入租约；它不能约束普通启动/).waitFor();
+    const blockers=settingsDialog.getByRole("list",{name:"阻止多规则运行的条件"});
+    await blockers.getByText("写入日志尚未接入桌面启动恢复。",{exact:true}).waitFor();
+    await blockers.getByText("必须先处理旧单规则正在运行或尚未结束的一轮。",{exact:true}).waitFor();
+    assert.equal(await settingsDialog.getByRole("button",{name:"启用多规则",exact:true}).count(),0);
+    assert.deepEqual(await read("readinessChecks"),[true]);
+    assert.deepEqual(await read("stagedRuleRequests"),["stage-review-fixture"]);
+    assert.deepEqual(await read("writes"),beforeTrial);
+    assert.deepEqual(await read("rules"),[]);
     await p.evaluate(()=>{fixture.stagedPlanMissing=true;});
     await inspectConfiguration.click();
     await settingsIdle();
@@ -797,7 +818,7 @@ function geometry(scale) {
     await click("#control-rule");
     await idle();
     assert.equal((await read("controls")).at(-1)[0],"resume");
-    report.checks.push("one-shot matching, disabled draft save, editable draft priority, independent configuration review, explicit dormant save, snapshot inspection and archival, hypothetical ranked preview, rule choices and resume");
+    report.checks.push("one-shot matching, disabled draft save, editable draft priority, independent configuration review, explicit dormant save, snapshot inspection and archival, read-only runtime readiness, hypothetical ranked preview, rule choices and resume");
     await p.evaluate(()=>{fixture.partial=true;});
     await preview("performance");
     await click("#apply-preview");

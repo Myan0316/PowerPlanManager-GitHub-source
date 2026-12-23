@@ -50,6 +50,7 @@ def run(*, instance=None, started=None, timings=None, require_writer_lease=False
         # PlanApi can configure its switcher here, but cannot start its worker
         # until a visible window completes its first authoritative plan read.
         api = PlanApi()
+        api._session_writer_lease = lease
         api._startup.update(timings or {})
         mark("imports")
         window = create_main_window(api=api, instance=instance)
