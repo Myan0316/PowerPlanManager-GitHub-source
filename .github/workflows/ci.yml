@@ -505,6 +505,32 @@ jobs:
             [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $script), [ref]$tokens, [ref]$parseErrors) | Out-Null
             if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
           }
+      - name: Verify the manual priority transaction on one owned child
+        timeout-minutes: 2
+        env:
+          PPM_CI_OWNED_MANUAL_PRIORITY_TEST: '1'
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') {
+            throw 'Owned manual priority acceptance requires GitHub-hosted Windows x64; not verified.'
+          }
+          $evidence = @(python -E -S -B -X utf8 tests/python/test_owned_manual_priority_windows.py --owned-manual-round)
+          if ($LASTEXITCODE -ne 0 -or $evidence.Count -ne 1) {
+            if ($evidence.Count -eq 1 -and $evidence[0] -cmatch '^PPM_OWNED_MANUAL_PRIORITY_NOT_VERIFIED stage=(owned_launch|owned_round|native_admission_or_round|owned_exit_or_cleanup)$') {
+              Write-Output $evidence[0]
+            }
+            throw 'Owned manual priority transaction did not pass; not verified.'
+          }
+          $prefix = 'PPM_OWNED_MANUAL_PRIORITY_EVIDENCE authority='
+          $suffix = ' transaction=verified prompts=scripted child=closed'
+          if ($evidence[0] -ceq ($prefix + 'blocked_no_standard_interactive_authority' + $suffix)) {
+            Write-Warning 'Standard-account interactive admission is BLOCKED on this runner. Only the owned-child transaction was verified.'
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY 'Manual priority: owned-child native transaction verified; standard-account interactive admission **BLOCKED**.'
+          } elseif ($evidence[0] -ceq ($prefix + 'standard_interactive_verified' + $suffix)) {
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY 'Manual priority: native standard-account admission and owned-child transaction verified with scripted choices; production activation and a human-operated dialog remain unverified.'
+          } else {
+            throw 'The native acceptance did not emit the exact expected scoped evidence; not verified.'
+          }
+          Write-Output $evidence[0]
       - name: Test Chromium layouts
         run: |
           $layoutRoot = Join-Path $env:RUNNER_TEMP 'ppm-layout'
