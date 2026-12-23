@@ -1,4 +1,4 @@
-"""Fixed contract and offline checks for the five portable setting explanations."""
+"""Fixed contract and offline checks for the portable setting explanations."""
 
 import json
 from pathlib import Path
@@ -10,7 +10,8 @@ SRC = Path(__file__).resolve().parents[2] / "src"
 sys.path.insert(0, str(SRC))
 
 from core.read_power_settings import CATALOG
-from core.setting_explanation import UnsupportedSettingError, explain_setting
+from core.setting_explanation import UnsupportedSettingError, explain_setting, list_setting_explanations
+from query_cli import execute
 
 
 CPU = "54533251-82be-4824-96c1-47b60b740d00"
@@ -19,6 +20,7 @@ SLEEP = ("238c9fa8-0aad-41ed-83f4-97be242c8f20", "29f6c1db-86da-48c5-9fdb-f2b67b
 USB = ("2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226")
 MIN_CPU = (CPU, "893dee8e-2bef-41e0-89c6-b55d0929964c")
 MAX_CPU = (CPU, "bc5038f7-23e0-4960-96da-33abaf5935ec")
+EPP = (CPU, "36687f9e-e3a5-4dbf-b1dc-15eb381c6863")
 
 
 class SettingExplanationTests(unittest.TestCase):
@@ -60,6 +62,28 @@ class SettingExplanationTests(unittest.TestCase):
         self.assertIn("不自动熄屏", explain_setting(*DISPLAY)["meaning"])
         self.assertIn("只关闭此空闲计时", explain_setting(*SLEEP)["meaning"])
         self.assertIn("合盖", explain_setting(*SLEEP)["guidance"])
+
+    def test_epp_is_static_explanation_only_and_shared_with_opt_in_cli(self):
+        self.assertNotIn(EPP, CATALOG)
+        with self.assertRaises(UnsupportedSettingError):
+            explain_setting(DISPLAY[0], EPP[1])
+        result = explain_setting(*EPP)
+        self.assertIn(result, list_setting_explanations())
+        self.assertEqual(result["unit"], "%")
+        self.assertEqual(result["nominal_domain"], {"kind": "integer_range", "minimum": 0, "maximum": 100})
+        self.assertIn("0% 偏向性能，100% 偏向节能", result["meaning"])
+        self.assertIn("不是硬件寄存器", result["meaning"])
+        self.assertIn("插电（AC）和使用电池（DC）", result["tradeoff"])
+        self.assertIn("可能覆盖计划", result["tradeoff"])
+        self.assertIn("读不到就是未知", result["guidance"])
+        self.assertIn("不要用 EPP 推断实际频率、温度或游戏帧率", result["guidance"])
+        self.assertEqual(result["source_url"], "https://learn.microsoft.com/en-us/windows-hardware/"
+                         "customize/power-settings/options-for-perf-state-engine-perfenergypreference")
+        self.assertFalse({"ac_value", "dc_value", "writable", "allowed_values"} & result.keys())
+        args = ["explain_setting", *EPP]
+        self.assertEqual(execute(args, allowed=lambda: False)[0], 3)
+        self.assertEqual(execute(args, allowed=lambda: True),
+                         (0, {"query": "explain_setting", "result": result}))
 
     def test_enum_and_response_mutation_is_local_to_the_caller(self):
         result = explain_setting(*USB)

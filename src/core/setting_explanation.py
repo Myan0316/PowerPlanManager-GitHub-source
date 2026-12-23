@@ -1,4 +1,4 @@
-"""Static explanations of the five public power settings; never reads Windows."""
+"""Static explanations of selected Windows power settings; never reads Windows."""
 
 from core.read_power_settings import CATALOG
 from core.validation import resolve_guid
@@ -10,8 +10,22 @@ class UnsupportedSettingError(ValueError):
 
 _MICROSOFT = "https://learn.microsoft.com/en-us/windows-hardware/"
 _LIMITATION = "这是通用说明，不代表本机支持此项，也不能用来判断本机允许的范围、步长或实际效果。"
+_EPP = ("54533251-82be-4824-96c1-47b60b740d00", "36687f9e-e3a5-4dbf-b1dc-15eb381c6863")
+# EPP is explanation-only; CATALOG also controls which parameters can be changed in drafts.
+_EXPLANATION_CATALOG = {
+    **CATALOG,
+    _EPP: ("处理器能效偏好 (EPP)",
+           "Windows 计划策略值为 0–100%；0% 偏向性能，100% 偏向节能。不是硬件寄存器的 0–255 数值。",
+           "%", None),
+}
 # Trade-off, conservative guidance, and the Windows documentation for each setting.
 _DETAILS = {
+    _EPP[1]: (
+        "插电（AC）和使用电池（DC）可有不同的计划值，Windows 电源模式也可能覆盖计划。"
+        "微软所述的寄存器映射仅适用于启用自主模式的 CPPC v2 系统。",
+        "分别核对两种供电下的计划值；读不到就是未知。不要用 EPP 推断实际频率、温度或游戏帧率。",
+        "customize/power-settings/options-for-perf-state-engine-perfenergypreference",
+    ),
     "893dee8e-2bef-41e0-89c6-b55d0929964c": (
         "提高下限可能增加轻负载时的功耗和风扇噪声，但不保证响应更快。这里的百分比是性能状态，不是 CPU 使用率。",
         "没有明确的响应问题时可保留原值。比较时在同一供电侧小幅调整，并核对下限不高于上限。",
@@ -51,10 +65,10 @@ def explain_setting(group_id: str, setting_id: str) -> dict:
         pair = (resolve_guid(group_id), resolve_guid(setting_id))
     except ValueError:
         raise ValueError("参数 GUID 无效。") from None
-    if pair not in CATALOG or pair[1] not in _DETAILS:
+    if pair not in _EXPLANATION_CATALOG or pair[1] not in _DETAILS:
         raise UnsupportedSettingError("此参数不在可解释的白名单内。")
 
-    name, meaning, unit, choices = CATALOG[pair]
+    name, meaning, unit, choices = _EXPLANATION_CATALOG[pair]
     tradeoff, guidance, source = _DETAILS[pair[1]]
     if choices is not None:
         domain = {"kind": "enum", "choices": [{"value": value, "label": label}
@@ -70,4 +84,4 @@ def explain_setting(group_id: str, setting_id: str) -> dict:
 
 def list_setting_explanations():
     """Return the shared guidance in catalog display order."""
-    return [explain_setting(*pair) for pair in CATALOG]
+    return [explain_setting(*pair) for pair in _EXPLANATION_CATALOG]
