@@ -15,7 +15,7 @@ from core.rule_driver import DriverResult, RuleDriver, Snapshot, WriteRejectedBe
 from core.rule_mode_change import (
     LiveEvidence, LocalChoice, ReviewedModeChange, plan_mode_change, review_mode_change,
 )
-from core.rule_runtime import LiveState
+from core.rule_runtime import LiveState, plan_stop_restore
 
 
 class EnableChoice(Enum):
@@ -24,6 +24,7 @@ class EnableChoice(Enum):
 
 class StopChoice(Enum):
     KEEP_CURRENT = "keep_current"
+    RESTORE_ROUND = "restore_round"
 
 
 @dataclass(frozen=True)
@@ -52,12 +53,22 @@ class StopReview:
 
 
 @dataclass(frozen=True)
+class RestoreStopReview:
+    """Exact this-session observation for a trusted local restore choice."""
+    state: LiveState
+    observation: SessionReview
+    active: str
+    target: str
+
+
+@dataclass(frozen=True)
 class SessionResult:
     status: str
     reason: str
     review: SessionReview | None = None
     driver: DriverResult | None = None
     stop_review: StopReview | None = None
+    restore_stop_review: RestoreStopReview | None = None
 
 
 class RuleModeController:
@@ -70,7 +81,7 @@ class RuleModeController:
         self._lock = Lock()
         self._phase = "legacy"
         self._selection = self._review = self._arm_review = self._driver = self._halt = None
-        self._stop_review = None
+        self._stop_review = self._restore_review = None
 
     @property
     def phase(self):
@@ -78,11 +89,11 @@ class RuleModeController:
 
     def _freeze(self, reason, driver=None):
         self._phase = "frozen"
-        self._review = self._arm_review = self._stop_review = None
+        self._review = self._arm_review = self._stop_review = self._restore_review = None
         self._halt = SessionResult("frozen", reason, driver=driver)
         return self._halt
 
-    def _serial(self, action, *, use_guard=True, allow_halted=False):
+    def _serial(self, action, *, use_guard=True, allow_halted=False, on_guard_rejected=None):
         if not self._lock.acquire(blocking=False):
             return SessionResult("busy", "controller_busy")
         try:
@@ -93,7 +104,12 @@ class RuleModeController:
             result = None
             try:
                 with self._guard() as allowed:
-                    result = action() if allowed is True else SessionResult("blocked", "guard_rejected")
+                    if allowed is True:
+                        result = action()
+                    elif on_guard_rejected is not None:
+                        result = on_guard_rejected()
+                    else:
+                        result = SessionResult("blocked", "guard_rejected")
             except Exception:
                 if self._phase != "legacy":
                     return self._halt or self._freeze("guard_or_port_failed")
@@ -257,17 +273,118 @@ class RuleModeController:
             return SessionResult("review_ready", "keep_current_without_write", stop_review=self._stop_review)
         return self._serial(action, use_guard=False, allow_halted=True)
 
+    def _restore_sample(self):
+        if not self._writer_is_quiescent():
+            return self._halt, None
+        try:
+            captured, sample = self._capture("restore_stop")
+        except Exception:
+            return SessionResult("paused", "restore_evidence_unavailable"), None
+        if sample is None or captured.reason in ("invalid_live_evidence", "invalid_book"):
+            # No authoritative full sample, including the real candidate
+            # store's missing (None, None) revision/book. A later complete
+            # sample cannot prove what changed during this gap.
+            return SessionResult("paused", "restore_evidence_unavailable"), None
+        return captured, sample
+
+    def _restore_review_guard_rejected(self):
+        if self._phase != "enabled_session" or self._driver.state.round is None:
+            return SessionResult("blocked", "guard_rejected")
+        return self._pause(DriverResult("paused", "guard_rejected", self._driver.state))
+
+    def review_stop_restore(self):
+        """Show this round's fixed restore target; no journal or power write."""
+        def action():
+            self._restore_review = None
+            if self._phase != "enabled_session" or self._driver.state.round is None:
+                return SessionResult("blocked", "no_enabled_round_to_restore")
+            captured, sample = self._restore_sample()
+            if sample is None:
+                if captured.status == "paused":
+                    return self._pause(DriverResult("paused", captured.reason, self._driver.state))
+                return captured
+            state = self._driver.state
+            decision = plan_stop_restore(state, sample.plans)
+            if decision.reason == "inventory_unverified":
+                return self._pause(DriverResult("paused", "restore_evidence_unavailable", state))
+            if decision.status == "held":
+                # A newly observed takeover remains known even if the user
+                # ignores this review and a later read shows the old GUID.
+                self._driver.note_user_override()
+                return SessionResult(decision.status, decision.reason)
+            if decision.status == "paused":
+                return self._pause(DriverResult(decision.status, decision.reason, state))
+            if captured.review is None:
+                return captured
+            if decision.status not in ("write_pending", "keep"):
+                return SessionResult(decision.status, decision.reason)
+            if decision.intent is not None and type(sample.processes) not in (tuple, list):
+                return SessionResult("blocked", "process_observation_unavailable")
+            shown = RestoreStopReview(state, captured.review, captured.review.observation.active_plan,
+                                      state.round.policy.restore_target)
+            self._restore_review = shown
+            return SessionResult("review_ready", "restore_and_stop", restore_stop_review=shown)
+        return self._serial(action, on_guard_rejected=self._restore_review_guard_rejected)
+
+    def _restore_and_stop(self, reviewed):
+        shown, self._restore_review = self._restore_review, None
+        if self._phase != "enabled_session" or shown is None or reviewed is not shown:
+            return SessionResult("blocked", "restore_stop_review_required")
+
+        def capture():
+            fresh, sample = self._restore_sample()
+            plans = sample.plans if sample is not None else None
+            if fresh.review is None:
+                # A valid inventory can prove loss of ownership even though
+                # pending recovery or other evidence vetoes authorization.
+                return plans, fresh.reason
+            if fresh.review != shown.observation:
+                return plans, "restore_stop_review_stale"
+            if shown.active != shown.target and type(sample.processes) not in (tuple, list):
+                return plans, "process_observation_unavailable"
+            return plans, None
+
+        try:
+            result = self._driver.restore_for_stop(shown.state, capture)
+        except Exception:
+            return self._halt or self._freeze("driver_failed")
+        except BaseException:
+            self._freeze("driver_interrupted")
+            raise
+        if self._halt:
+            return self._halt
+        if result.status == "frozen":
+            return self._freeze(result.reason, result)
+        if result.status == "paused":
+            return self._pause(result)
+        if result.status == "blocked" and result.reason in (
+                "guard_rejected", "guard_unavailable", "prewrite_active_unavailable"):
+            # The restore transaction could not verify its authority. This
+            # was before submission; preserve the plan and allow only stop.
+            return self._pause(DriverResult("paused", result.reason, result.state))
+        changed = result.status == "applied"
+        if changed or (result.status, result.reason) == ("keep", "already_restored"):
+            self._phase = "stopped"
+            self._stop_review = self._review = self._arm_review = None
+            reason = "restored_and_stopped" if changed else "already_restored"
+            self._halt = SessionResult("stopped", reason, driver=result if changed else None)
+            return self._halt
+        return SessionResult(result.status, result.reason, driver=result)
+
     def stop_session(self, reviewed=None, *, local_choice=None):
-        """Stop this controller only, leaving the power plan and journal alone.
+        """Keep-current is no-write; restoring needs a separate local review.
 
         Shares the tick mutex and refuses a busy call instead of declaring an
-        in-flight write stopped. Does not acquire the app guard or call any
-        port: it cannot reconcile a frozen write, drain another owner, or
-        restart the fenced legacy worker.
+        in-flight write stopped. Keep-current calls no ports. Restore uses the
+        same guarded writer as a tick and cannot reconcile a frozen write,
+        drain another owner, or restart the fenced legacy worker.
         """
         def action():
             if local_choice is None:
+                self._stop_review = self._restore_review = None
                 return SessionResult("unchanged", "session_not_stopped")
+            if local_choice is StopChoice.RESTORE_ROUND:
+                return self._restore_and_stop(reviewed)
             if local_choice is not StopChoice.KEEP_CURRENT:
                 return SessionResult("blocked", "explicit_keep_current_required")
             if self._phase not in self._STOPPABLE:
@@ -280,12 +397,18 @@ class RuleModeController:
             previous_halt = self._halt
             needs_recovery = self._phase == "frozen"
             self._phase = "stopped_recovery_required" if needs_recovery else "stopped"
-            self._review = self._arm_review = None
+            self._review = self._arm_review = self._restore_review = None
             self._halt = SessionResult(self._phase,
                                        previous_halt.reason if needs_recovery else "kept_without_plan_change",
                                        driver=previous_halt.driver if previous_halt else None)
             return self._halt
         return self._serial(action, use_guard=False, allow_halted=True)
+
+    def _pause(self, result):
+        self._phase = "paused"
+        self._review = self._arm_review = self._stop_review = self._restore_review = None
+        self._halt = SessionResult("paused", result.reason, driver=result)
+        return self._halt
 
     def tick(self):
         def action():
@@ -303,10 +426,7 @@ class RuleModeController:
             if result.status == "frozen":
                 return self._freeze(result.reason, result)
             if result.status == "paused":
-                self._phase = "paused"
-                self._review = self._arm_review = self._stop_review = None
-                self._halt = SessionResult("paused", result.reason, driver=result)
-                return self._halt
+                return self._pause(result)
             return SessionResult(result.status, result.reason, driver=result)
         # RuleDriver owns the injected guard at tick time. Avoid reacquiring
         # a non-reentrant desktop guard; the controller lock still serializes.

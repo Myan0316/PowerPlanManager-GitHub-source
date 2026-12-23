@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import support
 from core.rule_book import parse_book
+from core.rule_candidate_store import FILENAME as CANDIDATE_FILENAME, RuleCandidateStore
 from core.rule_mode_change import LocalChoice
 from core.rule_preview import Match
 from core import rule_write_journal
@@ -19,7 +20,7 @@ if not hasattr(ctypes, "WinDLL"):
 
 from desktop import rule_runtime_ports as ports
 from desktop.autoswitch import AutoSwitcher
-from desktop.rule_mode_controller import EnableChoice
+from desktop.rule_mode_controller import EnableChoice, StopChoice
 
 A, B = support.PLAN_A, support.PLAN_B
 C = "33333333-3333-4333-8333-333333333333"
@@ -32,6 +33,7 @@ class AdapterTests(unittest.TestCase):
         self.path = Path(self.stack.enter_context(TemporaryDirectory())) / FILENAME
         self.store = RuleWriteJournal(self.path)
         self.active = A
+        self.plans = (A, B, C)
         self.now = 0
         self.history = self.held = self.unknown = False
         self.mark = Mock(side_effect=lambda target: setattr(self, "unknown", True))
@@ -46,13 +48,14 @@ class AdapterTests(unittest.TestCase):
              "target": B, "restore": "previous", "restore_plan": None, "cooldown": 8}]})
         self.fresh_runtime()
 
-    def fresh_runtime(self):
+    def fresh_runtime(self, read_candidate=None):
         self.unknown = False
         lease = ports.DesktopWriterLease(Mock(), 11)
         self.legacy = AutoSwitcher(guard=self.guard)
         self.runtime = ports.JournaledRuleRuntime(
             journal_path=self.path, lease=lease, app_guard=self.guard, legacy=self.legacy,
-            read_candidate=lambda: ("a" * 64, self.book), read_interlock=lambda: (False, self.unknown),
+            read_candidate=read_candidate or (lambda: ("a" * 64, self.book)),
+            read_interlock=lambda: (False, self.unknown),
             read_ever_armed=lambda: self.history, persist_ever_armed=self.arm, mark_unknown=self.mark,
             clock=lambda: self.now)
         self.controller = self.runtime.controller
@@ -71,7 +74,7 @@ class AdapterTests(unittest.TestCase):
         self.history = True
 
     def inventory(self):
-        return [dict(id=guid, name=guid, active=guid == self.active) for guid in (A, B, C)]
+        return [dict(id=guid, name=guid, active=guid == self.active) for guid in self.plans]
 
     def submit(self, command, target):
         self.assertTrue(self.held and self.history and self.legacy.handoff_quiescent())
@@ -118,6 +121,118 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), original)
         self.command.assert_not_called()
         self.mark.assert_not_called()
+
+    def test_explicit_restore_stop_previews_without_write_then_uses_durable_journal(self):
+        self.prepare()
+        self.select_enable()
+        self.assertEqual(self.controller.tick().status, "applied")
+        before = self.path.read_bytes()
+        shown = self.controller.review_stop_restore().restore_stop_review
+        self.assertEqual((shown.active, shown.target), (B, A))
+        self.assertEqual(self.path.read_bytes(), before)
+        self.command.assert_called_once_with("/setactive", B)
+
+        def submit_restore(command, target):
+            self.assertTrue(self.held and self.legacy.handoff_quiescent())
+            self.assertEqual((command, target), ("/setactive", A))
+            pending = self.runtime.startup_status().record
+            self.assertEqual((pending.state, pending.expected, pending.target, pending.observed),
+                             ("pending", B, A, None))
+            self.active = A
+
+        self.command.side_effect = submit_restore
+        stopped = self.controller.stop_session(shown, local_choice=StopChoice.RESTORE_ROUND)
+        self.assertEqual((stopped.status, stopped.reason), ("stopped", "restored_and_stopped"))
+        record = self.runtime.startup_status().record
+        self.assertEqual((record.state, record.observed), ("confirmed", A))
+        self.assertEqual(self.controller.tick(), stopped)
+        self.assertEqual(self.command.call_count, 2)
+        self.mark.assert_not_called()
+
+    def test_explicit_restore_stop_never_overwrites_external_change_after_flush(self):
+        self.prepare()
+        self.select_enable()
+        self.assertEqual(self.controller.tick().status, "applied")
+        shown = self.controller.review_stop_restore().restore_stop_review
+        self.command.reset_mock()
+        with self._after_durable_pending(lambda: setattr(self, "active", C)):
+            frozen = self.controller.stop_session(shown, local_choice=StopChoice.RESTORE_ROUND)
+        self.assertEqual((frozen.status, frozen.reason), ("frozen", "write_outcome_unknown"))
+        pending = self.runtime.startup_status().record
+        self.assertEqual((pending.state, pending.expected, pending.target), ("pending", B, A))
+        self.assertEqual(self.active, C)
+        self.assertEqual(self.controller.tick(), frozen)
+        self.command.assert_not_called()
+        self.mark.assert_called_once_with(A)
+
+    def _begin_fresh_round(self, *, read_candidate=None):
+        self.path.unlink(missing_ok=True)
+        self.command.reset_mock()
+        self.history, self.active, self.now = False, A, 0
+        self.plans, self.scan.return_value = (A, B, C), {"game.exe"}
+        self.fresh_runtime(read_candidate)
+        self.prepare()
+        self.select_enable()
+        self.assertEqual(self.controller.tick().status, "applied")
+
+    def _assert_paused_restore_stays_latched(self, result, original_journal):
+        self.assertEqual((result.status, result.reason), ("paused", "restore_evidence_unavailable"))
+        self.assertIsNone(result.restore_stop_review)
+        # All authoritative reads become consistent again before the next tick.
+        self.active, self.plans, self.scan.return_value = B, (A, B, C), set()
+        self.assertEqual(self.controller.tick(), result)
+        self.now = 60
+        self.assertEqual(self.controller.tick(), result)
+        self.assertEqual(self.controller.review_stop_restore(), result)
+        keep = self.controller.review_stop().stop_review
+        self.assertEqual(self.controller.stop_session(keep, local_choice=StopChoice.KEEP_CURRENT).status,
+                         "stopped")
+        self.assertEqual((self.active, self.path.read_bytes()), (B, original_journal))
+        self.command.assert_called_once_with("/setactive", B)
+        self.mark.assert_not_called()
+
+    def test_candidate_temporarily_missing_prevents_restore_even_after_identical_file_returns(self):
+        candidate = RuleCandidateStore(self.path.with_name(CANDIDATE_FILENAME))
+        original_rev, _ = candidate.create(self.book)
+        held = candidate.path.with_suffix(".held")
+        for stage in ("review", "confirm"):
+            for loss in ("ownership", "target"):
+                with self.subTest(stage=stage, loss=loss):
+                    self._begin_fresh_round(read_candidate=candidate.read)
+                    before = self.path.read_bytes()
+                    shown = (self.controller.review_stop_restore().restore_stop_review
+                             if stage == "confirm" else None)
+                    candidate.path.rename(held)
+                    try:
+                        self.assertEqual(candidate.read(), (None, None))
+                        if loss == "ownership":
+                            self.active = C
+                        else:
+                            self.plans = (B, C)
+                        result = (self.controller.review_stop_restore() if stage == "review" else
+                                  self.controller.stop_session(shown, local_choice=StopChoice.RESTORE_ROUND))
+                    finally:
+                        held.rename(candidate.path)
+                    self.assertEqual(candidate.read()[0], original_rev)
+                    self._assert_paused_restore_stays_latched(result, before)
+
+    def test_native_restore_capture_gap_or_moving_inventory_stays_paused_after_reads_recover(self):
+        for stage in ("review", "confirm"):
+            for fault in ("unavailable", "changed_between_reads"):
+                with self.subTest(stage=stage, fault=fault):
+                    self._begin_fresh_round()
+                    before = self.path.read_bytes()
+                    shown = (self.controller.review_stop_restore().restore_stop_review
+                             if stage == "confirm" else None)
+                    self.list.side_effect = (OSError("inventory read failed") if fault == "unavailable" else
+                                             [self.inventory(), [dict(id=guid, name=guid, active=guid == C)
+                                                                for guid in self.plans]])
+                    try:
+                        result = (self.controller.review_stop_restore() if stage == "review" else
+                                  self.controller.stop_session(shown, local_choice=StopChoice.RESTORE_ROUND))
+                    finally:
+                        self.list.side_effect = self.inventory
+                    self._assert_paused_restore_stays_latched(result, before)
 
     def test_possible_submission_then_restart_never_replays_even_when_target_matches(self):
         self.prepare()

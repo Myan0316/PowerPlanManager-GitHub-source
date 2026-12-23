@@ -8,7 +8,7 @@ and stopping/replacing a running configuration belong to future integration.
 from dataclasses import dataclass, replace
 from threading import Lock
 
-from core.rule_runtime import LiveState, WriteIntent, confirm_write, note_override, plan_tick
+from core.rule_runtime import LiveState, WriteIntent, confirm_write, note_override, plan_stop_restore, plan_tick
 from core.validation import resolve_guid
 
 
@@ -91,6 +91,9 @@ class RuleDriver:
         except Exception:
             self._interrupt_absence()
             return self._result("blocked", "snapshot_unavailable")
+        return self._apply(decision)
+
+    def _apply(self, decision):
         self._state = decision.state
         intent = decision.intent
         if intent is None:
@@ -134,7 +137,7 @@ class RuleDriver:
             raise
         return self._result("applied", intent.reason)
 
-    def tick(self):
+    def _run(self, advance):
         if not self._lock.acquire(blocking=False):
             return self._result("busy", "driver_busy")
         try:
@@ -147,7 +150,7 @@ class RuleDriver:
                         self._interrupt_absence()
                         result = self._result("blocked", "guard_rejected")
                     else:
-                        result = self._advance()
+                        result = advance()
             except Exception:
                 if self._halt:
                     return self._result(*self._halt)
@@ -166,3 +169,33 @@ class RuleDriver:
             return result
         finally:
             self._lock.release()
+
+    def tick(self):
+        return self._run(self._advance)
+
+    def restore_for_stop(self, expected_state, capture):
+        """Trusted controller's one action, through the same guarded writer.
+
+        capture() supplies (plans, refusal); a refusal never permits a write.
+        Verified plans still record external takeover or restore-target loss
+        even when a different part of capture rejected the requested action.
+        The controller owns the local stop review and terminal stop state.
+        """
+        def advance():
+            plans, refusal = capture()
+            if refusal == "restore_evidence_unavailable":
+                return self._stop("paused", refusal)
+            decision = plan_stop_restore(self._state, plans)
+            if decision.reason == "inventory_unverified":
+                return self._stop("paused", "restore_evidence_unavailable")
+            if decision.status == "paused":
+                return self._stop(decision.status, decision.reason)
+            if decision.status == "held":
+                return self._apply(decision)
+            if self._state != expected_state:
+                return self._result("blocked", "restore_stop_review_stale")
+            if refusal is not None:
+                return self._result("blocked", refusal)
+            return self._apply(decision)
+
+        return self._run(advance)

@@ -6,6 +6,7 @@ import unittest
 import support
 from core.rule_book import parse_book
 from core.rule_mode_change import LegacyRound, LiveEvidence, LocalChoice
+from core.rule_preview import Match
 from desktop.rule_mode_controller import EnableChoice, RuleModeController, SessionSnapshot, StopChoice
 
 A, B = support.PLAN_A, support.PLAN_B
@@ -18,6 +19,7 @@ class Ports:
         self.live = LiveEvidence("legacy", 1, 2)
         self.revision = "a" * 64
         self.pending = False
+        self.plans = (A, B, C)
         self.now = 0
         self.apps = [{"name": "game.exe"}]
         self.stopped = False
@@ -49,7 +51,7 @@ class Ports:
 
     def source(self):
         assert self.guard_held
-        inventory = [{"id": guid, "name": guid, "active": guid == self.active} for guid in (A, B, C)]
+        inventory = [{"id": guid, "name": guid, "active": guid == self.active} for guid in self.plans]
         return SessionSnapshot(self.revision, self.book, inventory, self.live, self.apps, self.now, self.pending)
 
     def stop(self):
@@ -247,6 +249,212 @@ class RuleModeControllerTests(unittest.TestCase):
         self.assertEqual(port.select(), result)
         self.assertEqual(port.enable(), result)
         self.assertEqual((port.active, port.pending, port.stops, port.writes), (B, True, 1, [(B, A)]))
+
+    def test_explicit_stop_restores_first_winner_policy_after_handoff_only_once(self):
+        port = Ports()
+        game, = port.book.rules
+        high = replace(game, id="5dddaf3f-8031-496f-bca5-d257c66efc60", order=1,
+                       matches=(Match.filename("render.exe"),), target=C, restore="plan", restore_plan=B)
+        port.book = replace(port.book, rules=(high, replace(game, order=2)))
+        port.select()
+        port.enable()
+        self.assertEqual(port.controller.tick().reason, "first_winner")
+        port.apps.append({"name": "render.exe"})
+        self.assertEqual(port.controller.tick().reason, "handoff")
+        shown = port.controller.review_stop_restore().restore_stop_review
+        self.assertEqual((shown.active, shown.target), (C, A))
+        self.assertEqual(port.writes, [(B, A), (C, B)])
+        stopped = port.controller.stop_session(shown, local_choice=StopChoice.RESTORE_ROUND)
+        self.assertEqual((stopped.status, stopped.reason), ("stopped", "restored_and_stopped"))
+        self.assertEqual(port.controller.tick(), stopped)
+        self.assertEqual(port.controller.stop_session(shown, local_choice=StopChoice.RESTORE_ROUND).status,
+                         "blocked")
+        self.assertEqual((port.active, port.stops, port.writes), (A, 1, [(B, A), (C, B), (A, C)]))
+
+    def test_already_on_round_restore_target_stops_without_retry_or_write(self):
+        port = Ports()
+        port.active = B
+        port.select()
+        port.enable()
+        self.assertEqual(port.controller.tick().status, "keep")
+        shown = port.controller.review_stop_restore().restore_stop_review
+        self.assertEqual((shown.active, shown.target), (B, B))
+        stopped = port.controller.stop_session(shown, local_choice=StopChoice.RESTORE_ROUND)
+        self.assertEqual((stopped.status, stopped.reason), ("stopped", "already_restored"))
+        self.assertEqual(port.controller.tick(), stopped)
+        self.assertEqual(port.writes, [])
+
+    def test_restore_requires_same_live_review_and_cancel_discards_it(self):
+        port = Ports()
+        self.assertEqual(port.controller.review_stop_restore().reason, "no_enabled_round_to_restore")
+        port.select()
+        port.enable()
+        self.assertEqual(port.controller.review_stop_restore().reason, "no_enabled_round_to_restore")
+        port.controller.tick()
+        shown = port.controller.review_stop_restore().restore_stop_review
+        self.assertEqual(port.controller.stop_session(replace(shown), local_choice=StopChoice.RESTORE_ROUND).reason,
+                         "restore_stop_review_required")
+        shown = port.controller.review_stop_restore().restore_stop_review
+        self.assertEqual(port.controller.stop_session(shown).reason, "session_not_stopped")
+        self.assertEqual(port.controller.stop_session(shown, local_choice=StopChoice.RESTORE_ROUND).reason,
+                         "restore_stop_review_required")
+        self.assertEqual(port.writes, [(B, A)])
+
+    def test_restore_refuses_stale_or_unknown_evidence_without_new_write(self):
+        for change, reason in (({"revision": "b" * 64}, "selected_candidate_or_legacy_config_changed"),
+                               ({"pending": True}, "legacy_operation_pending"),
+                               ({"apps": None}, "process_observation_unavailable"),
+                               ({"live": LiveEvidence("legacy", 1, 3)}, "restore_stop_review_stale")):
+            with self.subTest(change=change):
+                port = Ports()
+                port.select()
+                port.enable()
+                port.controller.tick()
+                shown = port.controller.review_stop_restore().restore_stop_review
+                for key, value in change.items():
+                    setattr(port, key, value)
+                result = port.controller.stop_session(shown, local_choice=StopChoice.RESTORE_ROUND)
+                self.assertEqual((result.status, result.reason), ("blocked", reason))
+                self.assertEqual(port.controller.phase, "enabled_session")
+                self.assertEqual(port.writes, [(B, A)])
+
+    def test_explicit_restore_pause_persists_after_unavailable_guard_or_prewrite_read(self):
+        for stage in ("review_guard", "confirm_guard", "prewrite"):
+            with self.subTest(stage=stage):
+                port = Ports()
+                port.select()
+                port.enable()
+                port.controller.tick()
+                shown = (port.controller.review_stop_restore().restore_stop_review
+                         if stage != "review_guard" else None)
+                reason = "prewrite_active_unavailable" if stage == "prewrite" else "guard_rejected"
+                if stage == "prewrite":
+                    port.read_hook = lambda: None
+                else:
+                    port.guard_allowed = False
+                result = (port.controller.review_stop_restore() if stage == "review_guard" else
+                          port.controller.stop_session(shown, local_choice=StopChoice.RESTORE_ROUND))
+                self.assertEqual((result.status, result.reason), ("paused", reason))
+                port.read_hook, port.guard_allowed, port.apps = None, True, []
+                self.assertEqual(port.controller.tick(), result)
+                port.now = 60
+                self.assertEqual(port.controller.tick(), result)
+                keep = port.controller.review_stop().stop_review
+                self.assertEqual(port.controller.stop_session(keep, local_choice=StopChoice.KEEP_CURRENT).status,
+                                 "stopped")
+                self.assertEqual((port.active, port.writes), (B, [(B, A)]))
+
+    def test_restore_records_external_takeover_even_when_other_evidence_vetoes(self):
+        for stage in ("review", "confirm"):
+            for veto in ("pending", "uncertain_write", "candidate_changed"):
+                with self.subTest(stage=stage, veto=veto):
+                    port = Ports()
+                    port.select()
+                    port.enable()
+                    port.controller.tick()
+                    shown = (port.controller.review_stop_restore().restore_stop_review
+                             if stage == "confirm" else None)
+                    previous_revision, previous_live = port.revision, port.live
+                    port.active = C
+                    if veto == "pending":
+                        port.pending = True
+                    elif veto == "uncertain_write":
+                        port.live = replace(port.live, write_unconfirmed=True)
+                    else:
+                        port.revision = "b" * 64
+                    result = (port.controller.review_stop_restore() if stage == "review" else
+                              port.controller.stop_session(shown, local_choice=StopChoice.RESTORE_ROUND))
+                    self.assertEqual((result.status, result.reason), ("held", "external_override"))
+                    self.assertIsNone(result.restore_stop_review)
+                    port.active = B  # outside writer returns to the old GUID before the next tick
+                    port.pending, port.live, port.revision = False, previous_live, previous_revision
+                    port.apps = []
+                    self.assertEqual(port.controller.tick().status, "cooldown")
+                    port.now = 8
+                    self.assertEqual(port.controller.tick().reason, "manual_override")
+                    self.assertEqual((port.active, port.writes), (B, [(B, A)]))
+
+    def test_restore_target_removal_pauses_session_even_if_same_id_reappears(self):
+        for stage in ("review", "confirm"):
+            for pending in (False, True):
+                with self.subTest(stage=stage, pending=pending):
+                    port = Ports()
+                    port.select()
+                    port.enable()
+                    port.controller.tick()
+                    shown = (port.controller.review_stop_restore().restore_stop_review
+                             if stage == "confirm" else None)
+                    port.plans, port.pending = (B, C), pending
+                    result = (port.controller.review_stop_restore() if stage == "review" else
+                              port.controller.stop_session(shown, local_choice=StopChoice.RESTORE_ROUND))
+                    self.assertEqual((result.status, result.reason), ("paused", "restore_missing"))
+                    self.assertIsNone(result.restore_stop_review)
+                    self.assertEqual(port.controller.phase, "paused")
+                    port.plans, port.pending, port.apps = (A, B, C), False, []
+                    self.assertEqual(port.controller.tick(), result)
+                    port.now = 60
+                    self.assertEqual(port.controller.tick(), result)
+                    self.assertEqual(port.controller.review_stop_restore(), result)
+                    self.assertEqual((port.active, port.writes), (B, [(B, A)]))
+                    keep = port.controller.review_stop().stop_review
+                    self.assertEqual(port.controller.stop_session(keep, local_choice=StopChoice.KEEP_CURRENT).status,
+                                     "stopped")
+                    self.assertEqual(port.writes, [(B, A)])
+
+    def test_restore_latches_external_takeover_during_review_or_confirmation(self):
+        for transfer in ("review", "capture", "prewrite"):
+            with self.subTest(transfer=transfer):
+                port = Ports()
+                port.select()
+                port.enable()
+                port.controller.tick()
+                if transfer == "review":
+                    port.active = C
+                checked = port.controller.review_stop_restore()
+                if transfer == "review":
+                    self.assertIsNone(checked.restore_stop_review)
+                    result = checked
+                else:
+                    if transfer == "capture":
+                        port.active = C
+                    else:
+                        def external():
+                            port.active = C
+                            return C
+                        port.read_hook = external
+                    result = port.controller.stop_session(checked.restore_stop_review,
+                                                          local_choice=StopChoice.RESTORE_ROUND)
+                self.assertEqual(result.status, "held")
+                self.assertEqual((port.active, port.writes), (C, [(B, A)]))
+                port.read_hook = None
+                port.active = B  # externally returns to the formerly owned plan
+                self.assertEqual(port.controller.tick().reason, "manual_override")
+                port.apps = []
+                self.assertEqual(port.controller.tick().status, "cooldown")
+                port.now = 8
+                self.assertEqual(port.controller.tick().reason, "manual_override")
+                self.assertEqual(port.writes, [(B, A)])
+
+    def test_restore_uncertain_after_command_freezes_no_replay_and_keep_still_works(self):
+        port = Ports()
+        port.select()
+        port.enable()
+        port.controller.tick()
+        shown = port.controller.review_stop_restore().restore_stop_review
+        def uncertain(target, _):
+            self.assertEqual(port.controller.tick().status, "busy")
+            port.active = target
+            raise TimeoutError("write may already have happened")
+        port.write_hook = uncertain
+        result = port.controller.stop_session(shown, local_choice=StopChoice.RESTORE_ROUND)
+        self.assertEqual((result.status, result.reason), ("frozen", "write_outcome_unknown"))
+        self.assertEqual(port.controller.tick(), result)
+        self.assertEqual(port.controller.stop_session(shown, local_choice=StopChoice.RESTORE_ROUND).status,
+                         "blocked")
+        keep = port.controller.review_stop().stop_review
+        stopped = port.controller.stop_session(keep, local_choice=StopChoice.KEEP_CURRENT)
+        self.assertEqual(stopped.status, "stopped_recovery_required")
+        self.assertEqual((port.active, port.writes), (A, [(B, A), (A, B)]))
 
     def test_stop_is_explicit_and_never_calls_the_guard_or_ports(self):
         port = Ports()

@@ -7,6 +7,7 @@ expected active plan under its write guard, and never replay an uncertain write.
 from dataclasses import dataclass, replace
 import math
 
+from core.rule_activation_review import _inventory
 from core.rule_preview import Round, preview_rules
 
 
@@ -73,6 +74,29 @@ def note_override(state):
         return state
     return _state(state, replace(current, policy=replace(current.policy, overridden=True),
                                  absent_since=None))
+
+
+def plan_stop_restore(state, plans):
+    """Plan an explicit stop using this round's first-winner restore target."""
+    current = state.round
+    if current is None:
+        return Decision("blocked", "no_round_to_restore", state)
+    inventory, active = _inventory(plans)
+    target = current.policy.restore_target
+    if active is None:
+        return Decision("blocked", "inventory_unverified", state)
+    # A verified removal invalidates this session's authority to restore.
+    # Seeing the same GUID later does not undo this observation.
+    if target not in inventory:
+        return Decision("paused", "restore_missing", state)
+    if current.policy.overridden:
+        return Decision("held", "manual_override", state)
+    if active != current.last_confirmed_active:
+        return Decision("held", "external_override", note_override(state))
+    if target == active:
+        # Do not clear the round until the enclosing controller has stopped.
+        return Decision("keep", "already_restored", state)
+    return _write(state, active, target, None, "explicit_stop_restore")
 
 
 def plan_tick(state, rules, plans, processes, now):
