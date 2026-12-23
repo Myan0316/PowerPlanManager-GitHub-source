@@ -5,15 +5,17 @@ authority and cannot rule out an ABA change between observations.
 """
 
 from collections import ChainMap
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 import ctypes
 from dataclasses import dataclass, replace
+import io
 import os
 import re
+import subprocess
 import sys
 import sysconfig
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import support  # noqa: F401  test path bootstrap
@@ -33,6 +35,10 @@ _UTF16 = ctypes.c_uint16
 _U32 = ctypes.c_uint32
 _STATUS = ctypes.c_int32
 _HANDLE = ctypes.c_void_p
+_WORKER_ENTRY = "--ppm-hosted-system-child-worker"
+_WORKER_TIMEOUT = 20
+_WORKER_PENDING_EXIT = 87
+_PASS_MARKER = "PPM_NATIVE_RULE_PROFILE_CHILD_PASS scope=existing_system_child sibling=not_found writes=none"
 
 
 def _opted_in(environ, platform, width, architecture):
@@ -106,23 +112,6 @@ def _invoke_open(create_file, parent, name, on_pending):
     return _OpenResult(status, output.value, io.result.status, io.information)
 
 
-def _native_open_port():
-    nt = ctypes.WinDLL("ntdll.dll", winmode=0x800)
-    create_file = nt.NtCreateFile
-    create_file.restype = _STATUS
-    create_file.argtypes = [ctypes.POINTER(_HANDLE), _U32, ctypes.POINTER(_ObjectAttributes),
-                            ctypes.POINTER(_IoStatusBlock), ctypes.c_void_p, _U32, _U32,
-                            _U32, _U32, ctypes.c_void_p, _U32]
-
-    def on_pending():
-        try:
-            os.write(2, b"Unexpected pending synchronous NT open; native observation aborted.\n")
-        finally:
-            os._exit(1)
-
-    return lambda parent, name: _invoke_open(create_file, parent, name, on_pending)
-
-
 @contextmanager
 def _owned_nt_open(open_nt, close, parent, name, reserved):
     result = open_nt(parent, name)
@@ -193,9 +182,55 @@ def _prove_relative_child(ports, open_nt, drive, absent):
                      "requires separately opted-in hosted Windows x64 read-only child test")
 class WindowsRelativeDirectoryChildTests(unittest.TestCase):
     def test_existing_system_child_and_uncreated_sibling(self):
-        _prove_relative_child(fixture._native_ports(), _native_open_port(), os.environ.get("SystemDrive"),
-                              "ppm-ci-absent-" + uuid4().hex)
-        print("PPM_NATIVE_RULE_PROFILE_CHILD_PASS scope=existing_system_child sibling=not_found writes=none", flush=True)
+        _run_hosted_child_worker()
+
+
+def _worker_command():
+    return [sys.executable, "-E", "-S", "-B", "-X", "utf8", os.path.abspath(__file__), _WORKER_ENTRY]
+
+
+def _run_hosted_child_worker():
+    # subprocess.run kills and waits for this explicitly-owned child on its
+    # communication timeout. The worker doesn't launch any descendants.
+    try:
+        result = subprocess.run(_worker_command(), stdin=subprocess.DEVNULL, capture_output=True,
+                                encoding="utf-8", timeout=_WORKER_TIMEOUT, close_fds=True, check=False)
+    except subprocess.TimeoutExpired:
+        raise AssertionError("the dedicated native worker timed out") from None
+    except (OSError, UnicodeError):
+        raise AssertionError("could not obtain the dedicated native worker result") from None
+    if result.returncode == _WORKER_PENDING_EXIT:
+        raise AssertionError("the dedicated native worker stopped on unexpected pending I/O")
+    if result.returncode != 0 or result.stderr != "" or result.stdout != _PASS_MARKER + "\n":
+        raise AssertionError("the dedicated native worker did not return exact successful evidence")
+    # Do not synthesize, or forward partial output from a failed worker.
+    sys.stdout.write(result.stdout)
+
+
+def _native_worker():
+    # This mode is only entered by the standalone script in a new interpreter;
+    # calling a test method directly or importing this module cannot enter it.
+    if (__name__ != "__main__" or sys.argv[1:] != [_WORKER_ENTRY]
+            or not _opted_in(os.environ, sys.platform, ctypes.sizeof(_HANDLE), sysconfig.get_platform())):
+        return 2
+
+    def on_pending():
+        # Native buffers must remain live until the dedicated worker exits.
+        # The unittest runner lives in a different process and observes this exit.
+        os._exit(_WORKER_PENDING_EXIT)
+
+    nt = ctypes.WinDLL("ntdll.dll", winmode=0x800)
+    create_file = nt.NtCreateFile
+    create_file.restype = _STATUS
+    create_file.argtypes = [ctypes.POINTER(_HANDLE), _U32, ctypes.POINTER(_ObjectAttributes),
+                            ctypes.POINTER(_IoStatusBlock), ctypes.c_void_p, _U32, _U32,
+                            _U32, _U32, ctypes.c_void_p, _U32]
+    _prove_relative_child(fixture._native_ports(),
+                          lambda parent, name: _invoke_open(create_file, parent, name, on_pending),
+                          os.environ.get("SystemDrive"),
+                          "ppm-ci-absent-" + uuid4().hex)
+    print(_PASS_MARKER, flush=True)
+    return 0
 
 
 class RelativeDirectoryChildContractTests(unittest.TestCase):
@@ -320,3 +355,59 @@ class RelativeDirectoryChildContractTests(unittest.TestCase):
         env["PPM_CI_RULE_PROFILE_CHILD_READ"] = "1"
         self.assertTrue(_opted_in(env, "win32", 8, "win-amd64"))
         self.assertFalse(_opted_in({**env, "RUNNER_ENVIRONMENT": "self-hosted"}, "win32", 8, "win-amd64"))
+
+    def test_direct_method_uses_only_one_isolated_subprocess_and_forwards_original_marker(self):
+        stdout = io.StringIO()
+        worker_result = subprocess.CompletedProcess([], 0, _PASS_MARKER + "\n", "")
+        test = WindowsRelativeDirectoryChildTests("test_existing_system_child_and_uncreated_sibling")
+        with patch.object(subprocess, "run", return_value=worker_result) as spawn, patch.object(
+                fixture, "_native_ports", side_effect=AssertionError("parent loaded Win32")) as native, redirect_stdout(stdout):
+            test.test_existing_system_child_and_uncreated_sibling()
+        spawn.assert_called_once_with([sys.executable, "-E", "-S", "-B", "-X", "utf8", os.path.abspath(__file__), _WORKER_ENTRY],
+                                      stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=20,
+                                      close_fds=True, check=False)
+        native.assert_not_called()
+        self.assertEqual(stdout.getvalue(), worker_result.stdout)
+
+    def test_worker_failure_pending_timeout_or_bad_marker_never_affect_parent_or_forward_evidence(self):
+        emitted = _PASS_MARKER + "\n"
+        for code, output, stderr, message in (
+                (_WORKER_PENDING_EXIT, emitted, "", "unexpected pending"),
+                (1, emitted, "an unapproved worker trace", "did not return"),
+                (0, "", "", "did not return"),
+                (0, emitted * 2, "", "did not return"),
+                (0, emitted, "extra worker diagnostics", "did not return")):
+            with self.subTest(code=code, message=message):
+                forwarded = io.StringIO()
+                with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], code, output, stderr)), redirect_stdout(forwarded):
+                    with self.assertRaisesRegex(AssertionError, message):
+                        _run_hosted_child_worker()
+                self.assertEqual(forwarded.getvalue(), "")
+        for fail, message in ((subprocess.TimeoutExpired("mock", 20, output=emitted.encode()), "timed out"),
+                              (OSError("private launch details"), "could not obtain")):
+            forwarded = io.StringIO()
+            with patch.object(subprocess, "run", side_effect=fail), redirect_stdout(forwarded):
+                with self.assertRaisesRegex(AssertionError, message):
+                    _run_hosted_child_worker()
+            self.assertEqual(forwarded.getvalue(), "")
+
+    def test_imported_worker_entry_cannot_invoke_native_even_if_flag_and_argv_are_set(self):
+        with patch.object(sys, "argv", [__file__, _WORKER_ENTRY]), patch(
+                __name__ + "._opted_in", return_value=True), patch.object(
+                ctypes, "WinDLL", create=True, side_effect=AssertionError("native DLL load from imported entry")) as native:
+            self.assertEqual(_native_worker(), 2)
+        native.assert_not_called()
+
+    def test_actual_worker_command_refuses_without_hosted_opt_in(self):
+        # Exercises script dispatch in a real second process, with a negative
+        # flag so it never loads Windows APIs, even on an opted-in CI runner.
+        env = dict(os.environ, PPM_CI_RULE_PROFILE_CHILD_READ="0")
+        result = subprocess.run(_worker_command(), stdin=subprocess.DEVNULL, capture_output=True,
+                                encoding="utf-8", timeout=20, close_fds=True, env=env, check=False)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "", ""))
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == [_WORKER_ENTRY]:
+        raise SystemExit(_native_worker())
+    unittest.main()
