@@ -3,6 +3,8 @@
 from dataclasses import replace
 import unittest
 
+import support  # Adds the repository source tree for standalone discovery.
+
 from desktop.rule_profile_binding import (
     ChildState, DirectoryChain, DirectoryIdentity, ProfileSnapshot, ProfileStatus,
     TokenSnapshot, validate_profile,
