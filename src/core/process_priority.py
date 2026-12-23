@@ -1,7 +1,7 @@
 """One explicitly confirmed priority round for an already owned process.
 
 There is no process discovery, native writer, or PID-based reopening here.
-See BATCH_5C_PROCESS_PRIORITY.md for the retained-port and writer requirements.
+The retained process handle and verified writer boundary are required by this contract.
 """
 
 from dataclasses import dataclass

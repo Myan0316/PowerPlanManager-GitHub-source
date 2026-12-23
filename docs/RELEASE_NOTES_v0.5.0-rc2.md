@@ -19,7 +19,7 @@
 
 ## 验收与使用
 
-新增真实电源计划副本、普通权限桌面与托盘循环、分发标记、干净机和连续资源采样的验收工具。具体步骤见 [Windows 验收说明](WINDOWS_ACCEPTANCE.md)，用例和判定仍以 [RC2 验收要求](REQUIREMENTS_v0.5.0-rc2.md) 和 [审查规则](REVIEW_RULES.md) 为准。自动化报告分别记录已执行、失败及缺少环境的项目。
+新增真实电源计划副本、普通权限桌面与托盘循环、分发标记、干净机和连续资源采样的验收工具。运行步骤、必需实机证据与判定见 [Windows 验收说明](WINDOWS_ACCEPTANCE.md)。自动化报告分别记录已执行、失败及缺少环境的项目。
 
 完整解压后，以普通用户身份运行 `PowerPlanManager.exe`，保留同目录的 `_internal` 文件夹。需要 Windows x64、.NET Framework 4.8 和 WebView2 Evergreen Runtime；运行程序不需要安装 Python。
 

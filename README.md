@@ -97,7 +97,9 @@ pwsh -NoProfile -File scripts/export-source.ps1
 pwsh -NoProfile -File scripts/publish-release.ps1
 ```
 
-版本唯一来源为 `src/core/version.py`。GitHub Actions 在推送或 PR 时运行测试并构建便携包。浏览器模拟只验证界面。最终程序包的真实桌面、电源副本、干净机和长稳验证见 [Windows 验收说明](docs/WINDOWS_ACCEPTANCE.md) 和 [验收用例](docs/REQUIREMENTS_v0.5.0-rc2.md)。
+版本唯一来源为 `src/core/version.py`。GitHub Actions 在推送或 PR 时运行测试并构建便携包。浏览器模拟只验证界面。最终程序包的真实桌面、电源副本、干净机和长稳验证见 [Windows 验收说明](docs/WINDOWS_ACCEPTANCE.md)。
+
+内部开发资料独立维护；此处仅公开使用和构建验收必要信息。
 
 ## 项目结构
 
@@ -105,7 +107,7 @@ pwsh -NoProfile -File scripts/publish-release.ps1
 src/          应用源码（core 业务逻辑、desktop 桌面端与桥接、web 前端界面）
 tests/        Python 单元测试、前端交互回归与 Windows 实机检查脚本
 scripts/      环境检查、便携包构建、源码导出与发布校验脚本
-docs/         使用指南与各版本发布说明
+docs/         使用指南、发布说明与公开 Windows 验收入口
 ```
 
 ## 许可
