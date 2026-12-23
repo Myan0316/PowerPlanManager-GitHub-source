@@ -1,5 +1,6 @@
 """Candidate persistence tests use only disposable files and inert drafts."""
 from copy import deepcopy
+import ctypes
 from dataclasses import replace
 from hashlib import sha256
 import json
@@ -185,6 +186,21 @@ class RuleCandidateStoreTests(unittest.TestCase):
         self.assertEqual(self.store.read(), (None, None))
         self.store.create(replace(self.book, interval_seconds=4))
         self.assertEqual(captured[0].read_bytes(), original)
+
+    def test_win32_absolute_rename_record_uses_null_root_and_never_replaces(self):
+        class Header(ctypes.Structure):
+            _fields_ = [("flags", ctypes.c_uint32), ("root", ctypes.c_void_p),
+                        ("length", ctypes.c_uint32), ("filename", ctypes.c_uint16)]
+
+        target = r"\\?\C:\用户\PowerPlanManagerrchived-auto-rules-test.json"
+        packet = module._win32_rename_record(target)
+        header = Header.from_buffer(packet)
+        self.assertEqual(header.flags, 0)
+        self.assertIsNone(header.root)
+        encoded = target.encode("utf-16-le")
+        self.assertEqual(header.length, len(encoded))
+        offset = Header.filename.offset
+        self.assertEqual(packet.raw[offset:offset + header.length + 2], encoded + bytes(2))
 
     @unittest.skipUnless(os.name == "nt", "requires real Windows NTFS")
     def test_native_archive_on_windows_never_replaces_existing_archive(self):

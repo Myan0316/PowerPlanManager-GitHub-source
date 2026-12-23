@@ -60,12 +60,32 @@ def _candidate_writer_lock(path):
     return _writer_lock(path.with_name(f".{path.name}.lock"))
 
 
+def _win32_rename_record(target):
+    """Pack Win32 FILE_RENAME_INFO for an absolute, non-replacing rename."""
+    import ctypes
+
+    class RenameInfo(ctypes.Structure):
+        _fields_ = [("flags", ctypes.c_uint32), ("root", ctypes.c_void_p),
+                    ("length", ctypes.c_uint32), ("name", ctypes.c_uint16)]
+
+    filename = target.encode("utf-16-le")
+    record = ctypes.create_string_buffer(max(ctypes.sizeof(RenameInfo),
+                                            RenameInfo.name.offset + len(filename) + 2))
+    info = RenameInfo.from_buffer(record)
+    # ReplaceIfExists is FALSE (the first union is zero); RootDirectory must
+    # remain NULL for this Win32 absolute-path form. Length excludes the NUL.
+    info.length = len(filename)
+    ctypes.memmove(ctypes.addressof(record) + RenameInfo.name.offset, filename, len(filename))
+    return record
+
+
 def _windows_archive(source, destination, expected):
     """Validate and rename the same locked NTFS file object, without replacement.
 
     Win32 CreateFileW sharing prevents any other open writer or deleter until
-    this handle closes. FILE_RENAME_INFO binds the destination to an already
-    opened directory, with ReplaceIfExists false. Never use pathname unlink.
+    this handle closes. Win32 FILE_RENAME_INFO uses an absolute target and
+    ReplaceIfExists false; the parent and its named ancestors stay pinned
+    against rename until this operation ends. Never use pathname unlink.
     """
     if os.name != "nt":
         raise ValueError("当前平台无法保证安全归档，待用文件未移动。")
@@ -92,6 +112,7 @@ def _windows_archive(source, destination, expected):
     drive_type = proc("GetDriveTypeW", uint, w.LPCWSTR)
     invalid = pointer(-1).value
     source_handle = None
+    ancestors = []
     # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, read/write sharing (no delete), OPEN_EXISTING,
     # BACKUP_SEMANTICS | OPEN_REPARSE_POINT. Holding it blocks directory rename.
     directory = open_file(str(source.parent), 0x81, 3, None, 3, 0x02200000, None)
@@ -123,6 +144,23 @@ def _windows_archive(source, destination, expected):
         fs = ctypes.create_unicode_buffer(32)
         if not volume(directory, None, 0, None, None, None, fs, len(fs)) or fs.value.upper() != "NTFS":
             raise ValueError("仅支持在本机固定 NTFS 磁盘归档，待用文件未移动。")
+        # FILE_RENAME_INFO with a relative name and non-NULL RootDirectory
+        # failed in the Windows runner. Use the canonical absolute path from
+        # the opened parent, but keep each named ancestor open without delete
+        # sharing so the absolute destination cannot move to another directory.
+        # The volume root (whose Path.name is empty) cannot be renamed.
+        for ancestor in reversed(Path(parent).parents):
+            if not ancestor.name:
+                continue
+            handle = open_file(str(ancestor), 0x80, 3, None, 3, 0x02200000, None)
+            if handle in (None, invalid):
+                raise ctypes.WinError(ctypes.get_last_error())
+            ancestors.append(handle)
+            check_type(handle, True)
+            if os.path.normcase(resolved(handle)) != os.path.normcase(str(ancestor)):
+                raise ValueError("待用文件的目录已变化，未移动。")
+        if os.path.normcase(resolved(directory)) != os.path.normcase(parent):
+            raise ValueError("待用文件的目录已变化，未移动。")
         # GENERIC_READ | DELETE, FILE_SHARE_READ only, OPEN_EXISTING, no reparse.
         source_handle = open_file(str(source), 0x80010000, 1, None, 3, 0x00200000, None)
         if source_handle in (None, invalid):
@@ -142,19 +180,14 @@ def _windows_archive(source, destination, expected):
             raise ValueError("待用配置已变化，请重新查看后再归档。")
         _decode(value)
 
-        class RenameInfo(ctypes.Structure):
-            _fields_ = [("flags", uint), ("root", handle_type), ("length", uint), ("name", ctypes.c_uint16)]
-
-        filename = destination.name.encode("utf-16-le")
-        record = ctypes.create_string_buffer(max(ctypes.sizeof(RenameInfo), RenameInfo.name.offset + len(filename) + 2))
-        info = RenameInfo.from_buffer(record)
-        info.flags, info.root, info.length = 0, directory, len(filename)
-        ctypes.memmove(ctypes.addressof(record) + RenameInfo.name.offset, filename, len(filename))
+        record = _win32_rename_record(os.path.join(parent, destination.name))
         if not rename(source_handle, 3, record, len(record)):  # FileRenameInfo, no replacement
             raise ctypes.WinError(ctypes.get_last_error())
     finally:
         if source_handle not in (None, invalid):
             close(source_handle)
+        for handle in reversed(ancestors):
+            close(handle)
         close(directory)
 
 
