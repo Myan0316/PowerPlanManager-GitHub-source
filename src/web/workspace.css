@@ -23,6 +23,16 @@ button:enabled:active { box-shadow: inset 0 0 0 100vmax color-mix(in srgb, var(-
   :is(#panel, #settings, #management, #tools-menu)[open] {
     animation: ppm-local-panel-enter 120ms ease-out;
   }
+  .workspace-route-entering { animation: ppm-local-panel-enter 140ms ease-out; }
+  /* Keep the native checkbox, select popup and their keyboard handling. */
+  #preferences .toggle:enabled { transition: background-color 140ms ease-out, border-color 140ms ease-out; }
+  #preferences .toggle:enabled::before { transition: transform 140ms ease-out, background-color 140ms ease-out; }
+  select:enabled:not([aria-invalid=true]):not(.modified) { transition: border-color 140ms ease-out; }
+  :is(#normal-view, #editor-view, #settings, #panel) select:enabled:not([aria-invalid=true]):not(.modified):is(:hover,:focus-visible) {
+    border-color: var(--ink);
+  }
+  #preferences .app-menu:not([hidden]) { animation: ppm-local-panel-enter 120ms ease-out; }
+  details.workspace-details-entering[open] { animation: ppm-local-panel-enter 120ms ease-out; }
   @keyframes ppm-local-panel-enter {
     from { opacity: .96; }
     to { opacity: 1; }

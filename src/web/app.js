@@ -119,7 +119,7 @@ function duration(seconds) {
   return parts.join(" ");
 }
 
-function render() {
+function render(createdPlanId) {
   const plan = plans.find(item => item.id === selected);
   const active = planStatus === "ready" ? plans.find(item => item.active) : undefined;
   const isActive = !!plan && plan.id === active?.id;
@@ -127,6 +127,7 @@ function render() {
   el("active-plan").textContent = active?.name ?? "无法确认";
   const list = el("plans");
   list.dataset.status = planStatus;
+  list.dataset.reading = String(busy && planStatus === "loading");
   const previousScroll = list.scrollTop;
   list.replaceChildren(...plans.map(item => {
     const button = document.createElement("button");
@@ -159,6 +160,15 @@ function render() {
   }));
   filterPlans();
   list.scrollTop = previousScroll;
+  if (createdPlanId && matchMedia("(prefers-reduced-motion: no-preference) and (forced-colors: none)").matches) {
+    const row = [...list.children].find(button => button.dataset.id === createdPlanId);
+    if (row?.checkVisibility?.()) {
+      const clear = () => { delete row.dataset.createdFeedback; };
+      row.addEventListener("animationend", clear, {once: true});
+      row.addEventListener("animationcancel", clear, {once: true});
+      row.dataset.createdFeedback = "";
+    }
+  }
   el("name").title = plan?.name || "";
   el("name").textContent = plan?.name ?? (planStatus === "loading" ? "正在读取计划…" : "无法读取计划列表");
   el("name").dataset.long = String((plan?.name.length ?? 0) > 7);
@@ -234,8 +244,15 @@ async function reconcilePlans() {
   }
 }
 
-async function update(activate = false, reconcile = true, menuActive, target = selected) {
+function refreshAfterPlanCreation(id) {
+  return update(false, true, undefined, undefined, id);
+}
+
+async function update(activate = false, reconcile = true, menuActive, target = selected, createdPlanId) {
   if (busy || !api || (activate && planStatus !== "ready")) return;
+  // Only the confirmed result of an explicit user create may highlight a row,
+  // and only if the following complete read actually adds it to this list.
+  const isNewPlan = createdPlanId && !plans.some(plan => plan.id === createdPlanId);
   busy = true;
   const expected = menuActive ?? plans.find(plan => plan.active)?.id;
   if (!activate) planStatus = "loading";
@@ -270,7 +287,7 @@ async function update(activate = false, reconcile = true, menuActive, target = s
   } finally {
     await window.workspace?.sync();
     busy = false;
-    render();
+    render(isNewPlan && planStatus === "ready" ? createdPlanId : undefined);
     await parameterEditor.refresh();
     window.workspace?.afterAction();
   }

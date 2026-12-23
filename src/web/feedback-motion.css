@@ -1,0 +1,45 @@
+/* The live status text stays immediately readable, including errors. */
+#draft-write-step {
+  flex: none;
+  block-size: 3px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--line);
+}
+#draft-write-step > span {
+  display: block;
+  block-size: 100%;
+  inline-size: 100%;
+  background: var(--accent);
+  transform: scaleX(var(--completed-writes, 0));
+  transform-origin: left center;
+}
+
+@media (forced-colors: active), (prefers-reduced-motion: reduce) {
+  #draft-write-step { display: none; }
+}
+
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  :is(#message, #auto-message, #panel-message):not(:empty) {
+    transition: background-color 145ms ease-out;
+  }
+
+  /* Read activity reflects an outstanding request, without an animated spinner. */
+  :is(#plans, #setting-list) { transition: box-shadow 145ms ease-out; }
+  :is(#plans[data-reading=true], #setting-list[aria-busy=true]) {
+    box-shadow: inset 0 2px 0 color-mix(in srgb, var(--accent) 45%, transparent);
+  }
+
+  @starting-style {
+    :is(#message, #auto-message, #panel-message):not(:empty) { background-color: transparent; }
+    :is(#plans[data-reading=true], #setting-list[aria-busy=true]) { box-shadow: inset 0 2px 0 transparent; }
+  }
+
+  #plans button[data-created-feedback] { animation: ppm-confirmed-plan 150ms ease-out; }
+  @keyframes ppm-confirmed-plan {
+    from { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 54%, transparent); }
+    to { box-shadow: inset 0 0 0 2px transparent; }
+  }
+
+  #draft-write-step > span { transition: transform 145ms ease-out; }
+}

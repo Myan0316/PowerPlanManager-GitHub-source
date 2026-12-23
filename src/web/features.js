@@ -151,7 +151,7 @@ function presetPanel(back = null) {
         report.push("结果未确认，请关闭面板并刷新核对。");
         await window.workspace?.sync();
       } else {
-        await update();
+        await refreshAfterPlanCreation(result.Complete ? result.PlanId : undefined);
         if (back && result.Complete && planStatus === "ready" && plans.some(p => p.id === result.PlanId)) {
           el("panel").close();
           back(result.PlanId);

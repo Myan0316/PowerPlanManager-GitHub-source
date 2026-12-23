@@ -7,6 +7,10 @@ window.workspace = (() => {
   const text = error => error?.message || String(error);
   const narrow = matchMedia("(max-width: 719px)");
   const shortDaily = matchMedia("(max-height: 520px)");
+  const routeMotion = matchMedia("(prefers-reduced-motion: no-preference) and (forced-colors: none)");
+  const routePages = {normal:"normal-view", overview:"pro-overview", tasks:"pro-tasks", plans:"pro-view",
+    editor:"editor-view", monitor:"monitor-view", rules:"pro-rules", processes:"pro-processes"};
+  let visiblePage;
   let home = {};
   let statusSequence = 0;
   let screen = "overview";
@@ -36,8 +40,9 @@ window.workspace = (() => {
     }
   }
 
-  function layout() {
+  function layout(animateRoute = true) {
     const pro = root.dataset.mode === "pro";
+    const route = pro ? screen : "normal";
     placeAssistant();
     const settings = el("settings-button");
     const settingsSlot = el(pro ? "pro-settings-slot" : "global-utility");
@@ -48,22 +53,22 @@ window.workspace = (() => {
     const title = {overview:"概览", tasks:"高级任务", plans:"电源计划", editor:"电源计划 / 高级设置", monitor:"硬件监控",
       rules:"应用规则", processes:"进程工具"}[screen];
     el("professional-breadcrumb").textContent = title ? "专业模式 / " + title : "";
-    el("normal-view").hidden = pro;
     el("workspace-nav").hidden = !pro;
-    el("pro-view").hidden = !pro || screen !== "plans";
-    el("editor-view").hidden = !pro || screen !== "editor";
-    el("monitor-view").hidden = !pro || screen !== "monitor";
-    for (const [route, page] of [["overview", "pro-overview"], ["tasks", "pro-tasks"],
-        ["rules", "pro-rules"], ["processes", "pro-processes"]]) {
-      el(page).hidden = !pro || screen !== route;
-    }
+    for (const [name, page] of Object.entries(routePages)) el(page).hidden = route !== name;
     for (const button of el("workspace-nav").querySelectorAll("[data-workspace]")) {
       const route = screen === "editor" ? "plans" : screen === "tasks" ? "overview" : screen;
       if (button.dataset.workspace === route) button.setAttribute("aria-current", "page");
       else button.removeAttribute("aria-current");
     }
     if (!narrow.matches) el("pro-view").dataset.pane = "detail";
-    root.dataset.screen = pro ? screen : "normal";
+    root.dataset.screen = route;
+    // The route is already live. Motion is paint-only and never gates navigation or sampling.
+    const nextPage = el(routePages[route]);
+    if (nextPage !== visiblePage) {
+      visiblePage?.classList.remove("workspace-route-entering");
+      if (visiblePage && animateRoute && routeMotion.matches) nextPage.classList.add("workspace-route-entering");
+      visiblePage = nextPage;
+    }
     syncMonitor();
   }
 
@@ -88,7 +93,7 @@ window.workspace = (() => {
       for (const name of ["normal", "pro"]) {
         el("mode-" + name).setAttribute("aria-pressed", String(name === next));
       }
-      layout();
+      layout(persist);
       if (next === "pro") {
         renderArtwork(find(selected));
         if (screen === "editor") parameterEditor.resume();
@@ -826,6 +831,31 @@ window.workspace = (() => {
       if (scenario) { e.preventDefault(); cancelPreview(); }
       else if (screen === "monitor") el("back-monitor").click();
       else if (screen === "plans" && el("pro-view").dataset.pane === "plans") showDetail();
+    });
+    // Native summary activation still opens/closes immediately. A restored or
+    // redrawn open disclosure does not get an entrance of its own.
+    document.addEventListener("click", e => {
+      if (!e.isTrusted || e.defaultPrevented) return;
+      const summary = e.target.closest?.("summary");
+      const details = summary?.parentElement;
+      if (details?.tagName !== "DETAILS") return;
+      if (summary.contains(e.target.closest?.("a,button,input,select,textarea,label,[contenteditable]"))) return;
+      details.classList.toggle("workspace-details-entering", !details.open && routeMotion.matches);
+    });
+    const finishDetailsEntrance = e => {
+      if (e.animationName === "ppm-local-panel-enter" && e.target.matches?.("details.workspace-details-entering")) {
+        e.target.classList.remove("workspace-details-entering");
+      }
+    };
+    document.addEventListener("animationend", finishDetailsEntrance);
+    document.addEventListener("animationcancel", finishDetailsEntrance);
+    // Drop in-flight entrances without replaying them when effects are re-enabled.
+    routeMotion.addEventListener("change", ({matches}) => {
+      if (matches) return;
+      visiblePage?.classList.remove("workspace-route-entering");
+      for (const details of document.querySelectorAll(".workspace-details-entering")) {
+        details.classList.remove("workspace-details-entering");
+      }
     });
     narrow.addEventListener("change", () => { layout(); renderStatus(); });
     shortDaily.addEventListener("change", placeAssistant);

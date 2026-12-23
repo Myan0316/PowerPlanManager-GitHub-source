@@ -44,7 +44,7 @@
   content: ""; display: block; width: 14px; height: 14px; background: var(--muted); border-radius: 50%;
 }
 #preferences .toggle:checked { background: var(--ink); border-color: var(--ink); }
-#preferences .toggle:checked::before { background: var(--surface); margin-left: 18px; }
+#preferences .toggle:checked::before { background: var(--surface); transform: translateX(18px); }
 #preferences .toggle:disabled { cursor: default; opacity: .6; }
 #settings-note, #settings-actions { margin: 0; flex: none; }
 #settings-note:empty, #settings-actions:empty { display: none; }

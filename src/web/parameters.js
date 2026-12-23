@@ -545,6 +545,7 @@ const parameterEditor = (() => {
     el("draft-title").textContent = page.name + " · " + chosen.length + " 项修改，" + count + " 个值";
     el("backup-folder").hidden = true;
     el("draft-progress").textContent = "";
+    writeStep();
     el("confirm-drafts").disabled = true;
     el("confirm-drafts").hidden = false;
     el("cancel-drafts").textContent = "继续编辑";
@@ -569,10 +570,23 @@ const parameterEditor = (() => {
   const stages = {preflight: "正在核对修改", recheck: "正在复核原值", authorization: "正在等待 Windows 授权",
     backup: "正在备份", rollback: "正在回退已写入的值", reapply: "正在重新应用当前计划", readback: "正在读回核对"};
 
+  function writeStep(event) {
+    const track = el("draft-write-step");
+    const {current, total} = event || {};
+    const show = event?.stage === "writing" && Number.isSafeInteger(current) && Number.isSafeInteger(total) &&
+      total > 1 && total <= review.sideCount && current >= 1 && current <= total;
+    track.hidden = !show;
+    // Native emits "writing" *before* the current write. Only earlier steps
+    // can fill the track; rollback/readback are never presented as completion.
+    if (show) track.style.setProperty("--completed-writes", (current - 1) / total);
+    else track.style.removeProperty("--completed-writes");
+  }
+
   function progress(event) {
     if (!working || !review?.batch || review.batch.request.requestId !== event.requestId) return;
     el("draft-progress").textContent = event.stage === "writing" ?
       "正在写入 " + event.current + "/" + event.total + " 个值" : stages[event.stage] || "正在核对";
+    writeStep(event);
   }
 
   function resultLine(item) {
@@ -701,6 +715,7 @@ const parameterEditor = (() => {
       await authorization();
     } finally {
       working = false;
+      writeStep();
       el("cancel-drafts").disabled = false;
       window.workspace.afterAction();
       present(result);

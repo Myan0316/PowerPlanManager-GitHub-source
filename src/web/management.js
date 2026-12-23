@@ -908,7 +908,7 @@ async function tool(action) {
     const result = await api.operation(action, {id: plan.id, expected: plan.name, name});
     parameters.invalidate(plan.id);
     if (result.value?.Id) selected = result.value.Id;
-    await update();
+    await refreshAfterPlanCreation(action === "copy" ? result.value?.Id : undefined);
     return result.backup ? "操作完成。备份：" + result.backup : "操作完成";
   });
 }

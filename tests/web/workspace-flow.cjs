@@ -509,10 +509,156 @@ function geometry(scale) {
       await task.waitFor();
       assert.equal(await task.evaluate(node => getComputedStyle(node).transitionDuration.split(",")[0]),"0.14s");
       assert.deepEqual(await motion.evaluate(() => [fixture.reads,fixture.writes,fixture.samples]),[[],[],0]);
+      const routeState = () => motion.evaluate(() => ({
+        screen:document.documentElement.dataset.screen,
+        marked:[...document.querySelectorAll(".workspace-route-entering")].map(node => node.id),
+        focus:document.activeElement.id,
+      }));
+      assert.deepEqual(await routeState(),{screen:"tasks",marked:["pro-tasks"],focus:"pro-tasks-title"});
+      assert.equal(await motion.locator("#pro-tasks").evaluate(node => getComputedStyle(node).animationDuration),"0.14s");
+      // Prove that a refresh cannot restart or replace the current entrance.
+      assert.equal(await motion.evaluate(async () => {
+        const page = el("pro-tasks");
+        const onPage = () => page.getAnimations().find(a => a.animationName === "ppm-local-panel-enter");
+        if (onPage()) await onPage().finished;
+        await workspace.sync();
+        workspace.renderStatus();
+        return onPage() === undefined && !page.hidden;
+      }),true);
+      const rapid = await motion.evaluate(() => {
+        const route = name => el("workspace-nav").querySelector('[data-workspace="' + name + '"]');
+        route("rules").click();
+        route("processes").click();
+        route("overview").click();
+        return {
+          pages:[...document.querySelectorAll(".workspace-route-entering")].map(node => node.id),
+          focus:document.activeElement.id,
+          current:route("overview").getAttribute("aria-current"),
+          oldHidden:el("pro-tasks").hidden && el("pro-rules").hidden && el("pro-processes").hidden,
+        };
+      });
+      assert.deepEqual(rapid,{pages:["pro-overview"],focus:"pro-overview-title",current:"page",oldHidden:true});
+      for (const [reducedMotion, forcedColors] of [["reduce","none"],["no-preference","active"]]) {
+        await motion.emulateMedia({reducedMotion,forcedColors});
+        await motion.waitForFunction(() => !document.querySelector(".workspace-route-entering"));
+        await motion.locator("#mode-normal").focus();
+        await motion.keyboard.press("Enter");
+        assert.equal(await motion.locator("#mode-normal").getAttribute("aria-pressed"),"true");
+        assert.equal(await motion.locator("#normal-view").isVisible(),true);
+        assert.deepEqual((await routeState()).marked,[]);
+        await motion.locator("#mode-pro").focus();
+        await motion.keyboard.press("Enter");
+        await motion.locator("#pro-overview").waitFor();
+        assert.deepEqual((await routeState()).marked,[]);
+      }
+      await motion.emulateMedia({reducedMotion:"no-preference",forcedColors:"none"});
+      assert.deepEqual((await routeState()).marked,[]);
+      await motion.locator("#mode-normal").focus();
+      await motion.keyboard.press("Enter");
+      assert.equal(await motion.locator("#mode-normal").getAttribute("aria-pressed"),"true");
+      assert.deepEqual((await routeState()).marked,["normal-view"]);
+      assert.deepEqual(await motion.evaluate(() => [fixture.reads,fixture.writes,fixture.samples]),[[],[],0]);
+      await motion.locator("#mode-pro").click();
+      await motion.locator("#show-monitor").focus();
+      await motion.keyboard.press("Enter");
+      await motion.waitForFunction(() => fixture.samples > 0);
+      const monitorExit = await motion.evaluate(() => {
+        const pauses = fixture.pauses, samples = fixture.samples;
+        el("workspace-nav").querySelector('[data-workspace=overview]').click();
+        return [el("monitor-view").hidden,!workspace.monitorVisible(),fixture.pauses-pauses,fixture.samples-samples];
+      });
+      assert.deepEqual(monitorExit,[true,true,1,0]);
+
+      await motion.locator("#settings-button").click();
+      await motion.locator('#settings-nav [data-tab=rules]').click();
+      const ruleSwitch = motion.getByRole("switch",{name:"启用自动切换"});
+      const add = motion.getByRole("button",{name:"添加应用",exact:true});
+      const appMenu = motion.locator("#preferences .app-menu");
+      const dropdown = motion.locator("#rule-target-plan");
+      const summary = motion.locator("#preferences summary").getByText("冷却时间与检查间隔",{exact:true});
+      const disclosure = summary.locator("..");
+      await motion.evaluate(() => {
+        fixture.disclosureStarts = 0;
+        document.addEventListener("animationstart", e => {
+          if (e.target.matches?.("details.workspace-details-entering") && e.animationName === "ppm-local-panel-enter") {
+            fixture.disclosureStarts++;
+          }
+        });
+      });
+      for (const [reducedMotion,forcedColors] of [
+        ["no-preference","none"], ["reduce","none"], ["no-preference","active"],
+      ]) {
+        const enabled = reducedMotion === "no-preference" && forcedColors === "none";
+        await motion.emulateMedia({reducedMotion,forcedColors});
+        await ruleSwitch.focus();
+        await motion.keyboard.press("Space");
+        assert.equal(await ruleSwitch.isChecked(),true);
+        const style = await ruleSwitch.evaluate(node => {
+          const css = getComputedStyle(node);
+          const thumb = getComputedStyle(node,"::before");
+          return [css.appearance,css.transitionDuration.split(",")[0],thumb.transitionDuration.split(",")[0]];
+        });
+        assert.deepEqual(style,[forcedColors === "active" ? "auto" : "none",enabled ? "0.14s" : "0s",enabled ? "0.14s" : "0s"]);
+        if (forcedColors === "active") {
+          assert.equal(await ruleSwitch.evaluate(n => getComputedStyle(n,"::before").display),"none");
+        } else {
+          await motion.waitForFunction(() => new DOMMatrix(getComputedStyle(el("rule-enabled"),"::before").transform).m41 === 18);
+        }
+        await motion.keyboard.press("Space");
+        assert.equal(await ruleSwitch.isChecked(),false);
+        await dropdown.focus();
+        assert.equal(await dropdown.evaluate(n => getComputedStyle(n).transitionDuration.split(",")[0]),enabled ? "0.14s" : "0s");
+        await motion.keyboard.press("ArrowDown");
+        assert.equal(await dropdown.evaluate(n => n.selectedIndex),1);
+        await motion.keyboard.press("Home");
+        assert.equal(await dropdown.evaluate(n => n.selectedIndex),0);
+        const beforeDisclosure = await motion.evaluate(() => fixture.disclosureStarts);
+        await summary.focus();
+        await motion.keyboard.press("Enter");
+        assert.equal(await disclosure.evaluate(node => node.open),true);
+        if (enabled) await motion.waitForFunction(before => fixture.disclosureStarts === before + 1,beforeDisclosure);
+        else assert.equal(await disclosure.evaluate(node => getComputedStyle(node).animationName),"none");
+        await motion.keyboard.press("Enter");
+        assert.equal(await disclosure.evaluate(node => node.open),false);
+        assert.equal(await summary.evaluate(node => node === document.activeElement),true);
+        await add.focus();
+        await motion.keyboard.press("Enter");
+        assert.equal(await add.getAttribute("aria-expanded"),"true");
+        assert.equal(await appMenu.isVisible(),true);
+        assert.equal(await appMenu.evaluate(n => getComputedStyle(n).animationName),enabled ? "ppm-local-panel-enter" : "none");
+        await motion.keyboard.press("Enter");
+        assert.equal(await add.getAttribute("aria-expanded"),"false");
+        assert.equal(await appMenu.isHidden(),true);
+        assert.equal(await add.evaluate(node => node === document.activeElement),true);
+      }
+      assert.deepEqual(await motion.evaluate(() => [fixture.reads,fixture.writes,fixture.scans]),[[],[],[]]);
+      await motion.emulateMedia({reducedMotion:"no-preference",forcedColors:"none"});
+      await motion.locator("#settings-close").click();
+      await motion.locator("#mode-normal").click();
+      await motion.locator("#scenarios [data-preset=quiet]").click();
+      await motion.locator("#preview-selected").click();
+      const skipped = motion.locator("#preview-impact summary").getByText(/本机有.*项不完全支持/);
+      const skippedDetails = skipped.locator("..");
+      // Programmatic open does not reserve or replay an entrance.
+      assert.deepEqual(await skippedDetails.evaluate(node => {
+        node.open = true;
+        const result = [node.open,getComputedStyle(node).animationName];
+        node.open = false;
+        return result;
+      }),[true,"none"]);
+      const beforePreviewDisclosure = await motion.evaluate(() => fixture.disclosureStarts);
+      await skipped.focus();
+      await motion.keyboard.press("Enter");
+      assert.equal(await skippedDetails.evaluate(node => node.open),true);
+      await motion.waitForFunction(before => fixture.disclosureStarts === before + 1,beforePreviewDisclosure);
+      await motion.keyboard.press("Enter");
+      assert.equal(await skippedDetails.evaluate(node => node.open),false);
+      assert.equal(await skipped.evaluate(node => node === document.activeElement),true);
+      assert.deepEqual(await motion.evaluate(() => [fixture.reads,fixture.writes,fixture.scans]),[["quiet"],[],[]]);
     } finally {
       await motion.close();
     }
-    report.checks.push("scoped short transitions and one-shot dialogs preserve focus, selection and geometry; disable under reduced motion and forced colors");
+    report.checks.push("short transitions preserve focus, immediate route and control state, monitor pause and geometry; disable under reduced motion and forced colors");
 
     const p = await testPage();
     const click = selector => p.locator(selector).click();

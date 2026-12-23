@@ -12,6 +12,7 @@
 <link rel="stylesheet" href="normal-design.css">
 <link rel="stylesheet" href="professional-design.css">
 <link rel="stylesheet" href="professional-tasks.css">
+<link rel="stylesheet" href="feedback-motion.css">
 <script>window.performance?.mark?.("frame-start")</script>
 <header>
   <strong><svg class="app-brand-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="m13 2-9 12h7l-1 8 10-12h-7z"/></svg>电源计划管理器<span id="source"></span></strong>
@@ -361,6 +362,7 @@
   <ol id="draft-changes" tabindex="0" aria-label="变更明细"></ol>
   <nav id="draft-pages" class="pager" aria-label="变更明细分页"></nav>
   <p id="draft-progress" role="status"></p>
+  <div id="draft-write-step" aria-hidden="true" hidden><span></span></div>
   <div class="actions">
     <button id="backup-folder" hidden>打开备份目录</button>
     <button id="cancel-drafts" autofocus>继续编辑</button>
