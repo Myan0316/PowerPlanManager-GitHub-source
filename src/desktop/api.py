@@ -1624,6 +1624,9 @@ class PlanApi:
             comparison = self._monitor_comparison.observe(epoch, current, evidence=evidence, now_ms=now)
             return {**live, "sensorSnapshot": current,
                     "expiresAt": due + MAX_SAMPLE_AGE_MS if due is not None else None,
+                    # Desktop-only contract: an absent optional GPU memory
+                    # record in this fresh bridge is not an old bridge.
+                    "gpuMemoryContractVersion": 1 if type(live.get("gpu")) is list else None,
                     **({"comparison": comparison} if comparison is not None else {})}
 
     def pause_hardware(self, generation=0, session=0):

@@ -159,6 +159,8 @@ class NvidiaMemoryTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertEqual(desktop["sensorSnapshot"], agent["result"])
+        self.assertEqual(desktop["gpuMemoryContractVersion"], 1)
+        self.assertNotIn("gpuMemoryContractVersion", agent["result"])
         self.assertEqual([options for options, _, _ in samples], [{"desktop_cpu_history": True}, {}])
         for _, dll, visited in samples:
             self.assertEqual(visited, [value for value in handles if value])

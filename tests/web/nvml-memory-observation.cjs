@@ -64,6 +64,17 @@ function fixture(nativePackets) {
     if (type === "unsupported") {
       gpu[0].vram = missing("unsupported");
       gpu[1].vram = missing("ambiguous_device");
+      gpu[1].possibleDuplicate = true;
+    }
+    if (type === "duplicate_flag_consistent") {
+      gpu[0].possibleDuplicate = true;
+      gpu[0].note = "身份未关联，可能与 Windows 读数重复";
+      gpu[1].possibleDuplicate = true;
+      gpu[1].vram = missing("ambiguous_device");
+    }
+    if (type === "malformed_duplicate_flag") {
+      gpu[0].possibleDuplicate = "false";
+      gpu[1].possibleDuplicate = true;
     }
     if (type === "ambiguous_pair") for (const card of gpu.slice(0,2)) {
       card.possibleDuplicate = true;
@@ -78,7 +89,14 @@ function fixture(nativePackets) {
       gpu = [{name:"旧版 NVIDIA",temperature:40}];
       metrics = [];
     }
-    if (type === "missing_driver") { gpu = []; metrics = []; }
+    if (type === "explicit_null_slot") {
+      gpu = [{name:"空显存槽",sources:{},vram:null}];
+      metrics = [];
+    }
+    if (["missing_driver","legacy_empty","null_reports","empty_reports","invalid_sample_state"].includes(type)) {
+      gpu = [];
+      metrics = [];
+    }
     const memory = gpu.flatMap((g,i) => g.vram ? [{
       ...g.vram,target:"gpu.observation."+(i+1),observed_at_ms:at,
       source,unit:"B",memory_scope:"device_framebuffer",used_includes_reserved:true,
@@ -89,9 +107,20 @@ function fixture(nativePackets) {
       memory[0] = {...memory[0], ...content(8*unit,8*unit)}; // Another device balance, same target string.
       memory[1].free_is_application_budget = true; // Contradictory provenance.
     }
-    audit.pending[index]({gpu,expiresAt:at+5000,sensorSnapshot:{
-      status:type.startsWith("single:") || type === "missing_driver" ? "unavailable" : "available",
-      observed_at_ms:at,metrics,...(memory.length ? {gpu_memory:memory} : {}),
+    if (type === "duplicate_flag_missing_or_mismatch") {
+      memory[0].possible_duplicate = true; // Native slot omitted false.
+      delete memory[1].possible_duplicate;
+    }
+    if (type === "malformed_duplicate_flag") memory[1].possible_duplicate = false;
+    const contract = type.startsWith("legacy") ? {} : {
+      gpuMemoryContractVersion: type === "wrong_contract" ? 2 : 1,
+    };
+    const report = type === "null_reports" ? {gpu_memory:null}
+      : memory.length || type === "empty_reports" ? {gpu_memory:memory} : {};
+    audit.pending[index]({gpu,expiresAt:at+5000,...contract,sensorSnapshot:{
+      status:type === "invalid_sample_state" ? "unknown" :
+        type.startsWith("single:") || !gpu.length ? "unavailable" : "available",
+      observed_at_ms:at,metrics,...report,
     }});
   };
 }
@@ -128,7 +157,7 @@ function fixture(nativePackets) {
     const a = card("测试 NVIDIA A"), b = card("测试 NVIDIA B"), c = card("测试 Windows C");
     await wait(a,"显存 已用 0.00 GiB / 总计 24.00 GiB · 可用 24.00 GiB");
     await wait(b,"显存 已用 8.00 GiB / 总计 8.00 GiB · 可用 0.00 GiB");
-    await wait(c,"显存 — · 当前没有 NVIDIA NVML 显存读数");
+    await wait(c,"显存 — · 读数不可用，来源未核实");
     assert.match(await a.innerText(), /NVIDIA NVML（已用含保留；可用不是应用配额）/);
     assert.equal(await monitor.evaluate(node => node.scrollWidth <= node.clientWidth),true);
     await count(1);
@@ -153,7 +182,8 @@ function fixture(nativePackets) {
     await answer(5,"forged");
     await wait(a,"显存 — · 无法核对读数");
     await wait(b,"显存 — · 无法核对读数");
-    assert.doesNotMatch(await monitor.innerText(), /GiB|MiB/);
+    assert.doesNotMatch(await a.innerText(), /NVML|GiB|MiB/);
+    assert.doesNotMatch(await b.innerText(), /NVML|GiB|MiB/);
 
     await next(7);
     await answer(6,"ambiguous_pair");
@@ -199,9 +229,34 @@ function fixture(nativePackets) {
     await next(++sequence);
     await answer(sequence - 1,"legacy");
     await wait(card("旧版 NVIDIA"),"温度 40 ℃ · 来源未标明");
-    await wait(card("旧版 NVIDIA"),"显存 — · 当前没有 NVIDIA NVML 显存读数");
+    await wait(card("旧版 NVIDIA"),"显存 — · 读数不可用，来源未核实");
+    assert.doesNotMatch(await card("旧版 NVIDIA").innerText(), /NVML|PDH|GiB|MiB/);
+    for (const type of ["legacy_empty","null_reports","explicit_null_slot","wrong_contract","invalid_sample_state","empty_reports"]) {
+      await next(++sequence);
+      await answer(sequence - 1,type);
+      const knownEmpty = type === "empty_reports";
+      await wait(monitor,knownEmpty ? "显存 — · 当前没有 NVIDIA NVML 显存读数" : "显存 — · 读数不可用，来源未核实");
+      assert.doesNotMatch(await monitor.innerText(), /GiB|MiB/);
+      if (!knownEmpty) assert.doesNotMatch(await monitor.innerText(), /NVML/);
+    }
+    for (const type of ["duplicate_flag_missing_or_mismatch","malformed_duplicate_flag"]) {
+      await next(++sequence);
+      await answer(sequence - 1,type);
+      await wait(a,"显存 — · 无法核对读数");
+      await wait(b,"显存 — · 无法核对读数");
+      if (type === "malformed_duplicate_flag") await wait(b,"此批 GPU 读数可能重复");
+      assert.doesNotMatch(await a.innerText(), /NVML|GiB|MiB/);
+      assert.doesNotMatch(await b.innerText(), /NVML|GiB|MiB/);
+    }
+    await next(++sequence);
+    await answer(sequence - 1,"duplicate_flag_consistent");
+    await wait(a,"显存 已用 0.00 GiB / 总计 24.00 GiB · 可用 24.00 GiB");
+    await wait(a,"身份未关联，可能与 Windows 读数重复");
+    await wait(b,"显存 — · 无法核对 GPU 身份");
+    await wait(b,"此批 GPU 读数可能重复");
+    assert.doesNotMatch(await b.innerText(), /GiB|MiB/);
     assert.deepEqual(errors,[]);
-    console.log("NVML memory: per-slot capacity/failure, units, staleness, no driver, old bridge, narrow Chromium passed");
+    console.log("NVML memory: capacity, failure and duplicate evidence, legacy attribution, staleness, narrow Chromium passed");
     await page.close();
   } finally {
     await browser.close();
