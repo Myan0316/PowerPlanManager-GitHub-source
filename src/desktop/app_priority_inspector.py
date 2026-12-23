@@ -177,12 +177,12 @@ class PriorityInspector:
                 self._clear()
                 return self._unavailable()
 
-    def observe(self, view, index):
+    def observe(self, view, index, *, scope=None, allowed=lambda: True):
         def priority(api, handle):
             value = _PRIORITIES.get(api.priority(handle))
             return {"status": "available", "priority": value} if value else None
 
-        return self._observe(view, index, priority)
+        return self._observe(view, index, priority, scope=scope, allowed=allowed)
 
     def observe_cpu_sets(self, view, index, *, scope=None, allowed=lambda: True):
         from core.process_default_cpu_sets import observe_defaults

@@ -242,25 +242,31 @@ class PlanApi:
     def _priority_visible(self):
         return not self._closing and self._desktop_visible and self._workspace == "pro"
 
+    def _priority_view_gate(self):
+        epoch = self._priority_epoch
+        return epoch, lambda: self._priority_visible() and self._priority_epoch is epoch
+
+    def _adopt_workspace(self, workspace):
+        if workspace != self._workspace:
+            self._priority_epoch = object()
+            self._workspace = workspace
+            if workspace != "pro":
+                self._priority_inspector.close()
+
     def prepare_priority_scan(self):
         return self._priority_inspector.prepare(allowed=self._priority_visible)
 
     def list_priority_apps(self, ticket):
-        epoch = self._priority_epoch
-
-        return self._priority_inspector.refresh(ticket, scope=epoch,
-                                                allowed=lambda: self._priority_visible() and self._priority_epoch is epoch)
+        epoch, allowed = self._priority_view_gate()
+        return self._priority_inspector.refresh(ticket, scope=epoch, allowed=allowed)
 
     def cancel_priority_scan(self, ticket):
         self._priority_inspector.cancel(ticket)
 
     def read_app_priority(self, view, index):
-        if self._closing or not self._desktop_visible or self._workspace != "pro":
-            return {"status": "unavailable"}
-        result = self._priority_inspector.observe(view, index)
-        if self._closing or not self._desktop_visible or self._workspace != "pro":
-            return {"status": "unavailable"}
-        return result
+        epoch, allowed = self._priority_view_gate()
+        result = self._priority_inspector.observe(view, index, scope=epoch, allowed=allowed)
+        return result if allowed() else {"status": "unavailable"}
 
     def close_priority_view(self, view):
         if type(view) is str:
@@ -268,11 +274,7 @@ class PlanApi:
 
     def read_app_default_cpu_sets(self, view, index):
         """Read defaults from the selected local window's existing process handle."""
-        epoch = self._priority_epoch
-
-        def allowed():
-            return self._priority_visible() and self._priority_epoch is epoch
-
+        epoch, allowed = self._priority_view_gate()
         result = self._priority_inspector.observe_cpu_sets(view, index, scope=epoch, allowed=allowed)
         return result if allowed() else {"status": "unavailable"}
 
@@ -1303,11 +1305,8 @@ class PlanApi:
         with self._exclusive(), self._appearance_lock:
             prefs = appearance.read_appearance()
             appearance.save_appearance(prefs["Mode"], prefs["Accent"], workspace=workspace)
+            self._adopt_workspace(workspace)
             if workspace != "pro":
-                self._priority_epoch = object()
-            self._workspace = workspace
-            if workspace != "pro":
-                self._priority_inspector.close()
                 self._end_grant()
             return self.authorization_status()
 
@@ -1418,10 +1417,7 @@ class PlanApi:
                 if action == "appearance":
                     if self._config_issue:
                         result["value"]["Workspace"] = "normal"
-                    workspace = result["value"].get("Workspace", "normal")
-                    if workspace != "pro":
-                        self._priority_epoch = object()
-                    self._workspace = workspace
+                    self._adopt_workspace(result["value"].get("Workspace", "normal"))
                 return result
         with self._exclusive():
             if action in MUTATING_ACTIONS:

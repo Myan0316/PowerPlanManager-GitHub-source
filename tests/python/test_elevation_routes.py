@@ -60,6 +60,44 @@ class PlanApiTests(unittest.TestCase):
         self.enterContext(patch.object(api_module, "webview", bridge))
         self.api = api_module.PlanApi()
 
+    def test_appearance_workspace_changes_revoke_priority_view_and_unused_tickets(self):
+        from desktop.app_priority_inspector import PriorityInspector
+
+        for close_result in (True, False):
+            with self.subTest(close_result=close_result):
+                win = Mock()
+                win.open.return_value, win.identity.return_value = 77, (31, 19)
+                win.priority.return_value, win.close.return_value = 0x20, close_result
+                derive = Mock(return_value=[(1, 2, 31, "owned.exe", "Owned")])
+                self.api._priority_inspector = PriorityInspector(native=lambda: win, enumerate_windows=derive,
+                                                                  make_timer=Mock())
+
+                def preference(workspace):
+                    return {"value": {"Workspace": workspace, "Mode": "system", "Accent": "blue"}}
+
+                with patch.object(api_module, "execute", side_effect=[
+                        preference("pro"), preference("pro"), preference("normal"), preference("pro")]) as execute:
+                    self.assertEqual(self.api.operation("appearance", {})["value"]["Workspace"], "pro")
+                    derive.assert_not_called()  # Startup loadTheme remains presentation only.
+                    ticket = self.api.prepare_priority_scan()["ticket"]
+                    view = self.api.list_priority_apps(ticket)["view"]
+                    unused = self.api.prepare_priority_scan()["ticket"]
+                    self.api.operation("appearance", {})
+                    self.assertEqual(self.api.read_app_priority(view, 0)["priority"], "normal")
+                    win.close.assert_not_called()
+                    self.assertEqual(self.api.operation("appearance", {})["value"]["Workspace"], "normal")
+                    self.assertEqual(self.api.operation("appearance", {})["value"]["Workspace"], "pro")
+                    win.close.assert_called_once_with(77)
+                    refused = {"status": "unavailable"}
+                    if not close_result:
+                        refused["reason"] = "cleanup_unconfirmed"
+                    self.assertEqual(self.api.list_priority_apps(unused), refused)
+                    self.assertEqual(self.api.read_app_priority(view, 0), refused)
+                    self.assertEqual(self.api.read_app_default_cpu_sets(view, 0), refused)
+                    win.open.assert_called_once()
+                    win.priority.assert_called_once_with(77)
+                    self.assertEqual([call.args for call in execute.call_args_list], [("appearance",)] * 4)
+
     def test_guided_draft_uses_only_the_explicit_plan_and_never_dispatches_writes(self):
         with patch("core.read_queries.ReadOnlyQueries") as reader, patch.object(api_module, "execute") as execute:
             report = {"status": "available", "plan_id": es.PLAN_A, "settings": []}
