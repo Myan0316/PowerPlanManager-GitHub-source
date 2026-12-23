@@ -130,6 +130,54 @@ jobs:
           '@
           python -B -X utf8 -c $verify
           exit $LASTEXITCODE
+  owned-priority-inspector-read-acceptance:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Read only the native priority of the test interpreter's own window
+        timeout-minutes: 2
+        shell: pwsh
+        working-directory: tests/python
+        env:
+          PPM_CI_OWNED_PRIORITY_INSPECTOR_TEST: '1'
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') {
+            throw 'The owned-window inspector test requires GitHub-hosted Windows x64; not verified.'
+          }
+          $verify = @'
+          import contextlib
+          import io
+          import sys
+          import unittest
+
+          name = 'test_app_priority_inspector_windows.OwnedPriorityInspectorWindowsAcceptance.test_native_owned_window_same_handle_read_and_close'
+          wanted = 'PPM_NATIVE_OWNED_PRIORITY_INSPECTOR_PASS scope=backend_owned_window_read_only handle=closed window=destroyed\n'
+          loader = unittest.TestLoader()
+          prepare_out = io.StringIO()
+          test_errors = io.StringIO()
+          with contextlib.redirect_stdout(prepare_out), contextlib.redirect_stderr(test_errors):
+              suite = loader.loadTestsFromName(name)
+          tests = list(suite)
+          if (loader.errors or prepare_out.getvalue() or test_errors.getvalue() or len(tests) != 1
+                  or not isinstance(tests[0], unittest.TestCase) or tests[0].id() != name):
+              raise SystemExit('The exact owned-window native test could not be loaded cleanly; not verified.')
+          observed = io.StringIO()
+          runner = unittest.TextTestRunner(stream=sys.stderr, verbosity=2)
+          with contextlib.redirect_stdout(observed), contextlib.redirect_stderr(test_errors):
+              result = runner.run(suite)
+          if result.testsRun != 1 or result.skipped or result.expectedFailures or not result.wasSuccessful():
+              raise SystemExit('The owned-window native test did not pass; not verified.')
+          if observed.getvalue() != wanted or test_errors.getvalue():
+              raise SystemExit('The native test did not emit the single exact evidence line; not verified.')
+          sys.stdout.write(observed.getvalue())
+          '@
+          python -B -X utf8 -c $verify
+          exit $LASTEXITCODE
   read-only-agent-queries:
     runs-on: windows-latest
     timeout-minutes: 12
