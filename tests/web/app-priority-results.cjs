@@ -6,7 +6,7 @@ const {chromium} = require("playwright");
 
 const url = pathToFileURL(path.resolve(__dirname, "../../src/web/index.html")).href;
 
-function fixture() {
+function fixture(affinityEnabled) {
   const state = window.priorityResultsAudit = {calls:[], pending:[], closes:[], operations:[], views:0};
   const reply = name => (...args) => new Promise(resolve => {
     state.calls.push([name, ...args]);
@@ -23,12 +23,18 @@ function fixture() {
       timeouts:{display:{ac:30, dc:30}, sleep:{ac:60, dc:60}}}]}),
     prepare_priority_scan: async () => ({status:"ready", ticket:"ticket"}),
     list_priority_apps: async () => ({status:"ready", view:"view" + (++state.views), limit:32,
+      manual_hard_affinity:affinityEnabled ? "local_confirmation" : "read_only",
       choices:[{index:0,name:"same.exe",title:"测试窗口",readable:true},
                {index:1,name:"same.exe",title:"测试窗口",readable:true}]}),
     close_priority_view: async view => { state.closes.push(view); },
     read_app_priority: reply("priority"),
     read_app_default_cpu_sets: reply("cpu-set"),
     read_app_hard_affinity: reply("hard-mask"),
+    ...(affinityEnabled ? {
+      restrict_app_hard_affinity_locally: reply("restrict"),
+      restore_app_hard_affinity_locally: reply("restore"),
+      leave_app_priority_adjustment: async () => ({status:"closed"}),
+    } : {}),
   }};
 }
 
@@ -193,7 +199,38 @@ function fixture() {
     assert.equal(await page.evaluate(() => priorityResultsAudit.operations.some(([action]) => action !== "appearance")), false);
     assert.deepEqual(errors, []);
     await page.close();
-    console.log("Independent read-only process snapshots passed");
+    const enabled = await browser.newPage({viewport:{width:364,height:490}});
+    enabled.setDefaultTimeout(5000);
+    enabled.on("pageerror", error => errors.push(error.message));
+    await enabled.addInitScript(fixture, true);
+    await enabled.goto(url);
+    await enabled.getByRole("button", {name:"专业模式"}).click();
+    await enabled.getByRole("navigation", {name:"专业模式导航"})
+      .getByRole("button", {name:"进程工具",exact:true}).click();
+    await enabled.getByRole("button", {name:"读取应用进程信息"}).click();
+    const local = enabled.getByRole("dialog", {name:"应用进程信息"});
+    await local.getByRole("combobox").selectOption("0");
+    const apply = local.getByRole("button", {name:"限制使用所选处理器"});
+    const restore = local.getByRole("button", {name:"恢复原进程掩码"});
+    const finish = (n, reply) => enabled.evaluate(([i, result]) => priorityResultsAudit.pending[i](result), [n, reply]);
+    assert.equal(await apply.isDisabled(), true);
+    await local.getByRole("button", {name:"读取硬亲和性"}).click();
+    await finish(0, hardMask);
+    await local.getByRole("checkbox", {name:"逻辑处理器 63"}).uncheck();
+    await apply.click();
+    assert.equal(await restore.isDisabled(), true);
+    await finish(1, {status:"applied"});
+    await local.getByText(/已核对所选进程掩码/).waitFor();
+    await restore.click();
+    await finish(2, {status:"restored"});
+    await local.getByText("已核对恢复原进程掩码。").waitFor();
+    assert.equal(await local.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+    assert.deepEqual(await enabled.evaluate(() => priorityResultsAudit.calls), [
+      ["hard-mask","view1",0], ["restrict","view1",0,[0,63],[0]], ["restore","view1",0],
+    ]);
+    assert.deepEqual(errors, []);
+    await enabled.close();
+    console.log("Independent process reads and separately gated hard-affinity UI passed");
   } finally {
     await browser.close();
   }

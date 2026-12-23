@@ -36,8 +36,10 @@ def _owned(handle):
 class _ManualRound:
     """At most one manual apply and one separately confirmed manual restore."""
 
-    def __init__(self, port, allowed, *, clock=monotonic, timer=Timer):
+    def __init__(self, port, allowed, *, clock=monotonic, timer=Timer,
+                 original=Priority.NORMAL, applied=Priority.BELOW_NORMAL):
         self._port, self._allowed, self._clock = port, allowed, clock
+        self._original, self._applied = original, applied
         self._lock = Lock()
         self._phase = "apply"
         self._busy = False
@@ -82,8 +84,8 @@ class _ManualRound:
         return "write_cleanup_unconfirmed" if dispatched else "cleanup_unconfirmed"
 
     def _operate(self, phase):
-        expected, wanted = ((Priority.NORMAL, Priority.BELOW_NORMAL) if phase == "apply"
-                            else (Priority.BELOW_NORMAL, Priority.NORMAL))
+        expected, wanted = ((self._original, self._applied) if phase == "apply"
+                            else (self._applied, self._original))
         wrote_maybe = False
         with self._lock:
             if self._phase == "closed" and not self._released:
@@ -95,7 +97,7 @@ class _ManualRound:
             with self._lock:
                 if self._phase != phase or not self._live():
                     return self._ending("unavailable")
-                if self._port.observe() is not expected:
+                if self._port.observe() != expected:
                     return self._ending("changed_or_unavailable")
             # A dismissal or mode change can close the handle while the
             # modal dialog is active. The prompt itself owns no handle.
@@ -107,14 +109,14 @@ class _ManualRound:
                     return "cancelled"
                 if decision is not True:
                     return self._ending("confirmation_unavailable")
-                if self._port.observe() is not expected:
+                if self._port.observe() != expected:
                     return self._ending("changed_or_unavailable")
                 if not self._live():
                     return self._ending("unavailable")
                 # No external atomic compare-and-set guarantee. One call only.
                 wrote_maybe = True
                 self._phase = "mutation_unconfirmed"
-                if self._port.set_value(wanted) is not True or self._port.observe() is not wanted:
+                if self._port.set_value(wanted) is not True or self._port.observe() != wanted:
                     return self._ending("write_unconfirmed", dispatched=True)
                 if phase == "restore":
                     return self._ending("restored", dispatched=True)

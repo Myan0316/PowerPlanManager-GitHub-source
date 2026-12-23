@@ -161,5 +161,108 @@ class ManualPriorityLocalFlowTests(unittest.TestCase):
         self.port.set_value.assert_called_once_with(BELOW)
 
 
+class ManualAffinityLocalFlowTests(unittest.TestCase):
+    original = (1 << 63) | 5
+    subset = (1 << 63) | 1
+
+    def setUp(self):
+        from threading import Event, Lock
+        from desktop import local_manual_affinity as affinity
+
+        self.scope = object()
+        self.visible = True
+        self.now = 1.0
+        self.allowed = lambda: self.visible
+        self.query = Mock()
+        self.query.open.side_effect = lambda flags, inherit, pid: pid + 100
+        self.query.identity.side_effect = lambda handle, row: (row[2], 1234) if handle == row[2] + 100 else None
+        self.query.close.return_value = 1
+        self.inspect = PriorityInspector(native=lambda: self.query, enumerate_windows=lambda **kwargs: ROWS,
+                                         clock=lambda: self.now, make_timer=Mock())
+        self.native = Mock()
+        self.caller = object()
+        self.path = "C:\\apps\\app.exe"
+        self.current = self.original
+        self.topology = {"group": [0, 2, 63]}
+        self.native.caller.return_value = self.caller
+        self.native.identity.return_value = (501, 1234)
+        self.native.eligible.return_value = self.path
+        self.native.open.return_value = 1001
+        self.native.close.return_value = 1
+        self.native.ask_affinity.return_value = True
+        self.native.snapshot.side_effect = lambda _: (self.current, self.original, dict(self.topology))
+        self.native._set_mask.side_effect = self.set_mask
+        self.affinity = affinity
+        self.patch = patch.multiple(affinity, _ENABLE_MANUAL_AFFINITY=True, _Native=lambda: self.native)
+        self.shared = patch.multiple(manual, _NATIVE_CLEANUP_UNCONFIRMED=Event(), _NATIVE_ROUND=Lock(), Timer=Mock())
+        self.patch.start()
+        self.shared.start()
+        self.addCleanup(self.shared.stop)
+        self.addCleanup(self.patch.stop)
+        self.addCleanup(self.inspect.close)
+        self.view = self.scan()["view"]
+
+    def set_mask(self, handle, value):
+        self.assertEqual(handle, 1001)
+        self.current = value
+        return 1
+
+    def scan(self):
+        return self.inspect.refresh(self.inspect.prepare(allowed=self.allowed)["ticket"],
+                                    scope=self.scope, allowed=self.allowed)
+
+    def act(self, selected=(0, 63), restore=False, original=(0, 2, 63)):
+        return self.inspect.change_affinity(self.view, 0, restore=restore,
+                                            original=list(original), selected=list(selected),
+                                            scope=self.scope, allowed=self.allowed)
+
+    def test_product_gate_and_exact_one_process_mask_round_trip(self):
+        with patch.object(self.affinity, "_ENABLE_MANUAL_AFFINITY", False):
+            self.assertEqual(self.scan()["manual_hard_affinity"], "read_only")
+            self.assertEqual(self.act(), {"status": "read_only"})
+        self.native.open.assert_not_called()
+        self.view = self.scan()["view"]
+        self.assertEqual(self.act(restore=True), {"status": "unavailable"})
+        self.assertEqual(self.act(), {"status": "applied"})
+        self.assertEqual(self.act(), {"status": "unavailable"})
+        self.assertEqual(self.act(restore=True), {"status": "restored"})
+        self.native.open.assert_called_once_with(manual._WRITE_ACCESS, False, 501)
+        self.assertEqual(self.native.ask_affinity.call_args_list, [
+            call(self.path, "apply", self.original, self.subset), call(self.path, "restore", self.subset, self.original),
+        ])
+        self.assertEqual(self.native._set_mask.call_args_list, [call(1001, self.subset), call(1001, self.original)])
+        self.native.close.assert_called_once_with(1001)
+
+    def test_invalid_or_stale_selection_and_identity_during_confirm_never_write(self):
+        for value in ((), (0, 2, 63), (0, 1), (True,), (63, 63)):
+            self.assertEqual(self.act(value), {"status": "unavailable"})
+        self.assertEqual(self.act((0,), original=(0, 1)), {"status": "unavailable"})
+        self.native.open.assert_not_called()
+
+        def switched(*_):
+            self.native.identity.return_value = (501, 1235)
+            return True
+
+        self.native.ask_affinity.side_effect = switched
+        self.assertEqual(self.act(), {"status": "changed_or_unavailable"})
+        self.native._set_mask.assert_not_called()
+        self.native.close.assert_called_once_with(1001)
+
+    def test_external_change_prevents_restore_and_lost_readback_prevents_followup_writes(self):
+        self.assertEqual(self.act(), {"status": "applied"})
+        self.current = 4
+        self.assertEqual(self.act(restore=True), {"status": "changed_or_unavailable"})
+        self.native._set_mask.assert_called_once_with(1001, self.subset)
+        self.native.ask_affinity.assert_called_once()
+        self.current = self.original
+        self.view = self.scan()["view"]
+        # Kernel setter accepts the request but the verification doesn't agree.
+        self.native._set_mask.side_effect = lambda *_: 1
+        self.assertEqual(self.act(), {"status": "write_unconfirmed"})
+        self.view = self.scan()["view"]
+        self.assertEqual(self.act(), {"status": "restart_required"})
+        self.assertEqual(self.native._set_mask.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

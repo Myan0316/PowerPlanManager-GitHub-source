@@ -86,21 +86,26 @@ def _active_mask(topology):
     return sum(1 << item for item in processors)
 
 
+def _checked_snapshot(handle, reader, read_topology):
+    """Keep the exact native topology with both read-back masks for local writes."""
+    allowed, system = reader.read_masks(handle)
+    if (type(allowed) is not int or type(system) is not int
+            or not 0 < allowed <= system <= _MAX_MASK or allowed & ~system):
+        raise _Unavailable("unverified")
+    first = read_topology()
+    if _active_mask(first) != system:
+        raise _Unavailable("unverified")
+    second = reader.read_masks(handle)
+    fresh = read_topology()
+    if _active_mask(fresh) != system or second != (allowed, system) or first != fresh:
+        raise _Unavailable("unverified")
+    return allowed, system, fresh
+
+
 def observe_hard_affinity(handle, *, native=_Windows, read_topology=cpu_topology.get_cpu_topology):
     """Return a checked snapshot, not per-thread placement or CPU ownership."""
     try:
-        reader = native()
-        allowed, system = reader.read_masks(handle)
-        if (type(allowed) is not int or type(system) is not int
-                or not 0 < allowed <= system <= _MAX_MASK or allowed & ~system):
-            raise _Unavailable("unverified")
-        first = read_topology()
-        if _active_mask(first) != system:
-            raise _Unavailable("unverified")
-        second = reader.read_masks(handle)
-        fresh = read_topology()
-        if _active_mask(fresh) != system or second != (allowed, system) or first != fresh:
-            raise _Unavailable("unverified")
+        allowed, system, _ = _checked_snapshot(handle, native(), read_topology)
     except _Unavailable as exc:
         return {"status": "unavailable", "reason": str(exc)}
     except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):

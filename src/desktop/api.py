@@ -392,6 +392,16 @@ class PlanApi:
         result = self._priority_inspector.observe_hard_affinity(view, index, scope=epoch, allowed=allowed)
         return result if allowed() else {"status": "unavailable"}
 
+    def restrict_app_hard_affinity_locally(self, view, index, original, selected):
+        """One narrowly scoped, native-confirmed process-mask restriction."""
+        epoch, allowed = self._priority_view_gate()
+        return self._priority_inspector.change_affinity(
+            view, index, restore=False, original=original, selected=selected, scope=epoch, allowed=allowed)
+
+    def restore_app_hard_affinity_locally(self, view, index):
+        epoch, allowed = self._priority_view_gate()
+        return self._priority_inspector.change_affinity(view, index, restore=True, scope=epoch, allowed=allowed)
+
     def lower_app_priority_locally(self, view, index):
         epoch, allowed = self._priority_view_gate()
         return self._priority_inspector.change_manual(view, index, restore=False, scope=epoch, allowed=allowed)
@@ -401,6 +411,7 @@ class PlanApi:
         return self._priority_inspector.change_manual(view, index, restore=True, scope=epoch, allowed=allowed)
 
     def leave_app_priority_adjustment(self, view, index):
+        """Release either local process adjustment, without restoring or writing."""
         epoch, _ = self._priority_view_gate()
         return self._priority_inspector.abandon_manual(view, index, scope=epoch)
 

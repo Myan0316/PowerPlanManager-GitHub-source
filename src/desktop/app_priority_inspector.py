@@ -70,6 +70,8 @@ class _ManualSelection:
     round: object
     revoked: Event = field(repr=False)
     applied: bool = False
+    kind: str = "priority"
+    request: tuple | None = None
 
 
 _MANUAL_UNCERTAIN = {"write_unconfirmed", "cleanup_unconfirmed", "write_cleanup_unconfirmed"}
@@ -192,17 +194,19 @@ class PriorityInspector:
                 timer.daemon = True
                 timer.start()
                 return {"status": "ready", "view": view, "choices": choices, "limit": LIMIT,
-                        "manual_priority": self._manual_state()}
+                        "manual_priority": self._manual_state(),
+                        "manual_hard_affinity": self._manual_state("affinity")}
             except Exception:
                 self._clear()
                 return self._unavailable()
 
-    def _manual_state(self):
-        from desktop import local_manual_priority as manual
+    def _manual_state(self, kind="priority"):
+        from desktop import local_manual_affinity as affinity, local_manual_priority as priority
 
-        if self._manual_uncertain or manual._NATIVE_CLEANUP_UNCONFIRMED.is_set():
+        if self._manual_uncertain or priority._NATIVE_CLEANUP_UNCONFIRMED.is_set():
             return "restart_required"
-        return "local_confirmation" if manual._ENABLE_MANUAL_PRIORITY else "read_only"
+        enabled = affinity._ENABLE_MANUAL_AFFINITY if kind == "affinity" else priority._ENABLE_MANUAL_PRIORITY
+        return "local_confirmation" if enabled else "read_only"
 
     def _drop_manual(self):
         binding, self._manual = self._manual, None
@@ -227,11 +231,35 @@ class PriorityInspector:
 
     def change_manual(self, view, index, *, restore, scope=None, allowed=lambda: True):
         """One local selected-window action. The renderer supplies no PID or value."""
-        from core.process_priority import ProcessIdentity
         from desktop import local_manual_priority as manual
 
+        return self._change_manual(view, index, restore, scope, allowed, "priority", None,
+                                   manual._prepare_native_round)
+
+    def change_affinity(self, view, index, *, restore, original=None, selected=None, scope=None, allowed=lambda: True):
+        """Consume coordinates, not a PID, raw handle, or caller-issued mask."""
+        from desktop import local_manual_affinity as affinity
+
+        request = None
+        if not restore:
+            try:
+                before, after = affinity._mask(original), affinity._mask(selected)
+            except ValueError:
+                return dict(_UNKNOWN)
+            if before == after or after & ~before:
+                return dict(_UNKNOWN)
+            request = before, after
+
+        def prepare(handle, row, identity, gate):
+            return affinity._prepare_native_round(handle, row, identity, *request, gate)
+
+        return self._change_manual(view, index, restore, scope, allowed, "affinity", request, prepare)
+
+    def _change_manual(self, view, index, restore, scope, allowed, kind, request, prepare):
+        from core.process_priority import ProcessIdentity
+
         with self._lock:
-            capability = self._manual_state()
+            capability = self._manual_state(kind)
             if capability != "local_confirmation":
                 return {"status": capability}
             if (not allowed() or self._cleanup_unknown or self._manual_busy is not None
@@ -253,19 +281,20 @@ class PriorityInspector:
                 try:
                     # The scan lock pins the borrowed read handle only during
                     # admission. The modal dialog uses its own retained handle.
-                    controller = manual._prepare_native_round(
+                    controller = prepare(
                         held_read, row, ProcessIdentity(*observed),
                         lambda: allowed() and not revoke.is_set() and self._clock() < deadline,
                     )
                 except Exception:
-                    return {"status": "restart_required" if self._manual_state() == "restart_required"
+                    return {"status": "restart_required" if self._manual_state(kind) == "restart_required"
                             else "unavailable"}
                 if controller is None:
-                    return {"status": "restart_required" if self._manual_state() == "restart_required"
+                    return {"status": "restart_required" if self._manual_state(kind) == "restart_required"
                             else "unavailable"}
-                binding = self._manual = _ManualSelection(view, index, controller, revoke)
+                binding = self._manual = _ManualSelection(view, index, controller, revoke, kind=kind, request=request)
                 self._manual_used.add(observed)
-            if (binding.view, binding.index) != (view, index) or binding.applied is not restore:
+            if ((binding.view, binding.index, binding.kind) != (view, index, kind)
+                    or binding.applied is not restore or (not restore and binding.request != request)):
                 return dict(_UNKNOWN)
             self._manual_busy = binding
         result = "write_unconfirmed"  # No successful receipt on exceptions.

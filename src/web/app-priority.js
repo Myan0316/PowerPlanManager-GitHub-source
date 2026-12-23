@@ -62,6 +62,25 @@
   manual.append(manualTitle, manualHelp, lower, restore, manualStatus);
   results.after(manual);
 
+  const affinity = document.createElement("section");
+  affinity.hidden = true;
+  affinity.setAttribute("aria-labelledby", "app-affinity-manual-title");
+  const affinityTitle = document.createElement("h3");
+  affinityTitle.id = "app-affinity-manual-title";
+  affinityTitle.textContent = "限制进程可用的逻辑处理器";
+  const affinityHelp = document.createElement("p");
+  affinityHelp.textContent = "先读取硬亲和性，再取消勾选不允许使用的逻辑处理器。只修改所选进程掩码，不独占核心。离开或超时不会自动恢复。";
+  const affinityChoices = document.createElement("fieldset");
+  affinityChoices.className = "fields";
+  const restrict = manualButton("restrict-app-hard-affinity-locally", "限制使用所选处理器");
+  const restoreAffinity = manualButton("restore-app-hard-affinity-locally", "恢复原进程掩码");
+  const affinityStatus = document.createElement("p");
+  affinityStatus.id = "app-affinity-manual-status";
+  affinityStatus.setAttribute("aria-live", "polite");
+  affinity.append(affinityTitle, affinityHelp, affinityChoices, restrict, restoreAffinity, affinityStatus);
+  manual.after(affinity);
+  let affinityCapability = "read_only", originalNumbers, affinityInputs = [];
+
   let manualCapability = "read_only", adjustment, manualPending = 0, manualBlocked = false, readPending = false;
   const manualUnknown = "上次调整或句柄清理未确认。先核对该进程，再完全退出应用重开；不会自动重试或恢复。";
   const manualMessages = new Map([
@@ -75,6 +94,17 @@
     ["expired", "本次扫描已过期。不会自动恢复，请先核对进程当前状态。"],
     ["unavailable", "当前无法确认此窗口适合调整。没有执行这次请求。"],
   ]);
+  const affinityMessages = new Map([
+    ["cancelled", "已取消，没有执行这次调整。若要另选处理器，请重新扫描。"],
+    ["applied", "已核对所选进程掩码。需要时可另行确认恢复原掩码。"],
+    ["restored", "已核对恢复原进程掩码。"],
+    ["applied_session_closed", "已核对限制，但调整会话已结束。不会自动恢复。"],
+    ["changed_or_unavailable", "进程、掩码或拓扑已变化，未继续调整。"],
+    ["confirmation_unavailable", "无法显示确认窗口，没有执行这次调整。"],
+    ["read_only", "当前版本只读，尚未开放调整。"],
+    ["expired", "本次扫描已过期。不会自动恢复，请先核对进程当前状态。"],
+    ["unavailable", "无法确认当前进程适合调整，未执行此请求。"],
+  ]);
   const manualHazards = new Set(["restart_required", "write_unconfirmed", "cleanup_unconfirmed", "write_cleanup_unconfirmed"]);
 
   function manualAvailable() {
@@ -85,20 +115,58 @@
       typeof api?.leave_app_priority_adjustment === "function";
   }
 
+  function affinityAvailable() {
+    const api = bridge();
+    return affinityCapability === "local_confirmation" &&
+      typeof api?.restrict_app_hard_affinity_locally === "function" &&
+      typeof api?.restore_app_hard_affinity_locally === "function" &&
+      typeof api?.leave_app_priority_adjustment === "function";
+  }
+
+  function showAffinityChoices(numbers) {
+    originalNumbers = numbers;
+    const legend = document.createElement("legend");
+    legend.textContent = "当前允许的组 0 逻辑处理器";
+    affinityInputs = (numbers ?? []).map(number => {
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = true;
+      box.value = String(number);
+      const label = document.createElement("label");
+      label.append(box, " 逻辑处理器 " + number);
+      return {box, label};
+    });
+    affinityChoices.replaceChildren(legend, ...affinityInputs.map(item => item.label));
+    affinityChoices.hidden = !numbers;
+    updateManual();
+  }
+  function selectedAffinityNumbers() {
+    return affinityInputs.filter(item => item.box.checked).map(item => Number(item.box.value));
+  }
+  affinityChoices.addEventListener("change", updateManual);
+
   function updateManual() {
     const available = manualAvailable();
     const blockedForNow = blocked || manualBlocked || manualPending > 0 || readPending ||
       !currentView || list.value === "" || list.selectedOptions[0]?.disabled || adjustment?.ended;
     lower.hidden = restore.hidden = !available;
-    lower.disabled = !available || blockedForNow || adjustment?.applied === true;
-    restore.disabled = !available || blockedForNow || adjustment?.applied !== true;
+    lower.disabled = !available || blockedForNow || adjustment?.applied === true || adjustment?.kind === "affinity";
+    restore.disabled = !available || blockedForNow || adjustment?.applied !== true || adjustment?.kind !== "priority";
+    const writeAffinity = affinityAvailable();
+    const selected = selectedAffinityNumbers();
+    affinity.hidden = !writeAffinity;
+    affinityChoices.disabled = !writeAffinity || blockedForNow || !!adjustment;
+    restrict.disabled = !writeAffinity || blockedForNow || adjustment?.kind === "priority" ||
+      adjustment?.applied === true || !originalNumbers || !selected.length || selected.length === originalNumbers.length;
+    restoreAffinity.disabled = !writeAffinity || blockedForNow ||
+      adjustment?.applied !== true || adjustment?.kind !== "affinity";
     intro.textContent = available
       ? readOnlyIntro + " 调整优先级是单独的操作。"
       : readOnlyIntro;
     manualHelp.textContent = available
       ? "仅调整所选窗口的进程，每次都需本机确认。离开或超时不会自动恢复。"
       : "当前版本只读，尚未开放优先级调整。";
-    if (manualBlocked) manualStatus.textContent = manualUnknown;
+    if (manualBlocked) manualStatus.textContent = affinityStatus.textContent = manualUnknown;
   }
 
   function fenceManual() {
@@ -110,8 +178,12 @@
   function changeSelection() {
     const prior = adjustment;
     adjustment = undefined;
-    if (!manualBlocked) manualStatus.textContent = prior?.applied
-      ? "已离开上一窗口。不会自动恢复它的优先级。" : "";
+    if (!manualBlocked) {
+      manualStatus.textContent = prior?.applied && prior.kind === "priority"
+        ? "已离开上一窗口。不会自动恢复它的优先级。" : "";
+      affinityStatus.textContent = prior?.applied && prior.kind === "affinity"
+        ? "已离开上一窗口。不会自动恢复它的进程掩码。" : "";
+    }
     if (!prior || typeof bridge()?.leave_app_priority_adjustment !== "function") {
       updateManual();
       return;
@@ -124,37 +196,49 @@
       .finally(() => { manualPending--; updateManual(); });
   }
 
-  async function runManual(restoring) {
-    if (!local() || (restoring ? restore.disabled : lower.disabled)) return;
+  async function runManual(restoring, kind = "priority") {
+    const hard = kind === "affinity";
+    const button = hard ? (restoring ? restoreAffinity : restrict) : (restoring ? restore : lower);
+    if (!local() || button.disabled) return;
     const view = currentView, index = Number(list.value), request = generation;
-    const binding = adjustment ??= {view, index, applied:false, ended:false};
-    if (binding.view !== view || binding.index !== index) return;
+    const binding = adjustment ??= {view, index, kind, applied:false, ended:false,
+      original:hard ? [...originalNumbers] : undefined,
+      selected:hard ? selectedAffinityNumbers() : undefined};
+    if (binding.view !== view || binding.index !== index || binding.kind !== kind) return;
+    const feedback = hard ? affinityStatus : manualStatus;
+    const value = hard ? affinityResult : priorityResult;
+    const messages = hard ? affinityMessages : manualMessages;
     const current = () => local() && generation === request && currentView === view && adjustment === binding;
     manualPending++;
     list.disabled = reload.disabled = read.disabled = readSets.disabled = readAffinity.disabled = true;
     updateManual();
-    manualStatus.textContent = "等待本机确认…";
+    feedback.textContent = "等待本机确认…";
     try {
-      const method = restoring ? "restore_app_priority_locally" : "lower_app_priority_locally";
-      const reply = await bridge()[method](view, index);
-      if (manualHazards.has(reply?.status) || !manualMessages.has(reply?.status)) { fenceManual(); return; }
+      const method = hard
+        ? (restoring ? "restore_app_hard_affinity_locally" : "restrict_app_hard_affinity_locally")
+        : (restoring ? "restore_app_priority_locally" : "lower_app_priority_locally");
+      const options = hard && !restoring ? [binding.original, binding.selected] : [];
+      const reply = await bridge()[method](view, index, ...options);
+      if (manualHazards.has(reply?.status) || !messages.has(reply?.status)) { fenceManual(); return; }
       if (!current()) return;
       if ((reply.status === "applied" && restoring) || (reply.status === "restored" && !restoring)) {
         fenceManual();
         return;
       }
-      manualStatus.textContent = manualMessages.get(reply.status);
+      feedback.textContent = messages.get(reply.status);
       if (reply.status === "applied" || reply.status === "restored" || reply.status === "applied_session_closed") {
         binding.applied = reply.status === "applied";
         binding.ended = !binding.applied;
-        beginResult(priorityResult);
-        priorityResult.textContent = reply.status === "restored" ? "正常" : "低于正常";
+        beginResult(value);
+        const restored = reply.status === "restored";
+        value.textContent = hard ? "组 0 · 逻辑处理器 " + (restored ? binding.original : binding.selected).join("、")
+          : (restored ? "正常" : "低于正常");
       } else if (reply.status !== "cancelled") {
-        if (binding.applied) priorityResult.textContent = "未知（请重新读取）";
+        if (binding.applied) value.textContent = "未知（请重新读取）";
         binding.ended = true;
       }
     } catch {
-      if (current() && !results.hidden) priorityResult.textContent = "未知（请重新读取）";
+      if (current() && !results.hidden) value.textContent = "未知（请重新读取）";
       fenceManual(); // Unknown dispatch; never retry just because a reply was lost.
     } finally {
       manualPending--;
@@ -168,9 +252,12 @@
   }
   lower.addEventListener("click", () => runManual(false));
   restore.addEventListener("click", () => runManual(true));
-  updateManual();
+  restrict.addEventListener("click", () => runManual(false, "affinity"));
+  restoreAffinity.addEventListener("click", () => runManual(true, "affinity"));
+  showAffinityChoices();
 
   function clearResults() {
+    showAffinityChoices();
     results.hidden = true;
     priorityResult.textContent = setsResult.textContent = affinityResult.textContent = "";
   }
@@ -211,9 +298,9 @@
     activeTicket = undefined;
     currentView = undefined;
     adjustment = undefined;
-    manualCapability = "read_only";
+    manualCapability = affinityCapability = "read_only";
     readPending = false;
-    if (!manualBlocked) manualStatus.textContent = "";
+    if (!manualBlocked) manualStatus.textContent = affinityStatus.textContent = "";
     updateManual();
     clearResults();
     list.replaceChildren();
@@ -264,7 +351,8 @@
       }
       currentView = reply.view;
       manualCapability = reply.manual_priority;
-      if (manualCapability === "restart_required") fenceManual();
+      affinityCapability = reply.manual_hard_affinity;
+      if (manualCapability === "restart_required" || affinityCapability === "restart_required") fenceManual();
       updateManual();
       list.append(new Option("请选择应用窗口", ""));
       for (const item of reply.choices) {
@@ -334,7 +422,7 @@
         !Number.isInteger(total) || total < 1 || total > 64 ||
         !Array.isArray(numbers) || !numbers.length || numbers.length > total ||
         numbers.some((item, i) => !Number.isInteger(item) || item < 0 || item >= 64 || (i > 0 && item <= numbers[i - 1]))) return null;
-    return {message:"已读取本次进程掩码。再次点击可刷新。",
+    return {message:"已读取本次进程掩码。再次点击可刷新。", numbers,
             value:`组 0 · 逻辑处理器 ${numbers.join("、")}（允许 ${numbers.length} / ${total} 个）`};
   }
 
@@ -352,6 +440,7 @@
     function show(outcome) {
       status.textContent = outcome?.message ?? unavailable;
       target.textContent = outcome?.value ?? "未知（未能核对）";
+      if (target === affinityResult && !adjustment) showAffinityChoices(outcome?.numbers);
     }
     try {
       const reply = await bridge()[method](view, Number(selection));
