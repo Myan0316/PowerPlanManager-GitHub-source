@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import unittest
+from unittest.mock import patch
 
 import support
 from core.temperature_channel import PackageChannel, ProviderTemperature
@@ -104,6 +105,31 @@ class TemperatureChannelTests(unittest.TestCase):
                          "clock_requalification_required")
         self.assertEqual(self.channel.poll(replace(self.sample, session_started_at_ms=3001,
                                                    observed_at_ms=3002), 3002)["value"], 55)
+
+    @patch("core.temperature_channel._MAX_SESSION_EPOCHS", 2)
+    def test_epoch_budget_keeps_exact_retirement_and_fails_closed_after_replacement(self):
+        old = self.sample
+        self.assertEqual(self.channel.poll(old, 1000)["value"], 55)
+        active = replace(old, session="process-2", session_started_at_ms=1100, observed_at_ms=1120)
+        self.assertEqual(self.channel.poll(active, 1120)["value"], 55)
+        # Merely reaching the cap does not interrupt the ongoing verified epoch.
+        active = replace(active, observed_at_ms=1140)
+        self.assertEqual(self.channel.poll(active, 1140)["value"], 55)
+        forged_old = replace(old, session_started_at_ms=1160, observed_at_ms=1170)
+        self.assertEqual(self.channel.poll(forged_old, 1170)["reason"], "provider_session_inconsistent")
+        self.assertEqual(self.channel.poll(replace(active, observed_at_ms=1180), 1180)["value"], 55)
+
+        replacement = replace(old, session="process-3", session_started_at_ms=1200, observed_at_ms=1250)
+        self.assertEqual(self.channel.poll(replacement, 3300)["status"], "stale")
+        # Stale replacement evidence does not consume a slot or exhaust the channel.
+        active = replace(active, observed_at_ms=3310)
+        self.assertEqual(self.channel.poll(active, 3310)["value"], 55)
+        replacement = replace(replacement, session_started_at_ms=3350, observed_at_ms=3360)
+        for sample in (replacement, replace(active, observed_at_ms=3370), forged_old, None):
+            note = self.channel.poll(sample, 3370)
+            self.assertEqual((note["status"], note["value"], note["reason"]),
+                             ("unavailable", None, "provider_epoch_limit_requires_requalification"))
+        self.assertEqual(self.channel._seen_sessions, {"process-1", "process-2"})
 
 
 if __name__ == "__main__":

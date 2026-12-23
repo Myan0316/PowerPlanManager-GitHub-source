@@ -10,6 +10,11 @@ import math
 import re
 
 
+# Retain retired identities for the entire qualification lifetime; evicting
+# one could admit its replay with revised timestamps.
+_MAX_SESSION_EPOCHS = 4096
+
+
 @dataclass(frozen=True)
 class ProviderTemperature:
     source: str
@@ -27,7 +32,12 @@ def _identifier(text):
 
 
 class PackageChannel:
-    """Track one explicitly bound source; never substitute another sensor."""
+    """Track one explicitly bound source; never substitute another sensor.
+
+    Epoch exhaustion is terminal for this channel. An eventual integration
+    must explicitly qualify a new adapter/source lifetime; it must not clear
+    history or construct a replacement channel in response to incoming data.
+    """
 
     def __init__(self, *, source, sensor, freshness_ms):
         if not _identifier(source) or not _identifier(sensor):
@@ -40,6 +50,7 @@ class PackageChannel:
         self._present = None
         self._needs_advance = False
         self._seen_sessions = set()
+        self._session_budget_exhausted = False
         self._now_watermark = None
         self._clock_fence = None
 
@@ -60,6 +71,8 @@ class PackageChannel:
             return {**result, "reason": "local_clock_rollback"}
         self._now_watermark = now_ms
 
+        if self._session_budget_exhausted:
+            return {**result, "reason": "provider_epoch_limit_requires_requalification"}
         if problem is not None or measurement is None:
             reason = problem if problem in ("provider_missing", "permission_denied", "read_failed") else "provider_missing"
             self._needs_advance = self._present is not None
@@ -100,8 +113,14 @@ class PackageChannel:
             return {**result, "observed_at_ms": at, "status": "stale", "reason": "provider_sample_expired"}
         if not next_session and self._needs_advance and at == previous.observed_at_ms:
             return {**result, "reason": "provider_awaiting_new_observation"}
+        if next_session:
+            if len(self._seen_sessions) >= _MAX_SESSION_EPOCHS:
+                # A fresh replacement is present. Do not keep displaying the
+                # old session or silently reset replay protection.
+                self._session_budget_exhausted = True
+                return {**result, "reason": "provider_epoch_limit_requires_requalification"}
+            self._seen_sessions.add(measurement.session)
         self._present = measurement
-        self._seen_sessions.add(measurement.session)
         self._needs_advance = False
         self._clock_fence = None
         return {**result, "value": measurement.value, "observed_at_ms": at,
