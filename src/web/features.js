@@ -206,9 +206,12 @@ function differences(left, right) {
   }
   return [...rows.values()].map(({setting, a, b}) => {
     const only = !a || !b;
-    const ac = only || a.AcValue !== b.AcValue;
-    const dc = only || a.DcValue !== b.DcValue;
-    return {setting, a, b, only, ac, dc, diff: ac || dc};
+    const acUnknown = a?.AcValue === null || b?.AcValue === null;
+    const dcUnknown = a?.DcValue === null || b?.DcValue === null;
+    const acDiff = only || !acUnknown && a.AcValue !== b.AcValue;
+    const dcDiff = only || !dcUnknown && a.DcValue !== b.DcValue;
+    return {setting, a, b, ac: acDiff || acUnknown, dc: dcDiff || dcUnknown,
+      diff: acDiff || dcDiff, unknown: acUnknown || dcUnknown};
   });
 }
 
@@ -230,8 +233,12 @@ function comparePanel() {
     try {
       const data = await parameters.snapshot(select.value, true, {fresh: true});
       if (data.SettingsError) throw Error(data.SettingsError);
-      if (!data.Settings?.length || (data.PlanId && data.PlanId !== select.value) ||
-          data.Settings.some(s => !s.GroupId || !s.SettingId || s.AcValue == null || s.DcValue == null)) {
+      // A real snapshot can retain one unavailable AC/DC index in a
+      // read-only row. Compare its known side without treating null as a value.
+      const validIndex = value => value === null ||
+        (Number.isInteger(value) && value >= 0 && value <= 0xffffffff);
+      if (!Array.isArray(data.Settings) || !data.Settings.length || data.PlanId !== select.value ||
+          data.Settings.some(s => !s?.GroupId || !s.SettingId || !validIndex(s.AcValue) || !validIndex(s.DcValue))) {
         throw Error("设置快照不完整。");
       }
       return data.Settings;
@@ -251,7 +258,7 @@ function comparePanel() {
     let rows;
     try {
       const [left, right] = await Promise.all([read(a), read(b)]);
-      rows = differences(left, right).filter(row => row.diff);
+      rows = differences(left, right).filter(row => row.diff || row.unknown);
     } catch (error) {
       results.append(element("p", error.message, "notice"), actionButton("重试", compare));
       return;
@@ -260,7 +267,10 @@ function comparePanel() {
       count.textContent = "未发现不同的设置";
       return;
     }
-    count.textContent = "共 " + rows.length + " 项差异";
+    const confirmed = rows.filter(row => row.diff).length;
+    const unknown = rows.filter(row => row.unknown).length;
+    count.textContent = unknown ? "共 " + confirmed + " 项已确认差异；" + unknown + " 项含无法核对的值" :
+      "共 " + confirmed + " 项差异";
     const groups = new Map();
     for (const row of rows) {
       const id = row.setting.GroupId.toLowerCase();
@@ -282,7 +292,8 @@ function comparePanel() {
         for (const [select, setting] of [[a, row.a], [b, row.b]]) {
           const value = element("div");
           value.append(element("span", select.selectedOptions[0].text, "muted"),
-            element("b", setting ? formatted(setting, setting[side + "Value"]) : "未提供"));
+            element("b", !setting ? "未提供" : setting[side + "Value"] === null ? "无法核对" :
+              formatted(setting, setting[side + "Value"])));
           line.append(value);
         }
         item.append(line);

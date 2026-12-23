@@ -60,6 +60,11 @@ function fixture() {
           if (test.compareCase === "fail") return {value:{SettingsError:"读取超时"}};
           if (test.compareCase === "empty") return {value:{Settings:[]}};
           if (test.compareCase === "many") rows.forEach(s => s.AcValue++);
+          if (test.compareCase === "missing-side") {
+            rows[0].AcValue = null;
+            rows[0].DcValue++;
+            rows[1].DcValue = null;
+          }
           if (test.compareCase === "three") {
             rows[0].DcValue++;
             rows[1].AcValue++;
@@ -1548,6 +1553,14 @@ function geometry(scale) {
     assert.match(await p.locator(".comparison").first().textContent(),/电池/);
     assert.match(await p.locator(".comparison").last().textContent(),/未提供/);
     await shot("compare-three");
+    await compare("missing-side");
+    assert.equal(await p.locator(".compare-count").textContent(),"共 1 项已确认差异；2 项含无法核对的值");
+    const missingAc = p.locator(".comparison").filter({hasText:"关闭显示器时间"});
+    assert.match(await missingAc.locator(".compare-side").first().textContent(),/插电.*20.*无法核对/);
+    assert.match(await missingAc.locator(".compare-side").last().textContent(),/电池.*10.*11/);
+    const missingDc = p.locator(".comparison").filter({hasText:"睡眠时间"});
+    assert.equal(await missingDc.locator(".compare-side").count(),1);
+    assert.match(await missingDc.locator(".compare-side").textContent(),/电池.*10.*无法核对/);
     const oldSize=p.viewportSize();
     await p.setViewportSize({width:420,height:460});
     await checkFrame("narrow comparison");
