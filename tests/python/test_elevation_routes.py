@@ -13,31 +13,37 @@ import support
 import elevation_support as es
 from core import elevation
 
-# The desktop bridge imports pywebview; this test only exercises the API
-# routing, so install a minimal in-process stand-in before importing it.
-if "webview" not in sys.modules:
-    fake = types.ModuleType("webview")
-    fake.FileDialog = type("FileDialog", (), {"SAVE": 1, "OPEN": 2})
+try:
+    from desktop import api as api_module
+except ModuleNotFoundError as error:
+    if error.name != "webview":
+        raise
+    # A non-native test runner may have no pywebview installed. Satisfy just
+    # this import without installing the behavioral fixture process-wide.
+    placeholder = types.ModuleType("webview")
+    placeholder.windows = []
+    sys.modules["webview"] = placeholder
+    try:
+        from desktop import api as api_module
+    finally:
+        if sys.modules.get("webview") is placeholder:
+            del sys.modules["webview"]
 
-    class FakeWindow:
-        def __init__(self):
-            self.confirm_close = False
-            self.dialog_result = []
-            self.confirm = True
-            self.dialogs = []
 
-        def create_file_dialog(self, *args, **kwargs):
-            self.dialogs.append((args, kwargs))
-            return list(self.dialog_result)
+class FakeWindow:
+    def __init__(self):
+        self.confirm_close = False
+        self.dialog_result = []
+        self.confirm = True
+        self.dialogs = []
 
-        def create_confirmation_dialog(self, title, text):
-            self.dialogs.append((title, text))
-            return self.confirm
+    def create_file_dialog(self, *args, **kwargs):
+        self.dialogs.append((args, kwargs))
+        return list(self.dialog_result)
 
-    fake.windows = [FakeWindow()]
-    sys.modules["webview"] = fake
-
-from desktop import api as api_module  # noqa: E402
+    def create_confirmation_dialog(self, title, text):
+        self.dialogs.append((title, text))
+        return self.confirm
 
 
 class PlanApiTests(unittest.TestCase):
@@ -47,9 +53,11 @@ class PlanApiTests(unittest.TestCase):
         self.env = patch.dict(os.environ, {"LOCALAPPDATA": self.temp.name})
         self.env.start()
         self.addCleanup(self.env.stop)
-        self.window = api_module.webview.windows[0]
-        self.window.dialog_result = []
-        self.window.confirm = True
+        # Discovery can import a real, windowless webview before this module
+        # (e.g. for CPU topology). Only this test's PlanApi uses the fake.
+        self.window = FakeWindow()
+        bridge = types.SimpleNamespace(windows=[self.window], FileDialog=types.SimpleNamespace(SAVE=1, OPEN=2))
+        self.enterContext(patch.object(api_module, "webview", bridge))
         self.api = api_module.PlanApi()
 
     def test_guided_draft_uses_only_the_explicit_plan_and_never_dispatches_writes(self):
@@ -936,6 +944,31 @@ class PlanApiTests(unittest.TestCase):
         with patch.object(api_module.power_plans, "list_plans", side_effect=OSError("读取超时")):
             self.assertEqual({"status": "failed", "plans": [], "message": "读取超时"},
                              self.api.plan_overview())
+
+
+class RouteFixtureIsolationTests(unittest.TestCase):
+    def test_preloaded_windowless_webview_is_not_changed_by_route_fixtures(self):
+        imported_bridge = api_module.webview
+        registered_bridge = sys.modules.get("webview")
+        preloaded = types.ModuleType("webview")
+        preloaded.windows = []
+        windows = []
+        with patch.object(api_module, "webview", preloaded):
+            for _ in range(2):
+                route = PlanApiTests()
+                try:
+                    route.setUp()
+                    self.assertEqual(api_module.webview.windows, [route.window])
+                    self.assertEqual(route.window.dialogs, [])
+                    route.window.create_confirmation_dialog("title", "prompt")
+                    windows.append(route.window)
+                finally:
+                    route.doCleanups()
+                self.assertIs(api_module.webview, preloaded)
+                self.assertEqual(preloaded.windows, [])
+        self.assertIsNot(windows[0], windows[1])
+        self.assertIs(api_module.webview, imported_bridge)
+        self.assertIs(sys.modules.get("webview"), registered_bridge)
 
 
 class EntryPointTests(unittest.TestCase):
