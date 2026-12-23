@@ -330,6 +330,7 @@ function diagnosticsPanel() {
 
 let hardwareExpiry;
 function expireHardware() {
+  window.monitorCpuHistory?.expire();
   el("sample-time").textContent = "读数已过期";
   el("monitor").textContent = "上一批读数已隐藏，正在等待读取。";
   el("monitor").hidden = false;
@@ -455,14 +456,19 @@ async function sampleHardware(generation = monitorGeneration) {
   samplingGeneration = generation;
   const session = monitorSession;
   const comparisonToken = window.monitorComparison?.sampleToken();
+  const historyTicket = window.monitorCpuHistory?.sampleTicket(generation, session);
   try {
     const data = await api.hardware_status(generation, session);
-    if (data && generation === monitorGeneration && session === monitorSession && monitorVisible()) {
-      const fresh = showHardware(data) === true;
-      window.monitorComparison?.observe(generation, session, comparisonToken, data, fresh);
+    if (generation === monitorGeneration && session === monitorSession && monitorVisible()) {
+      if (data) {
+        const fresh = showHardware(data) === true;
+        window.monitorComparison?.observe(generation, session, comparisonToken, data, fresh);
+      }
+      window.monitorCpuHistory?.observe(historyTicket, data);
     }
   } catch {
-    if (generation === monitorGeneration && monitorVisible()) {
+    if (generation === monitorGeneration && session === monitorSession && monitorVisible()) {
+      window.monitorCpuHistory?.observe(historyTicket, null);
       clearTimeout(hardwareExpiry);
       hardwareExpiry = undefined;
       el("sample-time").textContent = "更新失败";
@@ -484,6 +490,7 @@ function syncMonitor() {
   monitorRunning = visible;
   monitorGeneration++;
   window.monitorComparison?.lifetime(visible ? monitorGeneration : null, visible ? monitorSession : null);
+  window.monitorCpuHistory?.lifetime(visible ? monitorGeneration : null, visible ? monitorSession : null);
   clearTimeout(monitorTimer);
   clearTimeout(hardwareExpiry);
   hardwareExpiry = undefined;
@@ -532,6 +539,7 @@ window.addEventListener("blur", syncMonitor);
 window.desktopEvent = async event => {
   if (event.type === "batch-progress") return parameterEditor.progress(event);
   if (event.type === "wake") {
+    window.monitorCpuHistory?.reset();
     parameters.invalidate();
     window.workspace?.needRefresh();
     return;

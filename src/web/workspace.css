@@ -257,6 +257,15 @@ article { display: flex; flex-direction: column; min-height: 0; overflow: hidden
 #monitor .hardware-note, #monitor .thermal-note, #monitor .hardware-source { color: var(--muted); }
 #monitor .hardware-source { font-size: .86em; }
 #monitor span { overflow-wrap: anywhere; }
+#monitor-cpu-history { flex: none; min-width: 0; padding-inline: 2px; }
+#monitor-cpu-history summary { cursor: pointer; color: var(--ink); }
+#monitor-cpu-history p:first-of-type { margin-block: 4px; }
+#monitor-cpu-history-rows {
+  max-height: min(22vh, 9rem); overflow: auto; margin: 4px 0 0;
+  padding-inline-start: 1.6rem; font-variant-numeric: tabular-nums;
+}
+#monitor-cpu-history-rows li { padding-block: 2px; overflow-wrap: anywhere; }
+#monitor-view[data-comparison-open=true] #monitor-cpu-history { display: none; }
 #monitor-comparison-toggle { color: var(--ink); padding: 3px 7px; }
 #monitor-view[data-comparison-open=true] :is(#monitor, #sample-time),
 #monitor-view[data-comparison-open=true] > p { display: none; }

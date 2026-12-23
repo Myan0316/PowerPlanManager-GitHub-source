@@ -1530,7 +1530,7 @@ class PlanApi:
             self._monitor_generation = generation
             self._monitor_paused = False
             if self._monitor is None:
-                self._monitor = hardware.Monitor()
+                self._monitor = hardware.Monitor(desktop_cpu_history=True)
             key = (generation, session)
             if self._monitor_epoch_key != key:
                 self._drop_monitor_comparison()

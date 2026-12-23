@@ -276,6 +276,12 @@
       <button id="monitor-comparison-toggle" type="button" aria-controls="monitor-comparison-panel" aria-expanded="false" hidden>前后对照</button>
       <span id="sample-time" class="muted"></span></div>
     <section id="monitor" aria-label="实时硬件状态" tabindex="0"></section>
+    <details id="monitor-cpu-history" hidden>
+      <summary>近期 CPU 利用率</summary>
+      <p class="muted">只保留本页可见时的有效读数，近 2 分钟内最多 60 条，不保存。</p>
+      <p id="monitor-cpu-history-status"></p>
+      <ol id="monitor-cpu-history-rows" tabindex="0" aria-label="CPU 利用率样本，最新在前" hidden></ol>
+    </details>
     <section id="monitor-comparison-panel" aria-labelledby="monitor-comparison-heading" tabindex="0" hidden>
       <h3 id="monitor-comparison-heading" tabindex="-1">CPU 利用率前后对照</h3>
       <p class="muted">保持相同负载。离开此页或窗口失焦会取消本轮对照，不会自动切换计划。</p>
@@ -436,6 +442,7 @@
 <script src="editor.js"></script>
 <script src="parameters.js"></script>
 <script src="monitor-comparison.js"></script>
+<script src="monitor-cpu-history.js"></script>
 <script src="features.js"></script>
 <script src="rule-sequence.js"></script>
 <script src="rule-local-session.js"></script>

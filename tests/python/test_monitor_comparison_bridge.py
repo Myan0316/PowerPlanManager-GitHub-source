@@ -110,7 +110,7 @@ class BridgeTests(unittest.TestCase):
         self.assertNotIn(B, str(payload["comparison"]))
         self.assertEqual(self.tick(24000)["comparison"], payload["comparison"])
         self.assertEqual(self.native.call_count, 16)
-        self.factory.assert_called_once_with()
+        self.factory.assert_called_once_with(desktop_cpu_history=True)
 
     def test_real_monitor_system_times_exclude_the_loaded_to_idle_cross_window_interval(self):
         # Exercise Monitor._cpu, not hand-fed utilization percentages.

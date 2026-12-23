@@ -322,7 +322,7 @@ def merge_gpus(nvidia, windows, addresses=None):
 
 
 class Monitor:
-    def __init__(self):
+    def __init__(self, *, desktop_cpu_history=False):
         self.lock = threading.Lock()
         self.previous = None
         self.zones = {}
@@ -332,6 +332,28 @@ class Monitor:
         self.processors = (Processor * (os.cpu_count() or 1))()
         self.active = False
         self.denied = set()
+        self._desktop_cpu_history = desktop_cpu_history is True
+        self._history_cpu_counters = None
+        self._active_cpu_groups = None
+        if self._desktop_cpu_history:
+            try:
+                groups = self.kernel.GetActiveProcessorGroupCount
+                groups.argtypes, groups.restype = [], ct.c_uint16
+                self._active_cpu_groups = groups
+            except (AttributeError, OSError):
+                pass  # Existing live and comparison paths do not need this proof.
+
+    def _single_history_group(self):
+        # GetSystemTimes can report only the calling thread's primary group.
+        # This is scope metadata for an already requested sample, not another
+        # sensor sample. Only one raw baseline, not a history, stays native.
+        if self._active_cpu_groups is None:
+            return False
+        try:
+            count = self._active_cpu_groups()
+        except (OSError, ValueError):
+            return False
+        return type(count) is int and count == 1
 
     def _start(self):
         for attr, provider in (("counters", Counters), ("nvidia", Nvidia),
@@ -347,17 +369,43 @@ class Monitor:
     def _cpu(self, data, performance):
         comparison_times = None
         idle, kernel, user = ct.c_ulonglong(), ct.c_ulonglong(), ct.c_ulonglong()
+        history = getattr(self, "_desktop_cpu_history", False)
+        group_before = history and self._single_history_group()
         if self.kernel.GetSystemTimes(ref(idle), ref(kernel), ref(user)):
             total = kernel.value + user.value
-            if self.previous and total > self.previous[0]:
-                ratio = (idle.value - self.previous[1]) / (total - self.previous[0])
+            previous = self.previous
+            total_delta, idle_delta = ((total - previous[0], idle.value - previous[1]) if previous else (0, 0))
+            if total_delta > 0:
+                ratio = idle_delta / total_delta
                 data["cpu"] = max(0, min(100, 100 * (1 - ratio)))
+            if history:
+                same_scope = group_before and self._single_history_group()
+                raw_cpu = (idle.value, kernel.value, user.value)
+                old_cpu = self._history_cpu_counters
+                # Kernel time includes idle time. A larger user delta cannot
+                # make negative kernel time or extra idle ticks plausible.
+                valid_endpoint = same_scope and idle.value <= kernel.value
+                valid_delta = False
+                if valid_endpoint and old_cpu is not None:
+                    elapsed_idle, elapsed_kernel, elapsed_user = (now - old for now, old in zip(raw_cpu, old_cpu))
+                    valid_delta = (0 <= old_cpu[0] <= old_cpu[1]
+                                   and 0 <= elapsed_idle <= elapsed_kernel
+                                   and elapsed_user >= 0
+                                   and elapsed_kernel + elapsed_user > 0)
+                # When either endpoint, scope, or the delta is unverified, do
+                # not bridge the break using this legacy live value or clamp.
+                self._history_cpu_counters = raw_cpu if valid_endpoint and (old_cpu is None or valid_delta) else None
+                data["cpuHistoryBasis"] = ("single_group_system_times" if valid_delta else
+                                           "unverified_delta" if same_scope else "unverified_scope")
             self.previous = (total, idle.value)
             # GetSystemTimes can be specific to the calling thread's primary
             # processor group with >64 processors. Do not compare a presumed
             # system-wide identity across native bridge threads on that host.
             if len(self.processors) <= 64:
                 comparison_times = (total, idle.value)
+        elif history:
+            self._history_cpu_counters = None
+            data["cpuHistoryBasis"] = "unverified_delta"
         if self.power_info(11, None, 0, self.processors, ct.sizeof(self.processors)):
             return comparison_times
         frequencies = []
@@ -454,4 +502,5 @@ class Monitor:
             self.counters = self.nvidia = self.addresses = self.previous = None
             self.zones.clear()
             self.denied.clear()
+            self._history_cpu_counters = None
             self.active = False
