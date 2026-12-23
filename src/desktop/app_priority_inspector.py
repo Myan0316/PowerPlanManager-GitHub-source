@@ -1,10 +1,11 @@
-"""Local, on-demand process priority observation for visible applications."""
+"""Local process reads and a separately gated manual priority round."""
 
 import ctypes
+from dataclasses import dataclass, field
 from ctypes import wintypes
 from itertools import islice
 import ntpath
-from threading import Lock, Timer
+from threading import Event, Lock, Timer
 from time import monotonic
 from uuid import uuid4
 
@@ -62,6 +63,19 @@ class _Windows:
         return pid, created
 
 
+@dataclass
+class _ManualSelection:
+    view: str
+    index: int
+    round: object
+    revoked: Event = field(repr=False)
+    applied: bool = False
+
+
+_MANUAL_UNCERTAIN = {"write_unconfirmed", "cleanup_unconfirmed", "write_cleanup_unconfirmed"}
+_MANUAL_KNOWN = {"cancelled", "changed_or_unavailable", "confirmation_unavailable", "unavailable"} | _MANUAL_UNCERTAIN
+
+
 class PriorityInspector:
     """Keeps bounded handles for a short local view, never reopens on selection."""
 
@@ -78,6 +92,9 @@ class PriorityInspector:
         self._tickets = {}
         self._issued = self._admitted = 0
         self._cleanup_unknown = 0
+        self._manual = self._manual_busy = None
+        self._manual_used = set()
+        self._manual_uncertain = False
 
     def _unavailable(self):
         return {**_UNKNOWN, "reason": "cleanup_unconfirmed"} if self._cleanup_unknown else dict(_UNKNOWN)
@@ -97,6 +114,8 @@ class PriorityInspector:
     def _clear(self):
         rows, self._rows = self._rows, []
         self._view = None
+        self._drop_manual()
+        self._manual_used.clear()
         timer, self._timer = self._timer, None
         if timer is not None:
             try:
@@ -172,10 +191,106 @@ class PriorityInspector:
                 self._timer = timer
                 timer.daemon = True
                 timer.start()
-                return {"status": "ready", "view": view, "choices": choices, "limit": LIMIT}
+                return {"status": "ready", "view": view, "choices": choices, "limit": LIMIT,
+                        "manual_priority": self._manual_state()}
             except Exception:
                 self._clear()
                 return self._unavailable()
+
+    def _manual_state(self):
+        from desktop import local_manual_priority as manual
+
+        if self._manual_uncertain or manual._NATIVE_CLEANUP_UNCONFIRMED.is_set():
+            return "restart_required"
+        return "local_confirmation" if manual._ENABLE_MANUAL_PRIORITY else "read_only"
+
+    def _drop_manual(self):
+        binding, self._manual = self._manual, None
+        if binding is None:
+            return
+        binding.revoked.set()
+        try:
+            closed = binding.round.close() is True
+        except Exception:
+            closed = False
+        if not closed:
+            self._manual_uncertain = True
+
+    def abandon_manual(self, view, index, *, scope=None):
+        """Release the selected round without attempting any priority change."""
+        with self._lock:
+            binding = self._manual
+            if (binding and type(view) is str and type(index) is int and self._view
+                    and self._view[2] is scope and (view, index) == (binding.view, binding.index)):
+                self._drop_manual()
+            return {"status": "restart_required" if self._manual_uncertain else "closed"}
+
+    def change_manual(self, view, index, *, restore, scope=None, allowed=lambda: True):
+        """One local selected-window action. The renderer supplies no PID or value."""
+        from core.process_priority import ProcessIdentity
+        from desktop import local_manual_priority as manual
+
+        with self._lock:
+            capability = self._manual_state()
+            if capability != "local_confirmation":
+                return {"status": capability}
+            if (not allowed() or self._cleanup_unknown or self._manual_busy is not None
+                    or not self._view or type(view) is not str or view != self._view[0]
+                    or scope is not self._view[2] or type(index) is not int or not 0 <= index < len(self._rows)):
+                return dict(_UNKNOWN)
+            deadline = self._view[1]
+            if self._clock() >= deadline:
+                self._clear()
+                return {"status": "restart_required" if self._manual_uncertain else "expired"}
+            binding = self._manual
+            if binding is None:
+                if restore:
+                    return dict(_UNKNOWN)
+                _, held_read, row, observed = self._rows[index]
+                if observed is None or observed in self._manual_used:
+                    return dict(_UNKNOWN)
+                revoke = Event()
+                try:
+                    # The scan lock pins the borrowed read handle only during
+                    # admission. The modal dialog uses its own retained handle.
+                    controller = manual._prepare_native_round(
+                        held_read, row, ProcessIdentity(*observed),
+                        lambda: allowed() and not revoke.is_set() and self._clock() < deadline,
+                    )
+                except Exception:
+                    return {"status": "restart_required" if self._manual_state() == "restart_required"
+                            else "unavailable"}
+                if controller is None:
+                    return {"status": "restart_required" if self._manual_state() == "restart_required"
+                            else "unavailable"}
+                binding = self._manual = _ManualSelection(view, index, controller, revoke)
+                self._manual_used.add(observed)
+            if (binding.view, binding.index) != (view, index) or binding.applied is not restore:
+                return dict(_UNKNOWN)
+            self._manual_busy = binding
+        result = "write_unconfirmed"  # No successful receipt on exceptions.
+        try:
+            outcome = binding.round.restore() if restore else binding.round.apply()
+            if type(outcome) is str and (outcome in _MANUAL_KNOWN
+                                          or outcome == ("restored" if restore else "applied")):
+                result = outcome
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                self._manual_busy = None
+                if result in _MANUAL_UNCERTAIN:
+                    self._manual_uncertain = True
+                if self._manual is binding:
+                    if result == "applied":
+                        binding.applied = True
+                    elif result != "cancelled":
+                        self._drop_manual()
+                elif result == "applied":
+                    result = "applied_session_closed"
+                if self._manual_uncertain and result not in _MANUAL_UNCERTAIN:
+                    result = "restart_required"
+        return {"status": result}
 
     def observe(self, view, index, *, scope=None, allowed=lambda: True):
         def priority(api, handle):

@@ -8,7 +8,9 @@
   const labels = new Map([["idle", "空闲"], ["below_normal", "低于正常"], ["normal", "正常"],
                           ["above_normal", "高于正常"], ["high", "高"], ["realtime", "实时"]]);
   const bridge = () => window.pywebview?.api;
-  const local = () => panel.open && document.documentElement.dataset.mode === "pro" && window.desktopVisible !== false;
+  const locallyVisible = () => document.documentElement.dataset.mode === "pro" &&
+    window.desktopVisible !== false && !document.hidden;
+  const local = () => panel.open && locallyVisible();
   let generation = 0, currentView, scanning, activeTicket, blocked = false;
   let returnFocus;
   const restart = "无法确认上次操作已结束。请完全退出应用后重开。";
@@ -36,6 +38,137 @@
   results.append(resultTitle, listResults);
   reload.after(results);
 
+  const intro = panel.querySelector("p:not([id])");
+  const readOnlyIntro = intro.textContent;
+  const manual = document.createElement("section");
+  manual.setAttribute("aria-labelledby", "app-priority-manual-title");
+  const manualTitle = document.createElement("h3");
+  manualTitle.id = "app-priority-manual-title";
+  manualTitle.textContent = "手动调整进程优先级";
+  const manualHelp = document.createElement("p");
+  const manualStatus = document.createElement("p");
+  manualStatus.id = "app-priority-manual-status";
+  manualStatus.setAttribute("aria-live", "polite");
+  function manualButton(id, label) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.id = id;
+    button.textContent = label;
+    return button;
+  }
+  const lower = manualButton("lower-app-priority-locally", "调为低于正常");
+  const restore = manualButton("restore-app-priority-locally", "恢复为正常");
+  manual.append(manualTitle, manualHelp, lower, restore, manualStatus);
+  results.after(manual);
+
+  let manualCapability = "read_only", adjustment, manualPending = 0, manualBlocked = false, readPending = false;
+  const manualUnknown = "上次调整或句柄清理未确认。先核对该进程，再完全退出应用重开；不会自动重试或恢复。";
+  const manualMessages = new Map([
+    ["cancelled", "已取消，没有执行这次调整。"],
+    ["applied", "已核对为低于正常。需要时可另行确认恢复。"],
+    ["restored", "已核对为正常。"],
+    ["applied_session_closed", "已核对为低于正常，但该窗口的调整会话已结束。不会自动恢复。"],
+    ["changed_or_unavailable", "进程或优先级已变化，未继续调整。"],
+    ["confirmation_unavailable", "无法显示确认窗口，没有执行这次调整。"],
+    ["read_only", "当前版本只读，尚未开放优先级调整。"],
+    ["expired", "本次扫描已过期。不会自动恢复，请先核对进程当前状态。"],
+    ["unavailable", "当前无法确认此窗口适合调整。没有执行这次请求。"],
+  ]);
+  const manualHazards = new Set(["restart_required", "write_unconfirmed", "cleanup_unconfirmed", "write_cleanup_unconfirmed"]);
+
+  function manualAvailable() {
+    const api = bridge();
+    return manualCapability === "local_confirmation" &&
+      typeof api?.lower_app_priority_locally === "function" &&
+      typeof api?.restore_app_priority_locally === "function" &&
+      typeof api?.leave_app_priority_adjustment === "function";
+  }
+
+  function updateManual() {
+    const available = manualAvailable();
+    const blockedForNow = blocked || manualBlocked || manualPending > 0 || readPending ||
+      !currentView || list.value === "" || list.selectedOptions[0]?.disabled || adjustment?.ended;
+    lower.hidden = restore.hidden = !available;
+    lower.disabled = !available || blockedForNow || adjustment?.applied === true;
+    restore.disabled = !available || blockedForNow || adjustment?.applied !== true;
+    intro.textContent = available
+      ? "读取不会修改设置。默认 CPU Set 不是硬锁，也不代表线程实际运行在哪个核心。"
+      : readOnlyIntro;
+    manualHelp.textContent = available
+      ? "仅调整所选窗口的进程，每次都需本机确认。离开或超时不会自动恢复。"
+      : "当前版本只读，尚未开放优先级调整。";
+    if (manualBlocked) manualStatus.textContent = manualUnknown;
+  }
+
+  function fenceManual() {
+    manualBlocked = true;
+    if (adjustment) adjustment.ended = true;
+    updateManual();
+  }
+
+  function changeSelection() {
+    const prior = adjustment;
+    adjustment = undefined;
+    if (!manualBlocked) manualStatus.textContent = prior?.applied
+      ? "已离开上一窗口。不会自动恢复它的优先级。" : "";
+    if (!prior || typeof bridge()?.leave_app_priority_adjustment !== "function") {
+      updateManual();
+      return;
+    }
+    manualPending++;
+    updateManual();
+    Promise.resolve().then(() => bridge().leave_app_priority_adjustment(prior.view, prior.index))
+      .then(reply => { if (reply?.status !== "closed") fenceManual(); })
+      .catch(fenceManual)
+      .finally(() => { manualPending--; updateManual(); });
+  }
+
+  async function runManual(restoring) {
+    if (!local() || (restoring ? restore.disabled : lower.disabled)) return;
+    const view = currentView, index = Number(list.value), request = generation;
+    const binding = adjustment ??= {view, index, applied:false, ended:false};
+    if (binding.view !== view || binding.index !== index) return;
+    const current = () => local() && generation === request && currentView === view && adjustment === binding;
+    manualPending++;
+    list.disabled = reload.disabled = read.disabled = readSets.disabled = true;
+    updateManual();
+    manualStatus.textContent = "等待本机确认…";
+    try {
+      const method = restoring ? "restore_app_priority_locally" : "lower_app_priority_locally";
+      const reply = await bridge()[method](view, index);
+      if (manualHazards.has(reply?.status) || !manualMessages.has(reply?.status)) { fenceManual(); return; }
+      if (!current()) return;
+      if ((reply.status === "applied" && restoring) || (reply.status === "restored" && !restoring)) {
+        fenceManual();
+        return;
+      }
+      manualStatus.textContent = manualMessages.get(reply.status);
+      if (reply.status === "applied" || reply.status === "restored" || reply.status === "applied_session_closed") {
+        binding.applied = reply.status === "applied";
+        binding.ended = !binding.applied;
+        beginResult(priorityResult);
+        priorityResult.textContent = reply.status === "restored" ? "正常" : "低于正常";
+      } else if (reply.status !== "cancelled") {
+        if (binding.applied) priorityResult.textContent = "未知（请重新读取）";
+        binding.ended = true;
+      }
+    } catch {
+      if (current() && !results.hidden) priorityResult.textContent = "未知（请重新读取）";
+      fenceManual(); // Unknown dispatch; never retry just because a reply was lost.
+    } finally {
+      manualPending--;
+      if (current() && !blocked) {
+        list.disabled = list.options.length < 2;
+        reload.disabled = false;
+        updateReadButtons();
+      }
+      updateManual();
+    }
+  }
+  lower.addEventListener("click", () => runManual(false));
+  restore.addEventListener("click", () => runManual(true));
+  updateManual();
+
   function clearResults() {
     results.hidden = true;
     priorityResult.textContent = setsResult.textContent = "";
@@ -54,6 +187,7 @@
     blocked = true;
     generation++;
     clearResults();
+    updateManual();
     list.disabled = read.disabled = readSets.disabled = reload.disabled = true;
     status.textContent = restart;
   }
@@ -74,6 +208,11 @@
     cancel(activeTicket);
     activeTicket = undefined;
     currentView = undefined;
+    adjustment = undefined;
+    manualCapability = "read_only";
+    readPending = false;
+    if (!manualBlocked) manualStatus.textContent = "";
+    updateManual();
     clearResults();
     list.replaceChildren();
     list.disabled = read.disabled = readSets.disabled = true;
@@ -122,6 +261,9 @@
         return;
       }
       currentView = reply.view;
+      manualCapability = reply.manual_priority;
+      if (manualCapability === "restart_required") fenceManual();
+      updateManual();
       list.append(new Option("请选择应用窗口", ""));
       for (const item of reply.choices) {
         if (!Number.isSafeInteger(item?.index) || item.index < 0 || typeof item.name !== "string" ||
@@ -145,8 +287,11 @@
 
   list.addEventListener("change", () => {
     generation++;
+    readPending = false;
     clearResults();
+    changeSelection();
     updateReadButtons();
+    updateManual();
     status.textContent = list.value === "" ? "请选择应用窗口。" : "已选择窗口，请点击要读取的项目。";
   });
 
@@ -178,6 +323,8 @@
     const view = currentView, selection = list.value;
     const current = () => local() && generation === request && view === currentView && selection === list.value;
     status.textContent = loading;
+    readPending = true;
+    updateManual();
     beginResult(target);
     read.disabled = readSets.disabled = true;
     function show(outcome) {
@@ -191,7 +338,11 @@
     } catch {
       if (current()) show(null);
     } finally {
-      if (current()) updateReadButtons();
+      if (current()) {
+        readPending = false;
+        updateReadButtons();
+        updateManual();
+      }
     }
   }
   read.addEventListener("click", () => readSelected("read_app_priority", priorityResult, "正在读取优先级…",
@@ -203,7 +354,7 @@
 
   reload.addEventListener("click", refresh);
   function open(fromMenu) {
-    if (document.documentElement.dataset.mode !== "pro" || window.desktopVisible === false || panel.open) return;
+    if (!locallyVisible() || panel.open) return;
     if (fromMenu ? !menu.open : document.querySelector("dialog[open]")) return;
     returnFocus = fromMenu ? el("more-tools") : processButton;
     if (fromMenu) menu.close();
@@ -216,11 +367,12 @@
   panel.addEventListener("close", () => {
     if (panel.open) return;
     reset();
-    if (document.documentElement.dataset.mode === "pro" && returnFocus?.getClientRects().length) returnFocus.focus();
+    if (locallyVisible() && returnFocus?.getClientRects().length) returnFocus.focus();
   });
   function closeIfUnavailable() {
     if (panel.open && !local()) { panel.close(); reset(); }
   }
+  document.addEventListener("visibilitychange", closeIfUnavailable);
   window.addEventListener("ppm-desktop-visibility", closeIfUnavailable);
   new MutationObserver(closeIfUnavailable).observe(document.documentElement,
     {attributes: true, attributeFilter: ["data-mode"]});

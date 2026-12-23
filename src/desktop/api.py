@@ -316,6 +316,18 @@ class PlanApi:
         result = self._priority_inspector.observe_cpu_sets(view, index, scope=epoch, allowed=allowed)
         return result if allowed() else {"status": "unavailable"}
 
+    def lower_app_priority_locally(self, view, index):
+        epoch, allowed = self._priority_view_gate()
+        return self._priority_inspector.change_manual(view, index, restore=False, scope=epoch, allowed=allowed)
+
+    def restore_app_priority_locally(self, view, index):
+        epoch, allowed = self._priority_view_gate()
+        return self._priority_inspector.change_manual(view, index, restore=True, scope=epoch, allowed=allowed)
+
+    def leave_app_priority_adjustment(self, view, index):
+        epoch, _ = self._priority_view_gate()
+        return self._priority_inspector.abandon_manual(view, index, scope=epoch)
+
     def review_plan_locally(self, plan_id):
         from core.read_queries import ReadOnlyQueries
 

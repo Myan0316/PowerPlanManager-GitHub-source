@@ -156,7 +156,8 @@ function fixture() {
         restore_basis:draft.Restore,cooldown_seconds:draft.CooldownSeconds,
         states:[{matched_names:matched}],simulated_enable:!draft.Enabled};
     },
-    list_auto_rule_drafts:async()=>({interval_seconds:4,rules:copy(test.ruleDrafts),revision:revision()}),
+    list_auto_rule_drafts:async()=>({interval_seconds:4,rules:copy(test.ruleDrafts),revision:revision(),
+      ...(test.conditionCapability === undefined ? {} : {condition_preview_available:test.conditionCapability})}),
     save_auto_rule_draft:async(name,draft)=>{
       test.ruleDrafts.push({id:key(201+test.ruleDrafts.length),order:1+test.ruleDrafts.length,
         name,target:draft.TargetPlan,enabled:false,
@@ -187,8 +188,8 @@ function fixture() {
         plan_names:Object.fromEntries(test.plans.map(p=>[p.id,p.name])),
         states:test.ruleDrafts.map(row=>({id:row.id,name:row.name,order:row.order,state:"matched",matched_names:["game.exe"]}))};
     },
-    preview_saved_auto_rule_sequence:async(steps,expected)=>{
-      test.sequenceCalls.push([copy(steps),expected]);
+    preview_saved_auto_rule_sequence:async(steps,expected,conditions)=>{
+      test.sequenceCalls.push([copy(steps),expected,...(conditions===undefined?[]:[copy(conditions)])]);
       const scope={hypothetical:true,read_only:true};
       if(expected!==revision())return {...scope,status:"blocked",reason:"drafts_changed",steps:[]};
       if(test.sequenceBlocked)return {...scope,status:"blocked",reason:test.sequenceBlocked,steps:[]};
@@ -1441,6 +1442,7 @@ function geometry(scale) {
     const builder = dialog.getByRole("region",{name:"启动与退出顺序预演"});
     const start = builder.getByRole("button",{name:"开始顺序预演",exact:true});
     await start.waitFor();
+    assert.equal(await builder.getByText("加入前台与供电条件（仅预演）",{exact:true}).count(),0);
     assert.equal(await builder.getByLabel("private.exe",{exact:true}).count(),1);
     assert.doesNotMatch(await builder.textContent(),/分类|机密|C:\\/);
     assert.equal(await builder.getByRole("spinbutton").count(),0);
@@ -1565,6 +1567,170 @@ function geometry(scale) {
     await timeLine.waitFor();
     assert.match(await results.nth(2).textContent(),/工作室.*日常办公.*冷却结束，本步模拟恢复/);
     await builder.getByRole("button",{name:"关闭顺序预演"}).click();
+    const ruleIDs = await seq.evaluate(() => {
+      fixture.conditionCapability=true;
+      const view=fixture.sequenceReply;
+      const [game,render]=fixture.ruleDrafts;
+      const [a,,c] = fixture.plans.map(p=>p.id);
+      const [first,cooling] = view.steps;
+      const finding=(rule,app_match,power,app_state,power_state)=>({
+        rule_id:rule.id,app_match,power,app_state,power_state,
+        state:app_state==="not_matched"||power_state==="not_met"?"not_matched":
+          app_state==="unverified"||power_state==="unverified"?"unverified":"matched"
+      });
+      const row=(at, status, reason, before, after, app, power, renderPower, fields={})=>({
+        ...cooling,at_seconds:at,status,reason,explanation:reason,active_before:before,active_after:after,
+        restore_rule:game.id,condition_findings:[finding(game,"foreground","ac",app,power),
+          finding(render,"running","battery","not_matched",renderPower)],...fields
+      });
+      view.steps=[
+        row(0,"switch","first_winner",a,c,"matched","met","not_met",{winner:game.id}),
+        row(5,"cooldown","conditions_not_met",c,c,"not_matched","met","not_met"),
+        row(10,"blocked","higher_priority_unverified",c,c,"matched","unverified","unverified",{unverified_rule:game.id}),
+        row(15,"cooldown","conditions_not_met",c,c,"matched","not_met","met"),
+        row(20,"held","manual_override",c,a,"not_matched","not_met","met",{manual_plan:a}),
+        row(25,"held","manual_override",a,a,"matched","met","not_met"),
+        row(30,"cooldown","all_apps_exited",a,a,"not_matched","met","not_met"),
+        row(35,"cooldown","all_apps_exited",a,a,"not_matched","met","not_met"),
+        row(40,"released","manual_override",a,a,"not_matched","unverified","not_met"),
+      ];
+      return [game.id,render.id];
+    });
+    await entry.click();
+    await start.waitFor();
+    await builder.getByText("加入前台与供电条件（仅预演）",{exact:true}).focus();
+    await seq.keyboard.press("Enter");
+    await builder.getByLabel("应用条件").selectOption("foreground");
+    await builder.getByLabel("供电条件").selectOption("ac");
+    await builder.getByLabel("要设条件的草稿").selectOption(ruleIDs[1]);
+    await builder.getByLabel("供电条件").selectOption("battery");
+    const foreground = builder.getByLabel("模拟前台窗口");
+    const supply = builder.getByLabel("模拟供电",{exact:true});
+    await pick("game.exe").check();
+    assert.deepEqual(await foreground.locator("option").allTextContents(),["前台无法核对","其他窗口","game.exe"]);
+    await foreground.selectOption("game.exe");
+    await supply.selectOption("ac");
+    await append.click();
+    await foreground.focus();
+    await seq.keyboard.press("ArrowUp");
+    assert.equal(await foreground.inputValue(),"@other");
+    await append.click();
+    await foreground.selectOption("game.exe");
+    await supply.selectOption("");
+    await append.click();
+    await supply.selectOption("battery");
+    await append.click();
+    await foreground.selectOption("@other");
+    await manual.selectOption(IDs.a);
+    await append.click();
+    await foreground.selectOption("game.exe");
+    await supply.selectOption("ac_no_battery");
+    await append.click();
+    await pick("game.exe").uncheck();
+    assert.equal(await foreground.inputValue(),"");
+    assert.equal(await foreground.locator("option",{hasText:"game.exe"}).count(),0);
+    await append.click();
+    await append.click();
+    await supply.selectOption("no_battery");
+    await start.click();
+    await timeLine.waitFor();
+    assert.equal(await results.count(),9);
+    assert.match(await results.nth(1).textContent(),/条件不再满足.*前台：不满足.*接通电源：满足/);
+    assert.doesNotMatch(await results.nth(1).textContent(),/应用已退出/);
+    assert.match(await results.nth(2).textContent(),/优先规则的匹配无法核对.*接通电源：待核对/);
+    assert.match(await results.nth(3).textContent(),/条件不再满足.*使用电池：满足/);
+    for(const i of [4,5]) {
+      assert.match(await results.nth(i).textContent(),/由手动选择接管.*本步不据此恢复/);
+      assert.doesNotMatch(await results.nth(i).textContent(),/本步模拟恢复|本轮结束/);
+    }
+    assert.match(await results.nth(6).textContent(),/匹配应用已退出/);
+    assert.match(await results.nth(8).textContent(),/保留手动选择.*接通电源：待核对.*使用电池：不满足/);
+    const [conditionSteps,conditionRev,configured] = (await testState()).calls.at(-1);
+    assert.equal(conditionRev,"5".padStart(64,"0"));
+    assert.deepEqual(configured,[{rule_id:ruleIDs[0],app_match:"foreground",power:"ac"},
+      {rule_id:ruleIDs[1],app_match:"running",power:"battery"}]);
+    assert.deepEqual(conditionSteps[0],{at_seconds:0,running:["game.exe"],
+      foreground:{status:"app",name:"game.exe"},power:{source:"ac",battery_present:null}});
+    assert.deepEqual(conditionSteps[4],{at_seconds:20,running:["game.exe"],manual_plan:IDs.a,
+      foreground:{status:"other"},power:{source:"battery",battery_present:true}});
+    assert.equal(conditionSteps[6].foreground,null);
+    assert.deepEqual(conditionSteps[8].power,{source:null,battery_present:false});
+    assert.deepEqual(await seq.evaluate(inspectFrame),[]);
+    await results.nth(1).locator("strong").scrollIntoViewIfNeeded();
+    await seq.screenshot({path:path.join(out,"rule-sequence-conditions-MOCK.png")});
+    const consistent = await seq.evaluate(()=>structuredClone(fixture.sequenceReply.steps[0]));
+    for (const changed of [{winner:ruleIDs[1]}, {waiting:[ruleIDs[1]]}, {unverified_rule:ruleIDs[0]}]) {
+      await seq.evaluate(row=>{fixture.sequenceReply.steps[0]=row;},{...consistent,...changed});
+      await start.click();
+      await builder.getByText(/没有展示这一轮计划变化/).waitFor();
+      assert.equal(await timeLine.count(),0);
+    }
+    await seq.evaluate(row=>{fixture.sequenceReply.steps[0]=row;},consistent);
+    await start.click();
+    await timeLine.waitFor();
+    assert.match(await results.first().textContent(),/本轮首次采用.*游戏优先.*满足条件/);
+    await seq.evaluate(()=>{fixture.sequenceReply.steps[0].condition_findings=[];});
+    await start.click();
+    await builder.getByText(/没有展示这一轮计划变化/).waitFor();
+    assert.equal(await timeLine.count(),0);
+    await seq.evaluate(()=>{
+      fixture.sequenceReply.steps[0].condition_findings=fixture.sequenceReply.steps[1].condition_findings;
+      fixture.sequenceDelay=true;
+    });
+    await start.click();
+    await seq.waitForFunction(()=>typeof fixture.releaseSequence==="function");
+    await supply.selectOption("ac");
+    await seq.evaluate(()=>{fixture.releaseSequence();delete fixture.releaseSequence;fixture.sequenceDelay=false;});
+    assert.equal(await timeLine.count(),0);
+    await builder.getByRole("button",{name:"关闭顺序预演"}).click();
+    await seq.evaluate(()=>{fixture.conditionCapability="true";});
+    await entry.click();
+    await start.waitFor();
+    assert.equal(await builder.getByText("加入前台与供电条件（仅预演）",{exact:true}).count(),0);
+    await builder.getByRole("button",{name:"关闭顺序预演"}).click();
+    // A shared, newer draft-list observation outranks an opening read still
+    // in flight, even when neither result changes the draft revision.
+    for (const newCapability of [undefined, true]) {
+      await seq.evaluate(newCapability=>{
+        const original = api.list_auto_rule_drafts;
+        fixture.conditionCapability = newCapability === true ? undefined : true;
+        api.list_auto_rule_drafts = async () => {
+          api.list_auto_rule_drafts = original;
+          const oldBook = await original();
+          fixture.conditionCapability = newCapability;
+          return new Promise(resolve=>{fixture.releaseDraftBook=()=>resolve(oldBook);});
+        };
+      }, newCapability);
+      await entry.focus();
+      await seq.keyboard.press("Enter");
+      await seq.waitForFunction(()=>typeof fixture.releaseDraftBook==="function");
+      assert.equal(await start.count(),0);
+      const reloadDrafts = dialog.getByRole("button",{name:"查看已存草稿",exact:true});
+      await reloadDrafts.focus();
+      await seq.keyboard.press("Enter");
+      await start.waitFor();
+      await seq.evaluate(()=>{fixture.releaseDraftBook();delete fixture.releaseDraftBook;});
+      const conditionEntry = builder.getByText("加入前台与供电条件（仅预演）",{exact:true});
+      assert.equal(await conditionEntry.count(), newCapability ? 1 : 0);
+      if (newCapability) {
+        await conditionEntry.focus();
+        await seq.keyboard.press("Enter");
+        await builder.getByLabel("应用条件").selectOption("foreground");
+        await pick("game.exe").check();
+        await builder.getByLabel("模拟前台窗口").selectOption("game.exe");
+      }
+      const n = (await testState()).calls.length;
+      await start.focus();
+      await seq.keyboard.press("Enter");
+      await seq.waitForFunction(n=>fixture.sequenceCalls.length > n,n);
+      const last = (await testState()).calls.at(-1);
+      assert.equal(last.length,newCapability ? 3 : 2);
+      assert.equal(last[1],"5".padStart(64,"0"));
+      if (newCapability) {
+        assert.deepEqual(last[2],[{rule_id:ruleIDs[0],app_match:"foreground",power:"any"}]);
+      }
+      await builder.getByRole("button",{name:"关闭顺序预演"}).click();
+    }
     await seq.locator("#settings-close").click();
     await seq.evaluate(()=>{delete api.preview_saved_auto_rule_sequence;});
     await openRule();
@@ -1572,9 +1738,9 @@ function geometry(scale) {
     assert.equal(await entry.count(),0);
     assert.equal(await dialog.getByRole("button",{name:"假设启用全部草稿并预演"}).isVisible(),true);
     const {calls,...after}=await testState();
-    assert.equal(calls.length,6);
+    assert.equal(calls.length,15);
     assert.deepEqual(after,{writes:before.writes,scans:before.scans,enabled:before.enabled,drafts:before.drafts,plan:before.plan});
-    report.checks.push("read-only rule sequence runs from the existing draft editor: wait, same winner, handoff, blocked, uncertainty, takeover, editing, cancel and legacy bridge");
+    report.checks.push("read-only rule sequence handles conditional foreground/supply, true exits and persistent takeover, rejects incomplete evidence, and retains two-argument legacy compatibility");
     await seq.close();
 
     // The shipped bridge can truthfully be present without an admitted runtime.

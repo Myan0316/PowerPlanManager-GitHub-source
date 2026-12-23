@@ -52,7 +52,15 @@ function appendRuleSequence(library, bridge, currentPlans) {
   open.setAttribute("aria-expanded", "false");
   library.append(open, region);
   let epoch = 0, draftRev, busy = false, locked = false;
+  const otherWindow = "@other";
+  const supplies = new Map([
+    ["ac", ["接通电源", {source:"ac", battery_present:null}]],
+    ["ac_no_battery", ["接通电源（无电池）", {source:"ac", battery_present:false}]],
+    ["battery", ["使用电池", {source:"battery", battery_present:true}]],
+    ["no_battery", ["设备无电池，供电来源未核对", {source:null, battery_present:false}]],
+  ]);
   let rules = new Map(), candidates = [], steps, index;
+  let conditional = false, conditions, pickedRule, conditionsOpen = false;
   let stepPicker, add, remove, run;
 
   const current = serial => serial === epoch && region.isConnected && !region.hidden && library.open &&
@@ -76,19 +84,20 @@ function appendRuleSequence(library, bridge, currentPlans) {
     dismiss();
   };
 
-  function stale() {
+  function stale(message = messages.get("drafts_changed")) {
     ++epoch;
     busy = false;
     locked = true;
     form.hidden = true;
     result.replaceChildren();
-    notice.textContent = messages.get("drafts_changed");
+    notice.textContent = message;
     heading.focus();
   }
 
   async function begin() {
     if (!region.hidden) { dismiss(); return; }
     region.hidden = false;
+    form.hidden = true;
     open.setAttribute("aria-expanded", "true");
     heading.focus();
     notice.textContent = "正在读取已存草稿…";
@@ -96,12 +105,21 @@ function appendRuleSequence(library, bridge, currentPlans) {
     let book;
     try { book = await bridge.list_auto_rule_drafts(); }
     catch { if (current(serial)) notice.textContent = messages.get("drafts_unverified"); return; }
-    if (!current(serial)) return;
+    if (current(serial)) populateDrafts(book);
+  }
+
+  function populateDrafts(book) {
     if (!Array.isArray(book?.rules)) { notice.textContent = unknown; return; }
     if (!book.rules.length) { notice.textContent = messages.get("no_saved_drafts"); return; }
     if (!/^[0-9a-f]{64}$/.test(book.revision)) { notice.textContent = messages.get("drafts_unverified"); return; }
     draftRev = book.revision;
     rules = new Map(book.rules.map(rule => [rule.id, rule]));
+    // The existing two-argument sequence method predates these conditions.
+    // Only a positive flag on the already-read draft snapshot opts in.
+    conditional = book.condition_preview_available === true;
+    conditions = new Map();
+    pickedRule = book.rules[0].id;
+    conditionsOpen = false;
     // A path-based draft can contribute its EXE name, never its path. The
     // simulator still treats that match as unverified without path evidence.
     const names = new Set();
@@ -112,7 +130,7 @@ function appendRuleSequence(library, bridge, currentPlans) {
       if (/^[\p{L}\p{N}_ .()\[\]+&-]{1,100}\.exe$/iu.test(name)) names.add(name.toLowerCase());
     }
     candidates = [...names];
-    steps = [{time: "0", running: new Set(), manual: ""}];
+    steps = [{time: "0", running: new Set(), manual: "", foreground: "", supply: ""}];
     index = 0;
     form.hidden = false;
     draw();
@@ -140,7 +158,7 @@ function appendRuleSequence(library, bridge, currentPlans) {
       if (add.disabled) return;
       const previous = steps.at(-1);
       steps.push({time: String(Math.min(maxSeconds, Number(previous.time) + 5)),
-        running: new Set(previous.running), manual: ""});
+        running: new Set(previous.running), manual: "", foreground: previous.foreground, supply: previous.supply});
       index = steps.length - 1;
       changed();
       draw();
@@ -159,6 +177,9 @@ function appendRuleSequence(library, bridge, currentPlans) {
     const edit = element("fieldset");
     const step = steps[index];
     edit.append(element("legend", "第 " + (index + 1) + " 步"));
+    let refreshSituation = () => {};
+    const fields = conditional ? element("div", "", "rule-sequence-situation") : null;
+    if (conditional) drawConditions(form, () => refreshSituation());
     if (index === 0) edit.append(element("p", "从 0 秒开始。"));
     else {
       const time = field(edit, "时间（整数秒）", element("input"));
@@ -186,8 +207,12 @@ function appendRuleSequence(library, bridge, currentPlans) {
             return;
           }
           if (pick.checked) step.running.add(name);
-          else step.running.delete(name);
+          else {
+            step.running.delete(name);
+            if (step.foreground === name) step.foreground = "";
+          }
           count();
+          refreshSituation();
           changed();
         };
         return pick.parentElement;
@@ -202,6 +227,25 @@ function appendRuleSequence(library, bridge, currentPlans) {
     edit.append(picked, list, pager);
     count();
     drawApps("");
+    if (fields) {
+      const foreground = selector(fields, "模拟前台窗口", [["", "前台无法核对"], [otherWindow, "其他窗口"]], step.foreground);
+      const power = selector(fields, "模拟供电", [["", "供电无法核对"],
+        ...[...supplies].map(([key, [label]]) => [key, label])], step.supply);
+      foreground.setAttribute("aria-label", "模拟前台窗口");
+      power.setAttribute("aria-label", "模拟供电");
+      foreground.onchange = () => { step.foreground = foreground.value; changed(); };
+      power.onchange = () => { step.supply = power.value; changed(); };
+      refreshSituation = () => {
+        const values = [...conditions.values()];
+        foreground.parentElement.hidden = !values.some(row => row.app_match === "foreground");
+        power.parentElement.hidden = !values.some(row => row.power !== "any");
+        foreground.replaceChildren(option("", "前台无法核对"), option(otherWindow, "其他窗口"),
+          ...[...step.running].map(name => option(name, name)));
+        foreground.value = step.foreground;
+      };
+      edit.append(fields);
+      refreshSituation();
+    }
     const planChoices = currentPlans().filter(([id]) => guid(id)).map(([id, name], i) =>
       [id, safeLabel(name, "电源计划 " + (i + 1))]);
     if (step.manual && !planChoices.some(([id]) => id === step.manual)) {
@@ -217,6 +261,38 @@ function appendRuleSequence(library, bridge, currentPlans) {
     submitState();
   }
 
+  function drawConditions(parent, updateSteps) {
+    const choices = element("details");
+    const caption = element("summary");
+    choices.append(caption, element("p", "只为这次预演临时设置条件。应用和供电条件都满足才匹配；不会读取实际前台或供电，也不会改写草稿。"));
+    const rule = selector(choices, "要设条件的草稿", [...rules.values()].sort((a,b) => a.order - b.order)
+      .map(item => [item.id, ruleLabel(item.id)]), pickedRule);
+    const app = selector(choices, "应用条件", [["running", "应用在运行"], ["foreground", "应用在前台"]]);
+    const power = selector(choices, "供电条件", [["any", "不限供电"], ["ac", "接通电源才匹配"], ["battery", "使用电池才匹配"]]);
+    function title() {
+      caption.textContent = "加入前台与供电条件（仅预演）" + (conditions.size ? " · 已设 " + conditions.size + " 条" : "");
+    }
+    function drawRule() {
+      const value = conditions.get(pickedRule);
+      app.value = value?.app_match || "running";
+      power.value = value?.power || "any";
+      title();
+    }
+    function apply() {
+      if (app.value === "running" && power.value === "any") conditions.delete(pickedRule);
+      else conditions.set(pickedRule, {rule_id: pickedRule, app_match: app.value, power: power.value});
+      title();
+      updateSteps();
+      changed();
+    }
+    choices.open = conditionsOpen;
+    choices.ontoggle = () => { conditionsOpen = choices.open; };
+    rule.onchange = () => { pickedRule = rule.value; drawRule(); };
+    app.onchange = power.onchange = apply;
+    drawRule();
+    parent.append(choices);
+  }
+
   function changed() {
     ++epoch;
     busy = false;
@@ -228,7 +304,7 @@ function appendRuleSequence(library, bridge, currentPlans) {
     const match = rules.get(id);
     return match ? "优先级 " + match.order + " · " + safeLabel(match.name, "规则名称不可用") : null;
   };
-  function drawResult(view, request) {
+  function drawResult(view, request, conditionsSent) {
     if (view?.hypothetical !== true || view.read_only !== true) { notice.textContent = unknown; return; }
     if (view.status === "blocked") {
       if (view.reason === "drafts_changed") { stale(); return; }
@@ -238,6 +314,32 @@ function appendRuleSequence(library, bridge, currentPlans) {
     if (view.status !== "preview_ready" || !Array.isArray(view.steps) || view.steps.length !== request.length ||
         !view.steps.every((row, i) => row?.at_seconds === request[i].at_seconds &&
           row.manual_plan === (request[i].manual_plan ?? null))) { notice.textContent = unknown; return; }
+    const findingsMatch = row => {
+      const got = row.condition_findings;
+      if (!Array.isArray(got) || got.length !== conditionsSent.length) return false;
+      const byRule = new Map(got.map(f => [f?.rule_id, f]));
+      if (!conditionsSent.every(rule => {
+        const f = byRule.get(rule.rule_id);
+        if (!f) return false;
+        if (f.app_match !== rule.app_match || f.power !== rule.power ||
+            !["matched", "not_matched", "unverified"].includes(f.app_state) ||
+            !(rule.power === "any" ? f.power_state === "not_required" :
+              ["met", "not_met", "unverified"].includes(f.power_state))) return false;
+        const state = f.app_state === "not_matched" || f.power_state === "not_met" ? "not_matched" :
+          f.app_state === "unverified" || f.power_state === "unverified" ? "unverified" : "matched";
+        return f.state === state;
+      })) return false;
+      // Historical winners and restore rules can be inactive now. Only
+      // labels about the current decision assert current condition evidence.
+      const hasState = (id, state) => !byRule.has(id) || byRule.get(id).state === state;
+      return ((row.status !== "switch" && row.status !== "keep") || hasState(row.winner, "matched")) &&
+        (!Array.isArray(row.waiting) || row.waiting.every(id => hasState(id, "matched"))) &&
+        hasState(row.unverified_rule, "unverified");
+    };
+    if (conditionsSent.length && !view.steps.every(findingsMatch)) {
+      notice.textContent = "未收到可核对的前台与供电条件结果，没有展示这一轮计划变化。";
+      return;
+    }
     const labels = Object.entries(view.plan_names || {}).filter(([id]) => guid(id));
     const planName = id => {
       const label = labels.find(([key]) => key === id)?.[1];
@@ -267,7 +369,8 @@ function appendRuleSequence(library, bridge, currentPlans) {
         addLine(row.reason === "manual_override" ? "本轮由手动选择接管，规则没有覆盖当前模拟计划。" :
           row.reason === "external_override" ? "本步观察到模拟计划被外部改动，规则没有覆盖。" : "本步保留模拟计划，原因待核对。");
       } else if (row.status === "cooldown") {
-        addLine("匹配应用已退出，仍在等待冷却。");
+        addLine(row.reason === "conditions_not_met" ? "条件不再满足，仍在等待冷却。"
+          : row.reason === "all_apps_exited" ? "匹配应用已退出，仍在等待冷却。" : "仍在等待冷却，原因待核对。");
       } else if (row.status === "switch" && row.reason === "restore") {
         addLine("冷却结束，本步模拟恢复。");
       } else if (row.status === "released") {
@@ -280,6 +383,14 @@ function appendRuleSequence(library, bridge, currentPlans) {
       const waiting = Array.isArray(row.waiting) ? [...new Set(row.waiting)]
         .filter(id => id !== row.winner && rules.has(id)).sort((a,b) => rules.get(a).order - rules.get(b).order) : [];
       if (waiting.length) addLine("本步已匹配但未采用：" + waiting.map(ruleLabel).join("、") + "。");
+      if (conditionsSent.length) for (const f of row.condition_findings) {
+        const app = {matched:"满足", not_matched:"不满足", unverified:"待核对"}[f.app_state];
+        const power = {met:"满足", not_met:"不满足", unverified:"待核对"}[f.power_state];
+        const state = {matched:"满足条件", not_matched:"不满足条件", unverified:"条件待核对"}[f.state];
+        addLine("「" + ruleLabel(f.rule_id) + "」" + state + "（" +
+          (f.app_match === "foreground" ? "前台" : "应用运行") + "：" + app +
+          (f.power === "any" ? "" : "；" + (f.power === "ac" ? "接通电源" : "使用电池") + "：" + power) + "）。");
+      }
       const restore = ruleLabel(row.restore_rule);
       if (restore && labels.some(([id]) => id === row.restore_target) && Number.isInteger(row.cooldown_seconds)) {
         const basis = row.restore_basis === "explicit" ? "首个规则指定的计划" :
@@ -302,15 +413,22 @@ function appendRuleSequence(library, bridge, currentPlans) {
   async function preview() {
     if (busy || locked || !draftRev || !submitState()) return;
     const serial = ++epoch, revision = draftRev;
+    const conditionsSent = conditional ? [...conditions.values()] : [];
+    const foregroundNeeded = conditionsSent.some(rule => rule.app_match === "foreground");
+    const supplyNeeded = conditionsSent.some(rule => rule.power !== "any");
     const request = steps.map(step => ({at_seconds: Number(step.time), running: [...step.running],
-      ...(step.manual ? {manual_plan: step.manual} : {})}));
+      ...(step.manual ? {manual_plan: step.manual} : {}),
+      ...(foregroundNeeded ? {foreground: step.foreground === otherWindow ? {status: "other"} :
+        step.running.has(step.foreground) ? {status: "app", name: step.foreground} : null} : {}),
+      ...(supplyNeeded ? {power: supplies.get(step.supply)?.[1] ?? null} : {})}));
     busy = true;
     submitState();
     result.replaceChildren();
     notice.textContent = "正在预演…";
     try {
-      const view = await bridge.preview_saved_auto_rule_sequence(request, revision);
-      if (current(serial) && revision === draftRev) drawResult(view, request);
+      const view = conditionsSent.length ? await bridge.preview_saved_auto_rule_sequence(request, revision, conditionsSent) :
+        await bridge.preview_saved_auto_rule_sequence(request, revision);
+      if (current(serial) && revision === draftRev) drawResult(view, request, conditionsSent);
     } catch { if (current(serial)) notice.textContent = unknown; }
     finally {
       if (current(serial)) {
@@ -323,7 +441,19 @@ function appendRuleSequence(library, bridge, currentPlans) {
   return {
     beforeDraftEdit() { if (!region.hidden) dismiss(false); },
     observeDrafts(book) {
-      if (!region.hidden && draftRev && draftRev !== book?.revision) stale();
+      if (region.hidden || locked || !current(epoch)) return;
+      if (!draftRev) {
+        // A newer draft-list observation may finish while the initial read
+        // is still pending. Supersede that read even at the same revision:
+        // verification of the write state can change without draft edits.
+        ++epoch;
+        populateDrafts(book);
+        return;
+      }
+      if (draftRev !== book?.revision) stale();
+      else if (conditional && book?.condition_preview_available !== true) {
+        stale("当前无法核对条件预演能力，请关闭预演并重新打开。");
+      }
     },
   };
 }
