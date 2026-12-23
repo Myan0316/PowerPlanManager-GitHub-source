@@ -27,7 +27,7 @@ function fixture() {
     preferences: {Mode: "Light", Accent: "Ocean", Workspace: "normal"},
     settings: {CloseAction: "exit", AutoSwitch: {Enabled: false, Processes: [], TargetPlan: null,
       Restore: "previous", RestorePlan: null, CooldownSeconds: 8, IntervalSeconds: 4}},
-    copies: {}, writes: [], scans: [], samples: 0, pauses: 0, controls: [], reads: [],
+    copies: {}, writes: [], scans: [], samples: 0, pauses: 0, controls: [], reads: [], homeReads: 0,
     active: 1, overview: "ready", history: [], mark: false, previewDelay: 0,
     rules: [], ruleDrafts: [], draftSimulations: [], configReviews: [], stagedRuleRequests: [], stagedRules: false, stagedCandidate: [], stagedInspections: [], readinessChecks: [], recoveryChecks: [], archiveRequests: [], archives: [], draftMoves: [], draftRevision: 0, snapshots: Array.from({length: 26}, (_, i) => ({
       Name: ["关闭显示器时间", "睡眠时间", "最大处理器状态"][i] || "设置选项 " + (i + 1),
@@ -130,14 +130,17 @@ function fixture() {
       test.writes.push(["activate", id]);
       return activate(id);
     },
-    home_status: async () => ({
-      settings: copy(test.settings), status: {enabled: test.settings.AutoSwitch.Enabled, round: 8,
-        target: test.settings.AutoSwitch.TargetPlan, ...test.runtime},
-      summary: test.runtime?.paused ? "已暂停" : test.runtime?.engaged ? "game.exe 等 2 个应用 · 已自动切换" :
-        test.settings.AutoSwitch.Enabled ? "正在等待 game.exe" : "自动切换已关闭",
-      previous: test.previous, copies: copy(test.copies), unknown: test.unknown, history: test.history,
-      ...(test.powerStatus !== undefined ? {powerStatus:copy(test.powerStatus)} : {})
-    }),
+    home_status: async () => {
+      ++test.homeReads;
+      return {
+        settings: copy(test.settings), status: {enabled: test.settings.AutoSwitch.Enabled, round: 8,
+          target: test.settings.AutoSwitch.TargetPlan, ...test.runtime},
+        summary: test.runtime?.paused ? "已暂停" : test.runtime?.engaged ? "game.exe 等 2 个应用 · 已自动切换" :
+          test.settings.AutoSwitch.Enabled ? "正在等待 game.exe" : "自动切换已关闭",
+        previous: test.previous, copies: copy(test.copies), unknown: test.unknown, history: test.history,
+        ...(test.powerStatus !== undefined ? {powerStatus:copy(test.powerStatus)} : {})
+      };
+    },
     behavior: async () => ({settings: copy(test.settings), apps: [
       {name:"game.exe", title:"游戏"}, {name:"GAME.EXE", title:"另一个窗口"}
     ]}),
@@ -430,6 +433,14 @@ function geometry(scale) {
     await smoke.waitForFunction(() => fixture.smokeReads === 2 &&
         document.querySelector("#plans").dataset.status === "ready" && !busy);
     assert.equal(await smoke.locator("#active-plan").textContent(), "日常办公");
+    await smoke.locator("#live-plan").focus();
+    await smoke.keyboard.press("Enter");
+    const smokeDetails = smoke.getByRole("dialog", {name:"当前计划与自动切换"});
+    await smokeDetails.getByText("自动切换状态待核对", {exact:true}).waitFor();
+    assert.equal(await smokeDetails.getByText("自动切换已关闭", {exact:true}).count(),0);
+    await smoke.keyboard.press("Escape");
+    await smoke.waitForFunction(() => !el("panel").open && document.activeElement === el("live-plan"));
+    assert.equal(await smoke.evaluate(() => fixture.smokeReads), 2);
     assert.deepEqual(await smoke.evaluate(() => fixture.writes), []);
     await smoke.close();
     report.checks.push("packaged hidden read-only bridge supports dashboard boot and a fresh refresh");
@@ -501,6 +512,23 @@ function geometry(scale) {
     const powerLabels = () => p.evaluate(() =>
       ["current-supply","overview-supply","task-live-supply"].map(id => el(id).textContent));
     assert.deepEqual(await powerLabels(), ["供电未读取","供电未读取","供电未读取"]);
+    const originalViewport = p.viewportSize();
+    const livePlan = p.locator("#live-plan");
+    const supplyDetail = p.getByRole("dialog", {name:"当前计划与自动切换"}).locator("#detail-supply");
+    const homeReadsBeforeOpening = await read("homeReads");
+    for (const [width, height] of [[720,500],[719,500],[364,361]]) {
+      await p.setViewportSize({width,height});
+      assert.equal(await p.locator("#current-supply").isVisible(), width > 719);
+      await livePlan.focus();
+      await p.keyboard.press("Enter");
+      await supplyDetail.waitFor({state:"visible"});
+      assert.equal(await supplyDetail.textContent(), "供电未读取");
+      await checkFrame("supply details at " + width);
+      if (width === 364) break;
+      await p.keyboard.press("Escape");
+      await p.waitForFunction(() => !el("panel").open && document.activeElement === el("live-plan"));
+    }
+    assert.equal(await read("homeReads"),homeReadsBeforeOpening);
     for (const [supply, expected] of [
       [{source:"ac",battery_present:false}, "接通电源"],
       [{source:"ac",battery_present:null}, "接通电源"],
@@ -511,8 +539,11 @@ function geometry(scale) {
       await p.evaluate(async powerStatus => {fixture.powerStatus=powerStatus; await workspace.sync();}, supply);
       assert.deepEqual(await powerLabels(), Array(3).fill(expected));
       assert.equal(await p.locator("#current").getAttribute("data-verified"),"true");
-      if (supply.source === "ac" && supply.battery_present === false)
-        assert.match(await p.locator("#current-supply").getAttribute("title"),/未检测到电池/);
+      const noBattery = supply.source === "ac" && supply.battery_present === false;
+      const line = expected === "供电无法确认" ? expected :
+        "供电（最近一次刷新）：" + expected + (noBattery ? "；未检测到电池。" : "。");
+      assert.equal(await supplyDetail.textContent(),line);
+      if (noBattery) assert.match(await p.locator("#current-supply").getAttribute("title"),/未检测到电池/);
     }
     await p.evaluate(async () => {
       const original = api.home_status;
@@ -528,11 +559,55 @@ function geometry(scale) {
       await old;
     });
     assert.deepEqual(await powerLabels(), ["使用电池","使用电池","使用电池"]);
+    assert.equal(await supplyDetail.textContent(),"供电（最近一次刷新）：使用电池。");
     await p.evaluate(async () => {delete fixture.powerStatus; await workspace.sync();});
     assert.deepEqual(await powerLabels(), ["供电未读取","供电未读取","供电未读取"]);
+    assert.equal(await supplyDetail.textContent(),"供电未读取");
+    const homeReadsBeforeClosing = await read("homeReads");
+    await p.keyboard.press("Escape");
+    await p.waitForFunction(() => !el("panel").open && document.activeElement === el("live-plan"));
+    assert.equal(await read("homeReads"),homeReadsBeforeClosing);
+    await p.setViewportSize(originalViewport);
+    const checkDetailRule = async expected => {
+      const reads = await read("homeReads");
+      await livePlan.focus();
+      await p.keyboard.press("Enter");
+      const details = p.getByRole("dialog", {name:"当前计划与自动切换"});
+      await details.getByText(expected, {exact:true}).waitFor();
+      if (expected !== "自动切换已关闭")
+        assert.equal(await details.getByText("自动切换已关闭", {exact:true}).count(),0);
+      await p.keyboard.press("Escape");
+      await p.waitForFunction(() => !el("panel").open && document.activeElement === el("live-plan"));
+      assert.equal(await read("homeReads"),reads);
+    };
+    await checkDetailRule("自动切换已关闭");
+    for (const mode of ["missing","blank"]) {
+      await p.evaluate(async mode => {
+        const original = api.home_status;
+        api.home_status = async () => {
+          const snapshot = await original();
+          if (mode === "missing") delete snapshot.summary;
+          else snapshot.summary = "   ";
+          return snapshot;
+        };
+        try { await workspace.sync(); }
+        finally { api.home_status = original; }
+      },mode);
+      await checkDetailRule("自动切换状态待核对");
+    }
+    await p.evaluate(async () => {
+      fixture.settings.AutoSwitch.Enabled = true;
+      await workspace.sync();
+    });
+    await checkDetailRule("正在等待 game.exe");
+    await p.evaluate(async () => {
+      fixture.settings.AutoSwitch.Enabled = false;
+      await workspace.sync();
+    });
     assert.equal(await read("samples"),0);
     assert.deepEqual(await read("writes"),[]);
-    report.checks.push("home refresh projects AC, battery, no battery and unknown to all three views; held old reply cannot overwrite");
+    report.checks.push("plan details never label missing rule evidence as disabled; confirmed disabled and active summaries still display");
+    report.checks.push("home refresh projects supply to all three views and the existing keyboard details; narrow details are read-only and held old replies cannot overwrite");
     report.checks.push("cached active plan stays unverified in text, color and ARIA until home readback resolves");
     await shot("home-normal");
     await openAppearance();

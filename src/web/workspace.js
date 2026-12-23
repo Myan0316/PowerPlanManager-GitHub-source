@@ -216,13 +216,15 @@ window.workspace = (() => {
     const source = valid && status.source === "ac" ? "接通电源" :
       valid && status.source === "battery" && status.battery_present === true ? "使用电池" : null;
     const label = source || (status === undefined ? "供电未读取" : "供电无法确认");
-    const title = !source ? label : "最近一次刷新：" + source +
-      (status.battery_present === false ? "；未检测到电池。" : "。");
+    const reading = source && source + (status.battery_present === false ? "；未检测到电池。" : "。");
+    const title = reading ? "最近一次刷新：" + reading : label;
     for (const id of ["current-supply", "overview-supply", "task-live-supply"]) {
       const node = el(id);
       node.textContent = label;
       node.title = title;
     }
+    const detail = el("detail-supply");
+    if (detail) detail.textContent = reading ? "供电（最近一次刷新）：" + reading : label;
   }
 
   function renderStatus() {
@@ -603,8 +605,12 @@ window.workspace = (() => {
     const refresh = element("button", "刷新并核对");
     refresh.onclick = () => { el("panel").close(); refreshPlans(); };
     body.append(refresh);
+    const supply = element("p");
+    supply.id = "detail-supply";
+    const ruleSummary = typeof home.summary === "string" && home.summary.trim();
     body.append(element("h3", "当前启用 · " + (active()?.name || "尚未确认")), element("p", reason()),
-      element("p", home.summary || "自动切换已关闭"));
+      supply, element("p", ruleSummary || "自动切换状态待核对"));
+    renderPowerStatus();
     const evidence = (planStatus === "ready" && !home.unknown) ? home.explanation :
       {basis: "state_not_verified", restore: "unknown"};
     const basis = {
