@@ -811,7 +811,12 @@ const preferences = (() => {
         interval.value = config.IntervalSeconds;
         updateNames([...config.Processes]);
       }
+      function freezeMappedFields(frozen) {
+        for (const control of [toolbar, list, pager, grid, extra]) control.inert = frozen;
+        draftName.disabled = frozen;
+      }
       function finishImportedDraft() {
+        freezeMappedFields(false);
         const previous = importedDraft;
         importedDraft = undefined;
         enabled.disabled = false;
@@ -822,7 +827,8 @@ const preferences = (() => {
         applyEditorConfig(previous.config);
       }
       function pristineForImport() {
-        return !importedDraft && !dirty && draftName.value === "" && !slot.hasChildNodes() && !selectedNames.size;
+        return !importedDraft && !dirty && !pathDraftDirty && draftName.value === "" &&
+          !slot.hasChildNodes() && !selectedNames.size;
       }
       function eligibleEditorDraft(result) {
         const draft = result?.draft;
@@ -842,7 +848,7 @@ const preferences = (() => {
           Number.isInteger(draft.CooldownSeconds) && draft.CooldownSeconds >= 3 && draft.CooldownSeconds <= 120 &&
           [3, 4, 5].includes(draft.IntervalSeconds);
       }
-      function beginImportedDraft(result) {
+      function beginImportedDraft(result, mappedLabels = []) {
         importedDraft = {config:current(), selectedNames:new Set(selectedNames), saveId:result.save_id, mayCorrect:true};
         selectedNames.clear();
         enabled.disabled = true;
@@ -853,6 +859,11 @@ const preferences = (() => {
             finishImportedDraft();
             note("已放弃未保存的备份草稿，原规则编辑器已恢复。");
           }));
+        for (const label of mappedLabels) importLane.append(element("p", label));
+        if (mappedLabels.length) {
+          importLane.append(element("p", "仅按所核对的映射另存这条规则；原名称和条件保留。要重选，请放弃本次草稿，再重新预览备份。"));
+          freezeMappedFields(true);
+        }
         applyEditorConfig(result.draft);
       }
       function clearDraftResults() {
@@ -1008,6 +1019,7 @@ const preferences = (() => {
               draft_id_conflict:"发现原标识冲突，未另存。", draft_name_conflict:"已有同名草稿，未另存。",
               interval_conflict:"检查间隔不同，未另存或修改原有草稿。",
               inventory_unverified:"无法再次核对本机计划，未另存。", inventory_changed:"本机计划已变化，未另存。",
+              mapped_draft_changed:"草稿与已核对的替代计划或原规则不一致，未另存。",
               visible_local_window_required:"本机窗口状态已变化，未另存。",
               backup_changed:"所选备份已经变化，未另存。",
               review_stale:"此次备份核对已失效，未另存。",
@@ -1126,6 +1138,7 @@ const preferences = (() => {
             unsupported_backup_version: "此规则草稿备份的版本不受支持。",
             backup_changed: "备份在读取时发生变化，请重新选择。",
             backup_rule_not_loadable: "该规则不能原样载入单条编辑器。",
+            mapping_unverified: "无法核对所选的替代计划，请重新预览。",
             review_stale: "备份核对已失效，请重新选择。",
             review_expired: "备份核对已过期，请重新选择。",
             inventory_changed: "本机计划清单已变化，请重新预览。",
@@ -1162,6 +1175,35 @@ const preferences = (() => {
               output.append(element("p", "本版本不包含前台或供电条件，不会推测补齐。完整路径不会在此显示或检查。"));
               const rows = element("ol");
               rows.setAttribute("aria-label", "备份迁移结果");
+              const loadAvailable = typeof result.load_review_id === "string" &&
+                typeof api.save_loaded_rule_draft_from_backup === "function";
+              const localOptions = result.local_mapping_plans;
+              const usableOptions = result.inventory_verified === true && result.local_drafts_verified === true &&
+                Array.isArray(localOptions) && localOptions.length &&
+                new Set(localOptions.map(row => row?.id)).size === localOptions.length &&
+                localOptions.every(row => guid(row?.id) && plans.some(p => p.id === row.id && p.name === row.name));
+              async function loadOne(row, choices, labels) {
+                if (request !== previewEpoch || !visible()) return "核对已失效，请重新选择备份。";
+                if (!pristineForImport()) return "正在编辑或已有未保存内容，请先完成或放弃原编辑；原内容未改变。";
+                if (data.issue || planStatus !== "ready" || window.workspace.unknown()) return "本机设置或计划尚未核对，原编辑未改变。";
+                const stamp = ++previewEpoch;
+                output.replaceChildren();
+                let loaded;
+                try {
+                  loaded = choices ? await api.load_mapped_rule_draft_from_backup(result.load_review_id, row.order, choices) :
+                    await api.load_rule_draft_from_backup(result.load_review_id, row.order);
+                } catch { loaded = null; }
+                if (stamp !== previewEpoch || !visible()) return "";
+                if (!pristineForImport() || data.issue || planStatus !== "ready" || window.workspace.unknown()) return "原编辑或计划状态已变化，未载入。";
+                if (!eligibleEditorDraft(loaded) || choices && (
+                    loaded.draft.TargetPlan !== (choices.target || row.target_id) ||
+                    loaded.draft.RestorePlan !== (choices.restore_plan || row.restore_id || null) ||
+                    loaded.draft.Restore !== (row.restore_state === "previous" ? "previous" : "plan"))) {
+                  return (importReasons[loaded?.reason] || "无法核对该条备份草稿。") + " 原编辑未改变。";
+                }
+                beginImportedDraft(loaded, labels);
+                return "已载入一条停用草稿。要保存请点「另存为独立草稿」。";
+              }
               for (const row of result.rows) {
                 const item = element("li");
                 item.append(element("strong", `第 ${row.order} 位 · ${row.state === "can_review_as_new" ? "可核对" : "待核"}`),
@@ -1169,24 +1211,48 @@ const preferences = (() => {
                   element("p", `恢复计划：${reference[row.restore_state] || "待核"}${guid(row.restore_id)}`));
                 if (row.path_count) item.append(element("p", `${row.path_count} 个完整路径匹配待人工核对。`));
                 for (const code of row.issues || []) if (issueText[code]) item.append(element("p", issueText[code]));
-                if (row.editor_load_available === true && Number.isInteger(row.order) &&
-                    typeof result.load_review_id === "string" && typeof api.load_rule_draft_from_backup === "function" &&
-                    typeof api.save_loaded_rule_draft_from_backup === "function") {
-                  item.append(button(`载入第 ${row.order} 条为停用草稿`, () => work(async () => {
-                    if (request !== previewEpoch || !visible()) return "核对已失效，请重新选择备份。";
-                    if (!pristineForImport()) return "正在编辑或已有未保存内容，请先完成或放弃原编辑；原内容未改变。";
-                    if (data.issue || planStatus !== "ready" || window.workspace.unknown()) return "本机设置或计划尚未核对，原编辑未改变。";
-                    const stamp = ++previewEpoch;
-                    output.replaceChildren();
-                    let loaded;
-                    try { loaded = await api.load_rule_draft_from_backup(result.load_review_id, row.order); }
-                    catch { loaded = null; }
-                    if (stamp !== previewEpoch || !visible()) return "";
-                    if (!pristineForImport() || data.issue || planStatus !== "ready" || window.workspace.unknown()) return "原编辑或计划状态已变化，未载入。";
-                    if (!eligibleEditorDraft(loaded)) return (importReasons[loaded?.reason] || "无法原样载入该条备份草稿。") + " 原编辑未改变。";
-                    beginImportedDraft(loaded);
-                    return "已载入一条停用草稿。要保存请点「另存为独立草稿」。";
-                  })));
+                if (row.editor_load_available === true && Number.isInteger(row.order) && loadAvailable &&
+                    typeof api.load_rule_draft_from_backup === "function") {
+                  item.append(button("载入第 " + row.order + " 条为停用草稿", () => work(() => loadOne(row))));
+                } else if (row.editor_mapping_available === true && Number.isInteger(row.order) && loadAvailable &&
+                    row.path_count === 0 && usableOptions && typeof api.load_mapped_rule_draft_from_backup === "function") {
+                  const required = [
+                    ["target", "目标计划", row.target_state, row.target_id],
+                    ["restore_plan", "恢复计划", row.restore_state, row.restore_id],
+                  ].filter(([, , state]) => state === "missing");
+                  if (required.length && required.every(([, , , id]) => guid(id) && !localOptions.some(p => p.id === id)) &&
+                      ["missing", "verified"].includes(row.target_state) &&
+                      ["missing", "verified", "previous"].includes(row.restore_state)) {
+                    const panel = element("div", "", "fields");
+                    const choices = {};
+                    const replacements = required.map(([key, title, , original]) => {
+                      const select = selector(panel, "选择替代" + title,
+                        [["", "请选择本机计划"], ...localOptions.map(p => [p.id, p.name + guid(p.id)])], "");
+                      return {key, title, original, select};
+                    });
+                    const report = element("div");
+                    report.setAttribute("aria-live", "polite");
+                    const next = button("按映射载入第 " + row.order + " 条为停用草稿", () => {
+                      const labels = showMapping();
+                      if (labels.length === replacements.length) return work(() => loadOne(row, {...choices}, labels));
+                    });
+                    function showMapping() {
+                      const labels = [];
+                      for (const {key, title, original, select} of replacements) {
+                        const candidate = localOptions.find(p => p.id === select.value);
+                        if (candidate) {
+                          choices[key] = candidate.id;
+                          labels.push(title + "：" + original + " → " + candidate.name + guid(candidate.id));
+                        } else delete choices[key];
+                      }
+                      next.disabled = labels.length !== replacements.length;
+                      report.replaceChildren(...labels.map(label => element("p", label)));
+                      return labels;
+                    }
+                    panel.addEventListener("change", showMapping);
+                    showMapping();
+                    item.append(element("p", "原计划在本机不存在，可手动选择替代。不会自动匹配或启用。"), panel, report, next);
+                  }
                 }
                 rows.append(item);
               }

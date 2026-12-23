@@ -1024,6 +1024,14 @@ class PlanApi:
         return self._rule_backup.load_import(review_id, order, read_inventory=power_plans.list_plans,
                                             inventory_allowed=lambda: self._unknown_state is False)
 
+    def load_mapped_rule_draft_from_backup(self, review_id, order, choices):
+        """Load an explicitly mapped stopped copy; never edit any power plan."""
+        if type(choices) is not dict:
+            from desktop.rule_draft_backup_import import blocked
+            return blocked("mapping_unverified")
+        return self._rule_backup.load_import(review_id, order, choices=choices, read_inventory=power_plans.list_plans,
+                                            inventory_allowed=lambda: self._unknown_state is False)
+
     def save_loaded_rule_draft_from_backup(self, save_id, name, draft):
         """Explicitly append the isolated editor draft without changing existing rows."""
         return self._rule_backup.save_import(save_id, name, draft, read_inventory=power_plans.list_plans,

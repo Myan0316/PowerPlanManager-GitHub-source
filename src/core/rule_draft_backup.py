@@ -148,9 +148,12 @@ def preview_migration(backup, local_book, verified_plan_ids):
             "capacity_conflict": capacity_conflict, "rows": rows}
 
 
-def single_editor_draft(backup, order, verified_plan_ids):
-    """Project only a semantically exact, disabled copy into the legacy editor."""
+def single_editor_draft(backup, order, verified_plan_ids, *, reviewed_plan_replacements=None):
+    """Project an exact stopped copy, allowing only explicitly reviewed plan changes."""
     rule = next((rule for rule in backup.book.rules if rule.order == order), None)
+    if rule is not None and reviewed_plan_replacements is not None:
+        rule = replace(rule, target=reviewed_plan_replacements.get("target", rule.target),
+                       restore_plan=reviewed_plan_replacements.get("restore_plan", rule.restore_plan))
     if (rule is None or rule.enabled or not rule.matches or any(match.path is not None for match in rule.matches)
             or any(char in rule.name for char in "\\/:") or verified_plan_ids is None
             or rule.target not in verified_plan_ids

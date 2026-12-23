@@ -10,6 +10,7 @@ from core.rule_activation_review import _inventory
 from core.rule_book import (DraftRuleStore, DraftScratchCleanupUnconfirmed, MigrationAppendError, RuleBook,
                             draft_book_view, migrate_legacy, parse_book, to_object)
 from core.rule_draft_backup import ImportedBackup, InvalidBackup, MAX_BYTES, parse_backup, preview_migration, single_editor_draft
+from core.validation import resolve_guid
 from desktop.rule_draft_backup import _local_disk
 
 
@@ -64,6 +65,7 @@ class LoadOffer:
     inventory: tuple = field(repr=False)
     backup: ImportedBackup = field(repr=False)
     orders: frozenset[int]
+    mapped_orders: frozenset[int]
     epoch: int
 
 
@@ -137,7 +139,7 @@ def preview_local_import(*, native_pick, visible_epoch, draft_source, read_inven
         inventory = None
     plan_ids = frozenset(guid for guid, _ in inventory[0]) if inventory is not None else None
     view = preview_migration(backup, local, plan_ids)
-    allowed = set()
+    allowed, mapped = set(), set()
     for row in view["rows"]:
         if row["state"] == "can_review_as_new":
             if single_editor_draft(backup, row["order"], plan_ids) is not None:
@@ -148,15 +150,49 @@ def preview_local_import(*, native_pick, visible_epoch, draft_source, read_inven
                 row["issues"].append("editor_cannot_preserve")
                 view["can_review_count"] -= 1
                 view["needs_review_count"] += 1
-    if allowed:
+        elif plan_ids and row["issues"] and set(row["issues"]) <= {"target_missing", "restore_missing"}:
+            # A projection using the original IDs verifies that plan
+            # absence is the only obstacle; it makes no mapping choice.
+            originals = {row["target_id"], row["restore_id"]} - {None}
+            if single_editor_draft(backup, row["order"], plan_ids | originals) is not None:
+                row["editor_mapping_available"] = True
+                mapped.add(row["order"])
+    if mapped:
+        view["local_mapping_plans"] = [{"id": guid, "name": name} for guid, name in inventory[0]]
+    if allowed or mapped:
         view["load_review_id"] = retain(LoadOffer(path, evidence, store.path, local_bytes, inventory, backup,
-                                                  frozenset(allowed), epoch))
+                                                  frozenset(allowed), frozenset(mapped), epoch))
     return view
 
 
-def load_editor_draft(offer, order, *, visible_epoch, draft_source, read_inventory, inventory_allowed, fresh_time):
-    if type(order) is not int or order not in offer.orders:
+def _reviewed_plan_replacements(offer, order, choices):
+    ids = frozenset(guid for guid, _ in offer.inventory[0])
+    original = next(rule for rule in offer.backup.book.rules if rule.order == order)
+    required = {}
+    if original.target not in ids:
+        required["target"] = original.target
+    if original.restore == "plan" and original.restore_plan not in ids:
+        required["restore_plan"] = original.restore_plan
+    if (type(choices) is not dict or not required or None in required.values()
+            or choices.keys() != required.keys()):
+        return None
+    try:
+        replacements = {field: resolve_guid(value) for field, value in choices.items()}
+    except ValueError:
+        return None
+    return replacements if set(replacements.values()) <= ids else None
+
+
+def load_editor_draft(offer, order, *, visible_epoch, draft_source, read_inventory, inventory_allowed,
+                      fresh_time, choices=None):
+    orders = offer.orders if choices is None else offer.mapped_orders
+    if type(order) is not int or order not in orders:
         return blocked("backup_rule_not_loadable")
+    replacements = None
+    if choices is not None:
+        replacements = _reviewed_plan_replacements(offer, order, choices)
+        if replacements is None:
+            return blocked("mapping_unverified")
     if visible_epoch() != offer.epoch:
         return blocked("visible_local_window_required")
     if not fresh_time():
@@ -177,7 +213,8 @@ def load_editor_draft(offer, order, *, visible_epoch, draft_source, read_invento
                 return blocked("inventory_unverified")
             if not fresh_time():
                 return blocked("review_expired")
-            payload = single_editor_draft(offer.backup, order, frozenset(guid for guid, _ in inventory[0]))
+            payload = single_editor_draft(offer.backup, order, frozenset(guid for guid, _ in inventory[0]),
+                                          reviewed_plan_replacements=replacements)
             if payload is None:
                 return blocked("backup_rule_not_loadable")
             return {"status": "draft_ready", "read_only": True, "persisted": False,
@@ -189,13 +226,15 @@ def load_editor_draft(offer, order, *, visible_epoch, draft_source, read_invento
 
 
 def append_editor_draft(offer, order, name, draft, *, visible_epoch, draft_source, read_inventory,
-                        inventory_allowed, fresh_time, publish_guard):
+                        inventory_allowed, fresh_time, publish_guard, mapped_payload=None):
     if visible_epoch() != offer.epoch:
         return blocked("visible_local_window_required")
     if not fresh_time():
         return blocked("review_expired")
     if type(name) is not str or not name.strip() or type(draft) is not dict or draft.get("Enabled") is not False:
         return blocked("backup_rule_not_loadable")
+    if mapped_payload is not None and (name != mapped_payload["draft_name"] or draft != mapped_payload["draft"]):
+        return blocked("mapped_draft_changed")
     try:
         candidate = validate_autoswitch(draft)
         if not candidate["Processes"] or not candidate["TargetPlan"]:

@@ -254,7 +254,7 @@ class DraftBackupSession:
         finally:
             self._lock.release()
 
-    def load_import(self, token, order, *, read_inventory, inventory_allowed):
+    def load_import(self, token, order, *, read_inventory, inventory_allowed, choices=None):
         from desktop.rule_draft_backup_import import blocked, load_editor_draft
 
         if not self._lock.acquire(blocking=False):
@@ -270,10 +270,26 @@ class DraftBackupSession:
                     return blocked("backup_busy")
                 loaded = load_editor_draft(offer, order, visible_epoch=self._visibility,
                                            draft_source=self._source, read_inventory=read_inventory,
-                                           inventory_allowed=inventory_allowed, fresh_time=lambda: self._clock() < expiry)
+                                           inventory_allowed=inventory_allowed, fresh_time=lambda: self._clock() < expiry,
+                                           choices=choices)
                 if loaded["status"] == "draft_ready":
                     save_id = uuid4().hex
-                    self._editor_save = (save_id, offer, order, self._clock() + 120, True)
+                    if choices is None:
+                        self._editor_save = (save_id, offer, order, self._clock() + 120, True, None)
+                    else:
+                        # Copy the entire projected stop-only draft for this
+                        # one-use authorization, not caller-controlled data.
+                        draft = loaded["draft"]
+                        fixed = {"draft_name": loaded["draft_name"],
+                                 "draft": {**draft, "Processes": list(draft["Processes"])}}
+                        with self._visible_guard(offer.epoch) as visible:
+                            if visible is not True:
+                                return blocked("visible_local_window_required")
+                            if inventory_allowed() is not True:
+                                return blocked("inventory_unverified")
+                            if self._clock() >= expiry:
+                                return blocked("review_expired")
+                            self._editor_save = (save_id, offer, order, expiry, False, fixed)
                     return {**loaded, "save_id": save_id}
                 return loaded
         finally:
@@ -290,7 +306,7 @@ class DraftBackupSession:
             if type(token) is not str or shown is None or token != shown[0]:
                 return blocked("review_stale")
             self._editor_save = None
-            _, offer, order, expiry, may_correct = shown
+            _, offer, order, expiry, may_correct, mapped_payload = shown
 
             def fresh_time():
                 return self._clock() < expiry
@@ -312,7 +328,7 @@ class DraftBackupSession:
                 result = append_editor_draft(offer, order, name, draft, visible_epoch=self._visibility,
                                              draft_source=self._source, read_inventory=read_inventory,
                                              inventory_allowed=inventory_allowed, fresh_time=fresh_time,
-                                             publish_guard=visible_publication)
+                                             publish_guard=visible_publication, mapped_payload=mapped_payload)
                 if may_correct and result["status"] == "blocked" and result["reason"] == "draft_name_conflict":
                     # That specific result verifies unchanged evidence and
                     # zero publication under the writer lock. The replacement
@@ -320,7 +336,7 @@ class DraftBackupSession:
                     try:
                         with visible_publication():
                             retry_id = uuid4().hex
-                            self._editor_save = (retry_id, offer, order, expiry, False)
+                            self._editor_save = (retry_id, offer, order, expiry, False, None)
                     except MigrationAppendError as error:
                         return blocked(error.args[0])
                     return {**result, "retry_save_id": retry_id}

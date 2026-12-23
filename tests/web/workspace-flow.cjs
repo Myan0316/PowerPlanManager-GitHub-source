@@ -2659,8 +2659,54 @@ function geometry(scale) {
       assert.deepEqual(await backupPage.evaluate(()=>fixture.backupDraftSaves.map(([token,,draft])=>[token,draft.Enabled])),
         [...Array.from({length:3},()=>["0123456789abcdef0123456789abcdef",false]),["abcdef0123456789abcdef0123456789",false]]);
       assert.deepEqual(await backupPage.evaluate(()=>fixture.writes),[]);
+      await backupPage.evaluate(() => {
+        const api=pywebview.api;
+        fixture.mappedLoads=[];
+        const target="00000000-0000-4000-8000-000000000901";
+        const restore="00000000-0000-4000-8000-000000000902";
+        api.preview_rule_draft_backup_import=async ()=>({
+          status:"preview_ready",read_only:true,persisted:false,scope:"redacted",can_review_count:0,needs_review_count:1,
+          inventory_verified:true,local_drafts_verified:true,load_review_id:"mock-mapping",
+          local_mapping_plans:fixture.plans.map(({id,name})=>({id,name})),
+          rows:[{order:1,state:"needs_review",target_state:"missing",restore_state:"missing",path_count:0,
+            target_id:target,restore_id:restore,editor_mapping_available:true,issues:["target_missing","restore_missing"]}],
+        });
+        api.load_mapped_rule_draft_from_backup=async (...args)=>{
+          fixture.mappedLoads.push(args);
+          return {status:"draft_ready",read_only:true,persisted:false,activation_available:false,
+            draft_name:"映射后的停用草稿",save_id:"0123456789abcdef0123456789abcdef",
+            draft:{Enabled:false,Processes:["game.exe"],TargetPlan:args[2].target,Restore:"plan",
+              RestorePlan:args[2].restore_plan,CooldownSeconds:11,IntervalSeconds:4}};
+        };
+      });
+      await pick.click();
+      const mapTarget=migration.getByLabel("选择替代目标计划");
+      const mapRestore=migration.getByLabel("选择替代恢复计划");
+      const mapLoad=migration.getByRole("button",{name:"按映射载入第 1 条为停用草稿"});
+      const [localRestore, localTarget]=await backupPage.evaluate(()=>fixture.plans.map(p=>p.id));
+      assert.equal(await mapTarget.inputValue(),"");
+      assert.equal(await mapRestore.inputValue(),"");
+      assert.equal(await mapLoad.isDisabled(),true);
+      await mapTarget.selectOption(localTarget);
+      assert.equal(await mapLoad.isDisabled(),true);
+      await mapRestore.selectOption(localRestore);
+      await migration.getByText(/000000000901 → 工作室/).waitFor();
+      await migration.getByText(/000000000902 → 日常办公/).waitFor();
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.mappedLoads),[]);
+      await mapLoad.click();
+      await settings.getByText(/仅按所核对的映射另存/).waitFor();
+      assert.equal(await draftName.isDisabled(),true);
+      assert.equal(await liveSave.isDisabled(),true);
+      assert.equal(await settings.locator("#rule-target-plan").inputValue(),localTarget);
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.mappedLoads),[["mock-mapping",1,{target:localTarget,restore_plan:localRestore}]]);
+      assert.equal(await backupPage.evaluate(()=>fixture.ruleDrafts.length),1);
+      await saveImport.click();
+      await settings.getByRole("list",{name:"已保存的独立规则草稿"}).getByText(/映射后的停用草稿/).waitFor();
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.ruleDrafts.at(-1).restore_plan),localRestore);
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.settings.AutoSwitch),oldState);
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.writes),[]);
       await backupPage.close();
-      report.checks.push("independent rule backup previews privately, loads one disabled draft, and requires explicit independent save without touching live rules");
+      report.checks.push("independent rule backup, explicit local mapping and disabled copy with separate save without touching live rules");
     }
 
     for (const scale of [1,1.25,1.5,2]) {

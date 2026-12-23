@@ -223,6 +223,76 @@ class DesktopBackupImportTests(unittest.TestCase):
         self.assertEqual(self.api.load_rule_draft_from_backup(token, 1)["reason"], "review_stale")
         self.assertEqual(self.inventory.call_count, 4)
 
+    def test_explicit_missing_plan_mapping_pins_one_stopped_draft_across_load_and_save(self):
+        missing_restore = "44444444-4444-4444-8444-444444444444"
+        backup = json.loads(self.payload)
+        backup["drafts"]["rules"][0].update(target=C, restore="plan", restore_plan=missing_restore)
+        payload = json.dumps(backup).encode()
+        self.file.write_bytes(payload)
+        clock = [0]
+        self.api._rule_backup._clock = lambda: clock[0]
+
+        def preview():
+            note = self.api.preview_rule_draft_backup_import()
+            self.assertEqual([row["order"] for row in note["rows"] if row.get("editor_mapping_available")], [1])
+            self.assertEqual([(p["id"], p["name"]) for p in note["local_mapping_plans"]], [(A, "日常"), (B, "游戏")])
+            self.assertFalse(self.draft.exists())
+            return note["load_review_id"]
+
+        for target, restore, single in ((C, A, {"target": B}), (B, missing_restore, {"restore_plan": A})):
+            row = backup["drafts"]["rules"][0]
+            row.update(target=target, restore_plan=restore)
+            self.file.write_bytes(json.dumps(backup).encode())
+            loaded = self.api.load_mapped_rule_draft_from_backup(preview(), 1, single)
+            self.assertEqual((loaded["draft"]["TargetPlan"], loaded["draft"]["RestorePlan"]), (B, A))
+        self.file.write_bytes(payload)
+
+        choices = {"target": B, "restore_plan": A}
+        # A partial or guessed map, extra fields and the original load route cannot authorize.
+        for wrong in ({"target": B}, {**choices, "extra": A}, {**choices, "target": C}):
+            self.assertEqual(self.api.load_mapped_rule_draft_from_backup(preview(), 1, wrong)["reason"],
+                             "mapping_unverified")
+        self.assertEqual(self.api.load_rule_draft_from_backup(preview(), 1)["reason"], "backup_rule_not_loadable")
+
+        ticket = preview()
+        self.inventory.return_value = [*self.plans, {"id": C, "name": "原目标返回", "active": False}]
+        self.assertEqual(self.api.load_mapped_rule_draft_from_backup(ticket, 1, choices)["reason"], "inventory_changed")
+        self.inventory.return_value = self.plans
+
+        def load():
+            draft = self.api.load_mapped_rule_draft_from_backup(preview(), 1, choices)
+            self.assertEqual((draft["status"], draft["draft_name"]), ("draft_ready", "游戏草稿"))
+            self.assertEqual(draft["draft"], {"Enabled": False, "Processes": ["game.exe"], "TargetPlan": B,
+                "Restore": "plan", "RestorePlan": A, "CooldownSeconds": 8, "IntervalSeconds": 4})
+            self.assertFalse(self.draft.exists())
+            return draft
+
+        loaded = load()
+        save = self.api.save_loaded_rule_draft_from_backup
+        self.assertEqual(save(loaded["save_id"], loaded["draft_name"],
+                              {**loaded["draft"], "Processes": ["other.exe"]})["reason"], "mapped_draft_changed")
+        loaded = load()
+        self.file.write_bytes(payload + b" ")
+        self.assertEqual(save(loaded["save_id"], loaded["draft_name"], loaded["draft"])["reason"], "backup_changed")
+        self.file.write_bytes(payload)
+        loaded = load()
+        self.inventory.return_value = [*self.plans, {"id": missing_restore, "name": "原恢复计划返回", "active": False}]
+        self.assertEqual(save(loaded["save_id"], loaded["draft_name"], loaded["draft"])["reason"], "inventory_changed")
+        self.inventory.return_value = self.plans
+
+        ticket = preview()
+        clock[0] = 119
+        loaded = self.api.load_mapped_rule_draft_from_backup(ticket, 1, choices)
+        clock[0] = 120
+        self.assertEqual(save(loaded["save_id"], loaded["draft_name"], loaded["draft"])["reason"], "review_expired")
+
+        loaded = load()
+        self.assertEqual(save(loaded["save_id"], loaded["draft_name"], loaded["draft"])["status"], "saved")
+        saved, = DraftRuleStore(self.draft).read()[1].rules
+        self.assertEqual((saved.name, saved.enabled, saved.target, saved.restore_plan, saved.matches[0].name),
+                         ("游戏草稿", False, B, A, "game.exe"))
+        self.assertEqual(self.file.read_bytes(), payload)
+
     def test_full_path_or_wrong_row_can_never_use_a_good_ticket(self):
         token = self.offer()
         self.assertEqual(self.api.load_rule_draft_from_backup(token, 2)["reason"], "backup_rule_not_loadable")
