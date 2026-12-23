@@ -49,6 +49,10 @@ def open_monitor(window):
                 }
                 const browse = document.querySelector('#browse-plans');
                 if (!visible(monitor) && visible(browse) && !browse.disabled) browse.click();
+                else if (!visible(monitor)) {
+                    const plans = document.querySelector('#workspace-nav [data-workspace=plans]');
+                    if (visible(plans) && !plans.disabled) plans.click();
+                }
             }
             if (performance.now() < deadline) setTimeout(enter, 100);
         }

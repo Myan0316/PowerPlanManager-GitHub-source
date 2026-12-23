@@ -90,6 +90,7 @@ function fixture() {
     await page.evaluate(() => document.getElementById("show-cpu-topology").click());
     assert.deepEqual(await calls(), []);
     await page.getByRole("button", {name:"专业模式"}).click();
+    await page.getByRole("navigation", {name:"专业模式导航"}).getByRole("button", {name:"电源计划"}).click();
     await page.getByRole("button", {name:"计划与工具"}).click();
     await open();
     await expectStatus("已读取 CPU 拓扑。");
@@ -382,6 +383,38 @@ function fixture() {
     assert.ok(await page.evaluate(() => priorityAudit.cancelled.includes(`ticket${priorityAudit.tickets}`)));
     assert.deepEqual(await page.evaluate(() => window.fixture.operations.map(item => item[0])), ["appearance"]);
     assert.deepEqual(errors, []);
+    const direct = await browser.newPage({viewport:{width:420,height:460}});
+    await direct.addInitScript(fixture);
+    await direct.goto(url);
+    await direct.getByRole("button", {name:"专业模式"}).click();
+    await direct.getByRole("navigation", {name:"专业模式导航"}).getByRole("button", {name:"进程工具"}).click();
+    assert.deepEqual(await direct.evaluate(() => fixture.calls), []);
+    const directTopology = direct.getByRole("button", {name:"查看 CPU 拓扑"});
+    await directTopology.focus();
+    await direct.keyboard.press("Enter");
+    await direct.getByText("已读取 CPU 拓扑。", {exact:true}).waitFor();
+    await direct.keyboard.press("Escape");
+    await direct.waitForFunction(() => document.activeElement.id === "process-cpu-topology");
+    assert.deepEqual(await direct.evaluate(() => fixture.calls), [[]]);
+    await direct.evaluate(() => {
+      fixture.priority = [];
+      window.pywebview.api.prepare_priority_scan = async () => {
+        fixture.priority.push("prepare");
+        return {status:"ready",ticket:"direct-ticket"};
+      };
+      window.pywebview.api.list_priority_apps = async ticket => {
+        fixture.priority.push(ticket);
+        return {status:"ready",view:"direct-view",choices:[{index:0, name:"app.exe", title:"测试应用", readable:true}]};
+      };
+      window.pywebview.api.close_priority_view = async view => {fixture.priority.push(view);};
+    });
+    await direct.getByRole("button", {name:"读取应用进程信息"}).click();
+    await direct.getByRole("option", {name:/测试应用/}).waitFor({state:"attached"});
+    await direct.keyboard.press("Escape");
+    await direct.waitForFunction(() => document.activeElement.id === "process-app-priority");
+    assert.deepEqual(await direct.evaluate(() => fixture.priority), ["prepare","direct-ticket","direct-view"]);
+    assert.deepEqual(await direct.evaluate(() => fixture.operations.map(item => item[0])), ["appearance"]);
+    await direct.close();
     console.log("Read-only CPU topology UI: keyboard, narrow layout, multi-group, unknown labels, reload and stale/failure checks passed.");
   } finally {
     await browser.close();

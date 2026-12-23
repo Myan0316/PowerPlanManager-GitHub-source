@@ -47,6 +47,7 @@ def measure(archive, output, tray):
         ui.control("清凉静音", "Button", prefix=True)
         record["interactive_ms"] = round((time.perf_counter() - start) * 1000)
         ui.invoke(mode)
+        ui.click("电源计划")
         for index in range(2):
             edit = ui.control("关闭屏幕", "Button")
             started = time.perf_counter()

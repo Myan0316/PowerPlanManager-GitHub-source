@@ -130,7 +130,7 @@ function render() {
   const previousScroll = list.scrollTop;
   list.replaceChildren(...plans.map(item => {
     const button = document.createElement("button");
-    button.textContent = item.name;
+    button.append(element("span", item.name, "plan-label"));
     button.dataset.art = standardPlans[item.id]?.art ?? "custom";
     button.dataset.id = item.id;
     button.title = item.name;

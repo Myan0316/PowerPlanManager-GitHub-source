@@ -117,6 +117,8 @@ def exercise(report, stack):
             assert windows.active == enabled and windows.verbs().count("/duplicatescheme") == 1
             report["checks"].append("cancel, clone and verify, restore, reuse by GUID")
             click("#mode-pro")
+            wait("document.documentElement.dataset.mode==='pro' && !el('workspace-nav').hidden")
+            click("#workspace-nav [data-workspace=plans]")
             click("#plans button[aria-label*='当前启用']")
             click("[data-tool=display]")
             click("#raw")

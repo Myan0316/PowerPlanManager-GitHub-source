@@ -219,6 +219,7 @@ class DesktopUI:
                  "workspace or legacy plan view", 30, self.child)
         if self.matches("专业模式", "Button"):
             self.click("专业模式")
+            self.click("电源计划")
             self.record["professional_workspace"] = True
         self.control("高级设置", "Button", timeout=30)
         self.record["real_webview_controls_found"] = True

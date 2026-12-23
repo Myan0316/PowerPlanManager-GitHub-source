@@ -755,8 +755,8 @@ async function tool(action) {
 }
 
 function updateTools(plan) {
-  for (const button of document.querySelectorAll("[data-tool]")) {
-    const action = button.dataset.tool;
+  for (const button of document.querySelectorAll("[data-tool], [data-task-tool]")) {
+    const action = button.dataset.tool || button.dataset.taskTool;
     if (action === "draft-assistant") button.hidden = !api?.preview_pasted_draft;
     const missingCommon = ["display", "sleep"].includes(action) &&
       (plan?.timeouts[action]?.ac == null && plan?.timeouts[action]?.dc == null);

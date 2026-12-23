@@ -385,7 +385,8 @@ function geometry(scale) {
 }
 
 (async () => {
-  const browser = await chromium.launch({channel:"chrome",headless:true});
+  const launch = process.env.PPM_CHROMIUM_BINARY ? {executablePath:process.env.PPM_CHROMIUM_BINARY} : {channel:"chrome"};
+  const browser = await chromium.launch({...launch,headless:true});
   const report = {version:browser.version(), checks:[], errors:[], layout:[], failures:[]};
   const dismissNext = new WeakSet();
   const testPage = async (density = 1, smokeOnly = false) => {
@@ -449,6 +450,42 @@ function geometry(scale) {
     };
     const checkFrame = async name => assert.deepEqual(await p.evaluate(inspectFrame),[],name);
     assert.equal(await read("samples"),0);
+    assert.equal(await p.locator("#workspace-status").evaluate(node =>
+      node.getBoundingClientRect().bottom <= document.getElementById("normal-view").getBoundingClientRect().top),true);
+    assert.equal(await p.locator("#scenarios [data-preset]").count(),4);
+    assert.match(await p.locator("#rule-summary").textContent(),/自动切换已关闭/);
+    assert.equal(await p.locator("#current").getAttribute("data-verified"),"true");
+    const activeColor = () => p.locator("#current .status-title").evaluate(node => getComputedStyle(node).color);
+    const verifiedColor = await activeColor();
+    await p.evaluate(async () => {
+      fixture.unknown = true;
+      await workspace.sync();
+      const original = api.home_status;
+      api.home_status = () => new Promise(resolve => {
+        fixture.releaseHome = () => {
+          fixture.unknown = false;
+          api.home_status = original;
+          original().then(resolve);
+        };
+      });
+    });
+    await click("#verify");
+    await p.waitForFunction(() => typeof fixture.releaseHome === "function" && planStatus === "ready" &&
+      plans.some(plan => plan.active));
+    // The plan inventory is already ready again, but the home readback has
+    // not resolved. Do not mistake the cached active plan for confirmation.
+    assert.equal(await p.locator("#current").getAttribute("data-verified"),"false");
+    assert.notEqual(await activeColor(),verifiedColor);
+    assert.equal(await p.locator("#current .status-title").textContent(),"待核对");
+    assert.equal(await p.locator("#active-plan").textContent(),"当前计划未确认");
+    assert.doesNotMatch(await p.locator("#live-plan").getAttribute("aria-label"),/当前启用|日常办公/);
+    await p.evaluate(() => fixture.releaseHome());
+    await idle();
+    assert.equal(await p.locator("#current").getAttribute("data-verified"),"true");
+    assert.equal(await activeColor(),verifiedColor);
+    assert.match(await p.locator("#live-plan").getAttribute("aria-label"),/当前启用.*日常办公/);
+    assert.deepEqual(await read("writes"),[]);
+    report.checks.push("cached active plan stays unverified in text, color and ARIA until home readback resolves");
     await shot("home-normal");
     await openAppearance();
     assert.equal(await p.locator(".swatches input").count(),7);
@@ -541,6 +578,45 @@ function geometry(scale) {
     await click("#mode-pro");
     assert.equal(await p.evaluate(()=>workspace.monitorVisible()),false);
     assert.equal(await read("samples"),0);
+    const primaryNav = p.getByRole("navigation", {name:"专业模式导航"});
+    assert.deepEqual(await primaryNav.getByRole("button").allTextContents(),
+      ["概览","电源计划","应用规则","硬件监控","进程工具","设置"]);
+    assert.equal(await primaryNav.getByRole("button", {name:"概览"}).getAttribute("aria-current"),"page");
+    assert.equal(await primaryNav.evaluate(n => n.getBoundingClientRect().right <=
+      document.getElementById("pro-overview").getBoundingClientRect().left),true);
+    const writesBeforeNavigation = await read("writes");
+    const searchTasks = p.getByRole("searchbox", {name:"搜索功能"});
+    await searchTasks.fill("CPU 拓扑");
+    await p.getByText("找到 1 项功能。").waitFor();
+    assert.equal(await p.getByRole("button", {name:"选择两个计划"}).isVisible(),false);
+    await searchTasks.fill("没有匹配");
+    await p.getByText(/未找到功能/).waitFor();
+    await searchTasks.fill("");
+    await shot("home-professional-overview");
+    await p.getByRole("button", {name:"选择两个计划"}).click();
+    await p.getByRole("dialog", {name:"电源计划对比"}).waitFor();
+    await click("#close-panel");
+    await p.getByRole("button", {name:"查看应用规则"}).click();
+    await p.getByRole("heading", {name:"应用规则", exact:true}).waitFor();
+    await p.getByRole("button", {name:"打开规则设置"}).click();
+    await p.locator("#settings #rule-runtime").waitFor({state:"visible"});
+    await click("#settings-close");
+    await p.getByRole("button", {name:"查看生效原因"}).click();
+    await p.getByRole("dialog", {name:"当前计划与自动切换"}).waitFor();
+    await click("#close-panel");
+    await p.setViewportSize({width:420,height:460});
+    await primaryNav.getByRole("button", {name:"进程工具"}).click();
+    await p.getByRole("button", {name:"读取应用进程信息"}).waitFor();
+    assert.equal(await primaryNav.evaluate(n => n.scrollWidth <= n.clientWidth &&
+      n.getBoundingClientRect().bottom <= document.getElementById("pro-processes").getBoundingClientRect().top),true);
+    await checkFrame("narrow professional tools navigation");
+    await p.setViewportSize({width:924,height:581});
+    await primaryNav.getByRole("button", {name:"打开设置中心"}).click();
+    await p.getByRole("dialog", {name:"设置"}).waitFor();
+    await click("#settings-close");
+    assert.equal(await read("samples"),0);
+    assert.deepEqual(await read("writes"),writesBeforeNavigation);
+    await primaryNav.getByRole("button", {name:"电源计划"}).click();
     await click("#plans button:last-child");
     await shot("home-pro");
     await checkFrame("pro");
@@ -562,12 +638,21 @@ function geometry(scale) {
     await p.locator("#monitor-view").waitFor({state:"hidden"});
     await p.waitForFunction(previous => fixture.pauses > previous, priorPauses);
     assert.equal(await p.evaluate(()=>document.activeElement.id),"show-monitor");
+    const pausesFromSidebar = await read("pauses");
+    await primaryNav.getByRole("button", {name:"硬件监控", exact:true}).click();
+    await p.locator("#monitor .hardware-gpu").first().waitFor({state:"visible"});
+    await primaryNav.getByRole("button", {name:"概览"}).click();
+    await p.locator("#monitor-view").waitFor({state:"hidden"});
+    await p.waitForFunction(previous => fixture.pauses > previous, pausesFromSidebar);
+    assert.equal(await p.evaluate(()=>workspace.monitorVisible()),false);
+    await primaryNav.getByRole("button", {name:"电源计划"}).click();
     const activationY = () => p.locator("#activate").evaluate(n=>n.getBoundingClientRect().y);
     const beforeLongSample = await activationY();
     await p.evaluate(() => showHardware(window.hardwareFixture([{name:"显卡".repeat(80),usage:100,clock:3500}],100)));
     assert.ok((await p.locator("#monitor .hardware-gpu").first().textContent()).includes("显卡".repeat(80)));
     assert.equal(await activationY(),beforeLongSample);
     report.checks.push("battery unavailable, double commit blocked, apply and restore, reuse, explicit monitor sampling and pause");
+    report.checks.push("professional sidebar and task cards open existing flows, no writes, monitor leaves pause, narrow navigation");
     await click("[data-tool=advanced]");
     await idle();
     const pauseCount = await read("pauses");
@@ -944,6 +1029,7 @@ function geometry(scale) {
     await click("#mode-pro");
     await p.waitForFunction(()=>document.documentElement.dataset.mode==="pro");
     if (await p.locator("#back-editor").isVisible()) await click("#back-editor");
+    await primaryNav.getByRole("button", {name:"电源计划"}).click();
     if (await p.locator("#browse-plans").isVisible()) await click("#browse-plans");
     await click("[data-tool=compare]");
     await idle();
@@ -1105,6 +1191,9 @@ function geometry(scale) {
         await page.waitForFunction(()=>!document.querySelector("#apply-preview").disabled);
         await inspect("preview",size);
         await page.evaluate(()=>workspace.mode("pro"));
+        await page.locator('#workspace-nav [data-workspace="overview"]').click();
+        await inspect("pro-overview",size);
+        await page.locator('#workspace-nav [data-workspace="plans"]').click();
         await inspect("pro",size);
         await page.evaluate(()=>{el("message").textContent="核对失败，请刷新后重试。".repeat(12);});
         await inspect("pro-warning",size);

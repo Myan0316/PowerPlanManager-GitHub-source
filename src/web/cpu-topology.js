@@ -3,6 +3,7 @@
   const byId = id => document.getElementById(id);
   const menu = byId("tools-menu");
   const openButton = byId("show-cpu-topology");
+  const processButton = byId("process-cpu-topology");
   const dialog = byId("cpu-topology-dialog");
   const title = byId("cpu-topology-title");
   const status = byId("cpu-topology-status");
@@ -18,6 +19,7 @@
   let mustReload = false;
   const selected = new Map();
   let loading = false;
+  let returnFocus;
 
   function resetCheck() {
     checkRequest++;
@@ -187,18 +189,22 @@
   }
 
   reload.addEventListener("click", read);
-  openButton.addEventListener("click", () => {
-    if (document.documentElement.dataset.mode !== "pro" || !menu.open || dialog.open) return;
+  function open(fromMenu) {
+    if (document.documentElement.dataset.mode !== "pro" || window.desktopVisible === false || dialog.open) return;
+    if (fromMenu ? !menu.open : document.querySelector("dialog[open]")) return;
     // A queued HTML close event may not have fired before a new open.
     invalidate();
-    menu.close();
+    returnFocus = fromMenu ? byId("more-tools") : processButton;
+    if (fromMenu) menu.close();
     dialog.showModal();
     title.focus();
     read();
-  });
+  }
+  openButton.addEventListener("click", () => open(true));
+  processButton.addEventListener("click", () => open(false));
   dialog.addEventListener("close", () => {
     if (dialog.open) return;
     invalidate();
-    if (document.documentElement.dataset.mode === "pro") byId("more-tools").focus();
+    if (document.documentElement.dataset.mode === "pro" && returnFocus?.getClientRects().length) returnFocus.focus();
   });
 })();

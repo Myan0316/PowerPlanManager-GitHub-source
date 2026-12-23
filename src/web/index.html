@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="parameters.css">
 <link rel="stylesheet" href="preferences.css">
 <link rel="stylesheet" href="cpu-topology.css">
+<link rel="stylesheet" href="navigation.css">
 <script>window.performance?.mark?.("frame-start")</script>
 <header>
   <strong>电源计划管理器<span id="source"></span></strong>
@@ -23,6 +24,14 @@
     <p role="status" id="auto-message" tabindex="0"></p>
     <button id="verify" hidden>刷新并核对</button>
   </div>
+  <nav id="workspace-nav" aria-label="专业模式导航" hidden>
+    <button type="button" data-workspace="overview" aria-controls="pro-overview">概览</button>
+    <button type="button" data-workspace="plans" aria-controls="pro-view">电源计划</button>
+    <button type="button" data-workspace="rules" aria-controls="pro-rules">应用规则</button>
+    <button type="button" data-workspace="monitor" aria-controls="monitor-view">硬件监控</button>
+    <button type="button" data-workspace="processes" aria-controls="pro-processes">进程工具</button>
+    <button type="button" data-task-tool="settings" aria-label="打开设置中心" aria-haspopup="dialog">设置</button>
+  </nav>
   <section id="normal-view" aria-label="场景预设">
     <div class="scenario-heading"><h2>选择使用场景</h2><span>先预览，确认后应用</span></div>
     <div id="scenarios">
@@ -102,6 +111,45 @@
       <form method="dialog"><button>返回</button></form>
     </dialog>
   </section>
+  <section id="pro-overview" class="workspace-page" aria-labelledby="pro-overview-title" hidden>
+    <h1 id="pro-overview-title" tabindex="-1">概览</h1>
+    <p>按你想完成的事进入。查看和预览不会应用更改。</p>
+    <label class="workspace-search" for="workspace-search">搜索功能
+      <input id="workspace-search" type="search" placeholder="例如：比较计划、熄屏、CPU 拓扑" autocomplete="off">
+    </label>
+    <p id="workspace-search-result" role="status"></p>
+    <div class="workspace-tasks" id="workspace-overview-tasks">
+      <div class="workspace-task" data-keywords="计划对比 比较计划 差异 AC DC"><h2>比较电源计划</h2><p>选择基准和对照，按接通电源、使用电池查看差异。</p>
+        <button type="button" data-task-tool="compare">选择两个计划</button></div>
+      <div class="workspace-task" data-keywords="高级设置 熄屏 关闭屏幕 睡眠 参数 草稿"><h2>编辑所选计划</h2><p>按参数分类或搜索，编辑草稿后再预览、确认。</p>
+        <button type="button" data-task-tool="advanced">按分类编辑参数</button></div>
+      <div class="workspace-task" data-keywords="自动化 规则 优先级草稿"><h2>按应用切换</h2><p>查看自动切换状态，设置规则或先预演草稿。</p>
+        <button type="button" data-workspace="rules">查看应用规则</button></div>
+      <div class="workspace-task" data-keywords="CPU 拓扑 逻辑处理器 优先级 硬件监控"><h2>了解本机状态</h2><p>实时查看硬件读数，或按需查询 CPU 和应用进程信息。</p>
+        <div class="actions"><button type="button" data-workspace="monitor">打开硬件监控</button>
+          <button type="button" data-workspace="processes">打开进程工具</button></div></div>
+    </div>
+  </section>
+  <section id="pro-rules" class="workspace-page" aria-labelledby="pro-rules-title" hidden>
+    <h1 id="pro-rules-title" tabindex="-1">应用规则</h1>
+    <p id="workspace-rule-state"></p>
+    <div class="workspace-tasks">
+      <div class="workspace-task"><h2>设置自动切换</h2><p>为应用指定目标电源计划；先核对匹配，再决定是否保存。</p>
+        <button type="button" data-task-tool="behavior" aria-haspopup="dialog">打开规则设置</button></div>
+      <div class="workspace-task"><h2>核对最近切换</h2><p>查看当前计划的生效原因和本次运行内已有的记录。</p>
+        <button type="button" id="open-rule-history" aria-haspopup="dialog">查看生效原因</button></div>
+    </div>
+  </section>
+  <section id="pro-processes" class="workspace-page" aria-labelledby="pro-processes-title" hidden>
+    <h1 id="pro-processes-title" tabindex="-1">进程工具</h1>
+    <p>这里只读取当前信息，不调整进程设置。</p>
+    <div class="workspace-tasks">
+      <div class="workspace-task"><h2>认识本机的 CPU 拓扑</h2><p>查看处理器组、物理核心、逻辑处理器及 SMT。</p>
+        <button type="button" id="process-cpu-topology" aria-haspopup="dialog">查看 CPU 拓扑</button></div>
+      <div class="workspace-task"><h2>检查一个正在运行的应用</h2><p>选一个可见窗口，读取该进程的优先级或默认 CPU Set。</p>
+        <button type="button" id="process-app-priority" aria-haspopup="dialog">读取应用进程信息</button></div>
+    </div>
+  </section>
   <dialog id="app-priority-dialog" aria-labelledby="app-priority-title">
     <h2 id="app-priority-title" tabindex="-1" autofocus>应用优先级</h2>
     <p>仅查看所选进程的优先级和默认 CPU Set，不修改设置。默认 CPU Set 不是硬锁，也不代表线程实际运行在哪个核心。</p>
@@ -161,7 +209,7 @@
       <button id="save-all" class="primary" disabled>预览变更</button>
     </div>
   </section>
-  <footer>
+  <footer id="workspace-status">
   <section id="current" aria-label="当前状态">
     <button id="live-plan" aria-label="查看当前计划和生效原因">
       <span class="status-title">当前启用</span>

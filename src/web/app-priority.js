@@ -4,11 +4,13 @@
   const list = el("priority-app"), status = el("app-priority-status"), read = el("read-app-priority");
   const readSets = el("read-app-default-cpu-sets");
   const reload = el("reload-priority-apps");
+  const processButton = el("process-app-priority");
   const labels = new Map([["idle", "空闲"], ["below_normal", "低于正常"], ["normal", "正常"],
                           ["above_normal", "高于正常"], ["high", "高"], ["realtime", "实时"]]);
   const bridge = () => window.pywebview?.api;
   const local = () => panel.open && document.documentElement.dataset.mode === "pro" && window.desktopVisible !== false;
   let generation = 0, currentView, scanning, activeTicket, blocked = false;
+  let returnFocus;
   const restart = "无法确认上次操作已结束。请完全退出应用后重开。";
 
   function stop() {
@@ -151,17 +153,21 @@
     "默认 CPU Set 未知。窗口可能已关闭，或 Windows 未能提供可核对的配置。请重新扫描后再试。", describeSets));
 
   reload.addEventListener("click", refresh);
-  el("show-app-priority").addEventListener("click", () => {
-    if (document.documentElement.dataset.mode !== "pro" || !menu.open || panel.open) return;
-    menu.close();
+  function open(fromMenu) {
+    if (document.documentElement.dataset.mode !== "pro" || window.desktopVisible === false || panel.open) return;
+    if (fromMenu ? !menu.open : document.querySelector("dialog[open]")) return;
+    returnFocus = fromMenu ? el("more-tools") : processButton;
+    if (fromMenu) menu.close();
     panel.showModal();
     el("app-priority-title").focus();
     refresh();
-  });
+  }
+  el("show-app-priority").addEventListener("click", () => open(true));
+  processButton.addEventListener("click", () => open(false));
   panel.addEventListener("close", () => {
     if (panel.open) return;
     reset();
-    if (document.documentElement.dataset.mode === "pro") el("more-tools").focus();
+    if (document.documentElement.dataset.mode === "pro" && returnFocus?.getClientRects().length) returnFocus.focus();
   });
   function closeIfUnavailable() {
     if (panel.open && !local()) { panel.close(); reset(); }

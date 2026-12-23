@@ -8,7 +8,8 @@ const root=path.resolve(__dirname,'../..');
 const out=process.env.PPM_BROWSER_OUTPUT || path.join(root,'tasks/T001-ui-flow/evidence/browser-final');
 fs.mkdirSync(out,{recursive:true});
 (async()=>{
-  const browser=await chromium.launch({channel:'chrome',headless:true});
+  const launch=process.env.PPM_CHROMIUM_BINARY?{executablePath:process.env.PPM_CHROMIUM_BINARY}:{channel:'chrome'};
+  const browser=await chromium.launch({...launch,headless:true});
   const page=await browser.newPage({viewport:{width:1000,height:700}});
   const report={browserVersion:browser.version(),playwrightVersion:require('playwright/package.json').version,
     checks:[],scenarios:[],errors:[],limitations:['Chromium mock bridge; not native WebView2 or Windows system DPI']};
@@ -194,6 +195,7 @@ fs.mkdirSync(out,{recursive:true});
     await page.goto(pathToFileURL(path.join(root,'src/web/index.html')).href);
     await page.waitForFunction(()=>typeof showHardware==='function'&&!busy);
     await page.locator('#mode-pro').click();
+    await page.locator('#workspace-nav [data-workspace="plans"]').click();
     await page.locator('#show-monitor').click();
     await page.locator('#monitor-view').waitFor({state:'visible'});
     await page.locator('#monitor .hardware-gpu').first().waitFor({state:'visible'});

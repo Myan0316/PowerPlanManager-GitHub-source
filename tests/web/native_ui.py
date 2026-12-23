@@ -111,6 +111,8 @@ def run():
         window.native.Invoke(Action(lambda: report.update(runtime=str(window.native.browser.webview.CoreWebView2.Environment.BrowserVersionString))))
         check("document.documentElement.dataset.mode==='normal'",'first launch starts in normal workspace')
         js("document.querySelector('#mode-pro').click()")
+        wait_for("document.querySelector('#workspace-nav [data-workspace=plans]').getClientRects().length > 0")
+        js("document.querySelector('#workspace-nav [data-workspace=plans]').click()")
         capture('home')
         js("document.querySelector('[data-tool=advanced]').click()")
         wait_for("document.querySelectorAll('.setting-choice').length===18 && !working")

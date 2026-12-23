@@ -8,7 +8,7 @@ window.workspace = (() => {
   const narrow = matchMedia("(max-width: 719px)");
   let home = {};
   let statusSequence = 0;
-  let screen = "plans";
+  let screen = "overview";
   let changingMode = false;
   let scenario;
   let previewSequence = 0;
@@ -16,13 +16,25 @@ window.workspace = (() => {
   let visibleRefresh = false;
   let pendingTool;
   let checkingFocus = false;
+  let monitorReturn;
 
   function layout() {
     const pro = root.dataset.mode === "pro";
+    const statusBar = el("workspace-status");
+    if (pro && statusBar.nextElementSibling) statusBar.parentElement.append(statusBar);
+    if (!pro && statusBar.nextElementSibling !== el("normal-view")) el("normal-view").before(statusBar);
     el("normal-view").hidden = pro;
+    el("workspace-nav").hidden = !pro;
     el("pro-view").hidden = !pro || screen !== "plans";
     el("editor-view").hidden = !pro || screen !== "editor";
     el("monitor-view").hidden = !pro || screen !== "monitor";
+    for (const [route, page] of [["overview", "pro-overview"], ["rules", "pro-rules"], ["processes", "pro-processes"]]) {
+      el(page).hidden = !pro || screen !== route;
+    }
+    for (const button of el("workspace-nav").querySelectorAll("[data-workspace]")) {
+      if (button.dataset.workspace === (screen === "editor" ? "plans" : screen)) button.setAttribute("aria-current", "page");
+      else button.removeAttribute("aria-current");
+    }
     if (!narrow.matches) el("pro-view").dataset.pane = "detail";
     root.dataset.screen = pro ? screen : "normal";
     syncMonitor();
@@ -68,6 +80,41 @@ window.workspace = (() => {
 
   function monitorVisible() {
     return !el("monitor-view").hidden && !document.querySelector("dialog[open]");
+  }
+
+  function openWorkspace(next, trigger) {
+    if (root.dataset.mode !== "pro" || working || changingMode || document.querySelector("dialog[open]")) return;
+    if (next === "monitor" && !api?.hardware_status) return;
+    if (screen === next) return;
+    if (screen === "editor") parameterEditor.remember();
+    if (next === "monitor") {
+      monitorReturn = {screen, trigger};
+      el("back-monitor").textContent = screen === "plans" ? "‹ 返回计划" : "‹ 返回上一页";
+    }
+    if (next === "plans") {
+      showDetail(false);
+      el(narrow.matches ? "browse-plans" : "filter-plans").focus();
+      return;
+    }
+    screen = next;
+    layout();
+    renderStatus();
+    const id = {overview: "pro-overview-title", rules: "pro-rules-title", processes: "pro-processes-title",
+                monitor: "back-monitor"}[next];
+    if (id) el(id).focus();
+  }
+
+  function backFromMonitor() {
+    const previous = monitorReturn;
+    monitorReturn = null;
+    if (previous?.screen === "editor") parameterEditor.resume();
+    else if (previous?.screen && previous.screen !== "plans") {
+      screen = previous.screen;
+      layout();
+      renderStatus();
+    } else showDetail(false);
+    if (previous?.trigger?.getClientRects().length) previous.trigger.focus();
+    else el("workspace-nav").querySelector('[data-workspace="monitor"]').focus();
   }
 
   function showEditor() {
@@ -128,16 +175,28 @@ window.workspace = (() => {
     el("manage-plan").disabled = !find(selected) || busy || working || !current;
     el("more-tools").disabled = !api || busy || working;
     el("show-monitor").disabled = !api?.hardware_status || working;
+    for (const button of document.querySelectorAll('[data-workspace="monitor"]')) {
+      button.disabled = !api?.hardware_status || working || changingMode;
+    }
+    for (const button of document.querySelectorAll('[data-workspace]:not([data-workspace="monitor"])')) {
+      button.disabled = working || changingMode;
+    }
+    el("open-rule-history").disabled = working || busy || !api;
     parameterEditor.status();
     if (home.unknown && el("reveal")) el("reveal").disabled = el("restore-visibility").disabled = true;
-    el("current").dataset.verified = String(!!current);
-    el("live-plan").setAttribute("aria-label", "当前启用 · " + (current?.name || "无法确认") + " · " + reason());
-    el("reason").textContent = reason();
+    const verified = !!current && !unknown;
+    const currentName = verified ? current.name : unknown ? "当前计划未确认" :
+      planStatus === "loading" ? "正在核对…" : "无法确认";
+    const currentReason = verified ? reason() : "请刷新并核对系统状态";
+    el("current").dataset.verified = String(verified);
+    el("current").querySelector(".status-title").textContent = verified ? "当前启用" : "待核对";
+    el("active-plan").textContent = currentName;
+    el("live-plan").setAttribute("aria-label", (verified ? "当前启用 · " : "电源计划 · ") + currentName + " · " + currentReason);
+    el("reason").textContent = currentReason;
     el("verify").hidden = !unknown && !["failed", "partial"].includes(planStatus);
     el("verify").disabled = busy || working;
     el("refresh").hidden = !el("verify").hidden;
     el("live-plan").disabled = busy || working;
-    if (unknown) el("active-plan").textContent = "当前计划未确认";
     const back = el("return-drafts");
     const drafts = parameters.dirtyPages();
     back.hidden = !drafts.length || (root.dataset.mode === "pro" && !drafts.some(p => p.deleted));
@@ -172,13 +231,14 @@ window.workspace = (() => {
         return active()?.id === previous.to ? "已恢复“" + target.name + "”。" : "恢复后未能核对，请刷新。";
       }), "恢复到");
     } else setPrevious(restore);
-    const summary = home.summary || (api?.home_status ? "正在读取规则状态…" : "自动切换已关闭");
+    const summary = home.summary || (api?.home_status ? "正在读取规则状态…" : "自动切换状态不可用");
     const target = state.enabled ? "→ " + (find(state.target)?.name || "待核对") : "";
     const configure = el("configure-rule");
     const off = state.enabled === false && !home.unknown && !state.paused && !state.issue;
     const waiting = state.enabled && !state.engaged && !state.paused && !state.issue && !home.unknown;
-    el("automation").hidden = off || !state.enabled && !state.paused && !state.issue;
+    el("automation").hidden = root.dataset.mode === "pro" && (off || !state.enabled && !state.paused && !state.issue);
     el("rule-summary").textContent = waiting && narrow.matches ? "等待应用" : summary;
+    el("workspace-rule-state").textContent = target ? summary + " " + target : summary;
     el("rule-target").textContent = target;
     configure.dataset.waiting = String(!!waiting);
     if (el("rule-runtime")) el("rule-runtime").textContent = summary;
@@ -193,7 +253,7 @@ window.workspace = (() => {
       const key = button.dataset.preset;
       const pressed = scenario?.key === key;
       const copies = Object.entries(home.copies || {}).filter(([id, info]) => info.preset === key && find(id));
-      const now = copies.find(([id]) => current?.id === id);
+      const now = verified ? copies.find(([id]) => current.id === id) : null;
       const badges = [];
       if (pressed) badges.push("已选中");
       if (now) badges.push("当前启用");
@@ -595,10 +655,23 @@ window.workspace = (() => {
     if (action === "behavior" || action === "settings") return tool(action);
   }
 
+  function filterTasks() {
+    const query = el("workspace-search").value.toLocaleLowerCase().trim();
+    const words = query ? query.split(/\s+/u) : [];
+    let matches = 0;
+    for (const task of el("workspace-overview-tasks").children) {
+      const searchable = (task.textContent + " " + task.dataset.keywords).toLocaleLowerCase();
+      task.hidden = words.some(word => !searchable.includes(word));
+      if (!task.hidden) matches++;
+    }
+    el("workspace-search-result").textContent = !query ? "" : matches ? `找到 ${matches} 项功能。` : "未找到功能。参数名称或 GUID 请在高级设置中搜索。";
+  }
+
   function init() {
     parameterEditor.init();
     preferences.init();
     layout();
+    el("workspace-search").oninput = filterTasks;
     el("mode-normal").onclick = () => mode("normal");
     el("mode-pro").onclick = () => mode("pro");
     el("return-drafts").onclick = continueEditing;
@@ -613,6 +686,7 @@ window.workspace = (() => {
       });
     };
     el("live-plan").onclick = statusPanel;
+    el("open-rule-history").onclick = statusPanel;
     el("control-rule").onclick = ruleControl;
     el("verify").onclick = refreshPlans;
     el("cancel-preview").onclick = () => cancelPreview();
@@ -624,12 +698,11 @@ window.workspace = (() => {
       el("back-to-plan").focus();
     };
     el("back-to-plan").onclick = () => showDetail();
-    el("show-monitor").onclick = () => {
-      screen = "monitor";
-      layout();
-      el("back-monitor").focus();
-    };
-    el("back-monitor").onclick = () => { showDetail(false); el("show-monitor").focus(); };
+    for (const button of document.querySelectorAll("[data-workspace]")) {
+      button.onclick = () => openWorkspace(button.dataset.workspace, button);
+    }
+    el("show-monitor").onclick = () => openWorkspace("monitor", el("show-monitor"));
+    el("back-monitor").onclick = backFromMonitor;
     for (const [id, dialog] of [["manage-plan", "management"], ["more-tools", "tools-menu"]]) {
       el(id).onclick = () => { el(dialog).showModal(); syncMonitor(); };
       el(dialog).addEventListener("close", syncMonitor);
@@ -638,7 +711,7 @@ window.workspace = (() => {
       if (e.key !== "Escape" || working || e.defaultPrevented || document.querySelector("dialog[open]")) return;
       if (scenario) { e.preventDefault(); cancelPreview(); }
       else if (screen === "monitor") el("back-monitor").click();
-      else if (el("pro-view").dataset.pane === "plans") showDetail();
+      else if (screen === "plans" && el("pro-view").dataset.pane === "plans") showDetail();
     });
     narrow.addEventListener("change", () => { layout(); renderStatus(); });
     window.addEventListener("focus", checkOnReturn);
