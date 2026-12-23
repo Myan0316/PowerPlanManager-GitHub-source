@@ -226,6 +226,12 @@ class PlanApi:
 
         return ReadOnlyQueries().get_cpu_topology()
 
+    def preview_cpu_coordinates(self, shown, selected):
+        """Compare active logical processor coordinates in the local desktop only."""
+        from core.cpu_selection_preview import preview_cpu_coordinates
+
+        return preview_cpu_coordinates(shown, selected, read=self.get_cpu_topology)
+
     def review_plan_locally(self, plan_id):
         from core.read_queries import ReadOnlyQueries
 

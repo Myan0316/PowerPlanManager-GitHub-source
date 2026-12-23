@@ -24,7 +24,7 @@ function fixture() {
       {core_index:2, smt:false, efficiency_class:102, logical_processors:[{group_id:1, processor_number:7}]},
     ],
   };
-  const state = window.fixture = {calls:[], operations:[], behavior:"available", pending:[]};
+  const state = window.fixture = {calls:[], operations:[], behavior:"available", pending:[], savedTopology:payload};
   window.pywebview = {api:{
     operation: async (action, options) => {
       state.operations.push([action, options]);
@@ -162,6 +162,71 @@ function fixture() {
     await expectStatus("当前桌面连接不支持读取 CPU 拓扑。");
     await expectCleared();
     assert.deepEqual(await calls(), [[], [], [], [], [], [], [], []]);
+    await page.keyboard.press("Escape");
+    await modal.waitFor({state:"hidden"});
+    await page.evaluate(() => {
+      window.fixture.behavior = "available";
+      window.fixture.checks = [];
+      window.fixture.checkResolvers = [];
+      window.fixture.coordinateTopologyReads = 0;
+      window.pywebview.api.get_cpu_topology = async () => {
+        window.fixture.coordinateTopologyReads++;
+        return window.fixture.savedTopology;
+      };
+      window.pywebview.api.preview_cpu_coordinates = (shown, selected) => {
+        window.fixture.checks.push([shown, selected]);
+        return new Promise(resolve => window.fixture.checkResolvers.push(resolve));
+      };
+    });
+    await open();
+    const check = modal.getByRole("button", {name:"核对所选逻辑处理器"});
+    const box = group => modal.getByRole("checkbox", {name:`组 ${group} · 逻辑处理器 0`});
+    const checkStatus = modal.locator("#cpu-coordinate-status");
+    const expand = async () => {
+      await groups.nth(0).locator("summary").click();
+      await groups.nth(1).locator("summary").click();
+    };
+    const resolveCheck = (index, response) => page.evaluate(([i, value]) => window.fixture.checkResolvers[i](value),
+                                                           [index, response]);
+    await expectStatus("已读取 CPU 拓扑。");
+    await expand();
+    assert.equal(await check.isDisabled(), true);
+    await box(0).focus();
+    await page.keyboard.press("Space");
+    await box(1).focus();
+    await page.keyboard.press("Space");
+    assert.equal(await page.evaluate(() => window.fixture.checks.length), 0);
+    assert.equal(await page.evaluate(() => window.fixture.coordinateTopologyReads), 1);
+    await check.focus();
+    await page.keyboard.press("Enter");
+    assert.deepEqual(await page.evaluate(() => window.fixture.checks[0][1]), [[0,0],[1,0]]);
+    await box(0).uncheck();
+    await check.click();
+    assert.deepEqual(await page.evaluate(() => window.fixture.checks[1][1]), [[1,0]]);
+    await resolveCheck(1, {status:"verified", count:1});
+    await checkStatus.getByText("已核对 1 个当前可见的逻辑处理器。未分配给任何程序。").waitFor();
+    await resolveCheck(0, {status:"unverified", reason:"topology_changed"});
+    assert.match(await checkStatus.textContent(), /已核对 1 个/);
+    await check.click();
+    await page.evaluate(() => {
+      document.getElementById("cpu-topology-dialog").close();
+      document.getElementById("tools-menu").showModal();
+      document.getElementById("show-cpu-topology").click();
+    });
+    await expectStatus("已读取 CPU 拓扑。");
+    await resolveCheck(2, {status:"verified", count:1});
+    assert.equal(await checkStatus.textContent(), "");
+    await expand();
+    await box(0).check();
+    await check.click();
+    await resolveCheck(3, {status:"unverified", reason:"topology_changed"});
+    await checkStatus.getByText("无法核对选择，请重新读取拓扑并选择。").waitFor();
+    assert.equal(await box(0).isDisabled(), true);
+    assert.equal(await check.isDisabled(), true);
+    assert.equal(await modal.evaluate(element => element.scrollWidth <= element.clientWidth), true);
+    await page.clock.fastForward(6000);
+    assert.equal(await page.evaluate(() => window.fixture.checks.length), 4);
+    assert.equal(await page.evaluate(() => window.fixture.coordinateTopologyReads), 2);
     assert.deepEqual(await page.evaluate(() => window.fixture.operations.map(item => item[0])), ["appearance"]);
     assert.deepEqual(errors, []);
     console.log("Read-only CPU topology UI: keyboard, narrow layout, multi-group, unknown labels, reload and stale/failure checks passed.");

@@ -16,3 +16,10 @@
 #cpu-topology-result ul { padding-inline-start: 1.35rem; }
 #cpu-topology-result li { padding-block: .1rem; }
 #reload-cpu-topology[aria-disabled=true] { opacity: .6; cursor: default; }
+#cpu-topology-result .cpu-coordinate-option {
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+  margin-inline: .35rem;
+  margin-block: .2rem;
+}

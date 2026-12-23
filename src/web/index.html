@@ -109,6 +109,11 @@
     <p id="cpu-topology-description">仅查看 Windows 当前报告的活动核心和逻辑处理器，不修改系统设置。</p>
     <p id="cpu-topology-status" role="status"></p>
     <div id="cpu-topology-result" hidden></div>
+    <div id="cpu-coordinate-preview" hidden>
+      <p>可在各组选择编号并重新核对。此操作不绑定处理器，不修改任何程序。</p>
+      <button id="check-cpu-coordinates" type="button" disabled>核对所选逻辑处理器</button>
+      <p id="cpu-coordinate-status" role="status"></p>
+    </div>
     <button id="reload-cpu-topology" type="button">重新读取</button>
   </dialog>
   <section id="monitor-view" hidden aria-labelledby="monitor-title">

@@ -8,8 +8,23 @@
   const status = byId("cpu-topology-status");
   const result = byId("cpu-topology-result");
   const reload = byId("reload-cpu-topology");
+  const preview = byId("cpu-coordinate-preview");
+  const check = byId("check-cpu-coordinates");
+  const checkedStatus = byId("cpu-coordinate-status");
   let request = 0;
+  let checkRequest = 0;
+  let shown;
+  let checking = false;
+  let mustReload = false;
+  const selected = new Map();
   let loading = false;
+
+  function resetCheck() {
+    checkRequest++;
+    checking = false;
+    check.disabled = mustReload || !selected.size;
+    checkedStatus.textContent = selected.size ? `已选择 ${selected.size} 个逻辑处理器，尚未核对。` : "";
+  }
 
   function node(tag, content) {
     const value = document.createElement(tag);
@@ -27,11 +42,30 @@
       : "核心序号仅供本次查看。");
     note.className = "muted";
     const byGroup = new Map(groups.map(group => [group.group_id, []]));
+    const checker = typeof window.pywebview?.api?.preview_cpu_coordinates === "function";
     for (const core of snapshot.cores) {
       const processors = core.logical_processors;
       const groupId = processors[0].group_id;
       const numbers = processors.map(processor => processor.processor_number);
-      byGroup.get(groupId).push(node("li", `核心 ${core.core_index}：逻辑处理器 ${numbers.join("、")}`));
+      const row = document.createElement("li");
+      row.append(node("span", `核心 ${core.core_index}：逻辑处理器 ${numbers.join("、")}`));
+      if (checker) for (const number of numbers) {
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.setAttribute("aria-label", `组 ${groupId} · 逻辑处理器 ${number}`);
+        const label = document.createElement("label");
+        label.className = "cpu-coordinate-option";
+        label.append(checkbox, node("span", `选择 ${number}`));
+        checkbox.addEventListener("change", () => {
+          if (shown !== snapshot || mustReload || !dialog.open) return;
+          const key = `${groupId}:${number}`;
+          if (checkbox.checked) selected.set(key, [groupId, number]);
+          else selected.delete(key);
+          resetCheck();
+        });
+        row.append(label);
+      }
+      byGroup.get(groupId).push(row);
     }
     const details = groups.map(group => {
       const panel = document.createElement("details");
@@ -42,6 +76,8 @@
     });
     result.replaceChildren(heading, smt, unknown, note, ...details);
     result.hidden = false;
+    shown = snapshot;
+    preview.hidden = !checker;
   }
 
   function valid(snapshot) {
@@ -69,9 +105,46 @@
   const failed = "暂时无法读取 CPU 拓扑，请重新读取。";
 
   function clear() {
+    shown = undefined;
+    selected.clear();
+    mustReload = false;
+    resetCheck();
+    preview.hidden = true;
     result.hidden = true;
     result.replaceChildren();
   }
+
+  check.addEventListener("click", async () => {
+    const bridge = window.pywebview?.api;
+    if (!shown || checking || mustReload || !selected.size || !dialog.open ||
+        document.documentElement.dataset.mode !== "pro" ||
+        typeof bridge?.preview_cpu_coordinates !== "function") return;
+    const id = ++checkRequest;
+    const coordinates = [...selected.values()];
+    checking = true;
+    checkedStatus.textContent = "正在重新读取拓扑并核对…";
+    const current = () => id === checkRequest && dialog.open && document.documentElement.dataset.mode === "pro";
+    try {
+      const outcome = await bridge.preview_cpu_coordinates(shown, coordinates);
+      if (!current()) return;
+      if (outcome?.status === "verified" && outcome.count === coordinates.length) {
+        checkedStatus.textContent = `已核对 ${coordinates.length} 个当前可见的逻辑处理器。未分配给任何程序。`;
+        return;
+      }
+    } catch {
+      if (!current()) return;
+    } finally {
+      if (current()) checking = false;
+    }
+    mustReload = true;
+    selected.clear();
+    for (const box of result.querySelectorAll("input[type=checkbox]")) {
+      box.checked = false;
+      box.disabled = true;
+    }
+    check.disabled = true;
+    checkedStatus.textContent = "无法核对选择，请重新读取拓扑并选择。";
+  });
 
   function invalidate() {
     request++;
