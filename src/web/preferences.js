@@ -839,7 +839,8 @@ const preferences = (() => {
           const reasons = {
             all_launches_not_fenced: "尚未把所有启动路径纳入同一写入互斥。",
             runtime_not_connected: "多规则运行器尚未接管旧规则。",
-            journal_not_connected: "写入日志尚未接入桌面启动恢复。",
+            journal_not_connected: "尚未接入多规则日志的本机恢复确认。",
+            startup_recovery_required: "已触发启动写入保护，普通刷新不能解除。",
             journal_provenance_unverified: "无法确认过去是否启用过多规则；没有日志也不能视为安全。",
             session_lease_unverified: "本次会话缺少已核对的试验租约。",
             candidate_not_verified: "缺少已核对且仍停用的待用配置。",

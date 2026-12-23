@@ -21,7 +21,7 @@ from desktop.authorization import ParameterGrant
 from desktop.autoswitch import AutoSwitcher
 from desktop.draft_copy_preflight import CopyPreflight
 from desktop.operations import SYSTEM32, execute
-from desktop import login, recovery
+from desktop import login, recovery, rule_startup_guard
 
 MUTATING_ACTIONS = {
     "copy", "rename", "delete", "save", "saveBatch", "reveal", "restoreVisibility", "createPreset",
@@ -38,6 +38,8 @@ class PlanApi:
         self._appearance_lock = threading.Lock()
         self._unknown_state = False
         self._pending_recovery = None
+        self._rule_startup_blocker = None
+        self._check_rule_startup()
         self._previous = None
         self._batches = {}
         self._reconciled_batch = None
@@ -78,11 +80,20 @@ class PlanApi:
         self._startup = {}
         self._last_batch = None
 
+    def _check_rule_startup(self):
+        # Latch startup evidence separately: ordinary plan refresh only
+        # reconciles writes made through the existing PlanApi in this process.
+        if self._rule_startup_blocker is None:
+            current = rule_startup_guard.read_startup_status()
+            if current != rule_startup_guard.CLEAR:
+                self._rule_startup_blocker = current
+        return self._rule_startup_blocker is None
+
     @contextmanager
     def _background_guard(self):
         acquired = self._lock.acquire(blocking=False)
         try:
-            yield acquired and not self._unknown_state and not self._closing
+            yield acquired and not self._unknown_state and not self._closing and self._check_rule_startup()
         finally:
             if acquired:
                 self._lock.release()
@@ -113,7 +124,8 @@ class PlanApi:
     def _configure(self):
         config = self._settings["AutoSwitch"]
         self._switcher.configure(config)
-        if config["Enabled"] and self._ready and self._allow_background and not self._closing:
+        if (config["Enabled"] and self._ready and self._allow_background and not self._closing
+                and not self._unknown_state and self._check_rule_startup()):
             self._switcher.resume()
             self._switcher.start()
         elif not config["Enabled"]:
@@ -636,10 +648,13 @@ class PlanApi:
             root = data_directory()
         except (OSError, RuntimeError, ValueError):
             root = None
+        if self._rule_startup_blocker is not None:
+            journal_status = self._rule_startup_blocker
         if root is not None:
             # This app has no independently proven durable startup provenance.
             # In particular the absence of a journal does not prove clean history.
-            journal_status = RuleWriteJournal(root / JOURNAL_FILENAME).startup(known_active=None).status
+            if self._rule_startup_blocker is None:
+                journal_status = RuleWriteJournal(root / JOURNAL_FILENAME).startup(known_active=None).status
             store = RuleCandidateStore(root / "staged-auto-rules.json")
             try:
                 observed, candidate = store.read()
@@ -678,6 +693,8 @@ class PlanApi:
             blockers.append("session_lease_unverified")
         if journal_status == "invalid_provenance":
             blockers.append("journal_provenance_unverified")
+        if self._rule_startup_blocker is not None:
+            blockers.append("startup_recovery_required")
         if candidate_status != "verified_snapshot":
             blockers.append("candidate_not_verified")
         if legacy_status == "round_active":
@@ -749,9 +766,12 @@ class PlanApi:
         status = self._switcher.status()
         history = list(self._history.copy())
         conflict = possible_plan_conflict(history, now_ms=int(datetime.now(timezone.utc).timestamp() * 1000))
-        return {"settings": self._settings, "status": status, "issue": self._config_issue,
-                "summary": self._summary(status), "unknown": self._unknown_state,
-                "explanation": explain(status, unknown=self._unknown_state, config_issue=self._config_issue),
+        blocker = self._rule_startup_blocker
+        issue = rule_startup_guard.BLOCKED_MESSAGE if blocker else self._config_issue
+        unknown = self._unknown_state or blocker is not None
+        return {"settings": self._settings, "status": status, "issue": issue,
+                "summary": self._summary(status), "unknown": unknown,
+                "explanation": explain(status, unknown=unknown, config_issue=issue),
                 "previous": self._previous, "copies": self._copies,
                 "planConflict": conflict, "history": list(reversed(history))}
 
@@ -769,6 +789,8 @@ class PlanApi:
 
     def _summary(self, status):
         rule = self._settings["AutoSwitch"]
+        if self._rule_startup_blocker is not None:
+            return "启动写入保护 · 待核对多规则日志"
         if self._unknown_state:
             return "结果未确认，请刷新并核对"
         if status["paused"]:
@@ -941,6 +963,8 @@ class PlanApi:
             self._lock.release()
 
     def _require_known_state(self):
+        if not self._check_rule_startup():
+            raise RuntimeError(rule_startup_guard.BLOCKED_MESSAGE)
         if self._unknown_state:
             raise RuntimeError(
                 "上次写操作的结果未确认，已阻止新的写入。请先刷新并核对"
@@ -1011,6 +1035,7 @@ class PlanApi:
                 self._verify_pending_write(plans)
             except RuntimeError as error:
                 return {"status": "partial", "plans": plans, "message": str(error)}
+            self._check_rule_startup()
             if not self._ready:
                 self._ready = True
                 self._configure()
@@ -1027,7 +1052,9 @@ class PlanApi:
                     p["id"] == self._previous["from"] and p["active"] for p in plans):
                 self._previous = None
             reconciled, self._reconciled_batch = self._reconciled_batch, None
-            return {"status": "ready", "plans": plans, "message": "",
+            # Inventory is genuinely complete even while writes are inhibited.
+            message = rule_startup_guard.BLOCKED_MESSAGE if self._rule_startup_blocker else ""
+            return {"status": "ready", "plans": plans, "message": message,
                     "reconciled": reconciled}
 
     def active_plan(self):
