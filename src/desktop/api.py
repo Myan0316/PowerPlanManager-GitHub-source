@@ -22,6 +22,9 @@ from desktop.draft_copy_preflight import CopyPreflight
 from desktop.operations import SYSTEM32, execute
 from desktop import login, recovery, rule_startup_guard
 
+HELPER_DRAIN_MESSAGE = "Windows 授权进程尚未确认退出；已暂停电源写入，请稍后核对。"
+
+
 MUTATING_ACTIONS = {
     "copy", "rename", "delete", "save", "saveBatch", "reveal", "restoreVisibility", "createPreset",
 }
@@ -92,7 +95,8 @@ class PlanApi:
     def _background_guard(self):
         acquired = self._lock.acquire(blocking=False)
         try:
-            yield acquired and not self._unknown_state and not self._closing and self._check_rule_startup()
+            yield (acquired and not self._unknown_state and not self._closing
+                   and self._check_rule_startup() and elevation.helper_drain_confirmed())
         finally:
             if acquired:
                 self._lock.release()
@@ -124,7 +128,8 @@ class PlanApi:
         config = self._settings["AutoSwitch"]
         self._switcher.configure(config)
         if (config["Enabled"] and self._ready and self._allow_background and not self._closing
-                and not self._unknown_state and self._check_rule_startup()):
+                and not self._unknown_state and self._check_rule_startup()
+                and elevation.helper_drain_confirmed()):
             self._switcher.resume()
             self._switcher.start()
         elif not config["Enabled"]:
@@ -140,7 +145,9 @@ class PlanApi:
         with self._monitor_lock:
             self._monitor_paused = True
             self._close_monitor()
-        return drained
+        # Any helper whose exit wasn't proved during a write keeps its exact
+        # handle. Closing the widget must not grant an affirmative drain.
+        return drained is True and elevation.helper_drain_confirmed()
 
     def _close_monitor(self):
         if self._monitor is not None:
@@ -766,10 +773,13 @@ class PlanApi:
         history = list(self._history.copy())
         conflict = possible_plan_conflict(history, now_ms=int(datetime.now(timezone.utc).timestamp() * 1000))
         blocker = self._rule_startup_blocker
-        issue = rule_startup_guard.BLOCKED_MESSAGE if blocker else self._config_issue
-        unknown = self._unknown_state or blocker is not None
+        helper_uncertain = not elevation.helper_drain_confirmed()
+        issue = (rule_startup_guard.BLOCKED_MESSAGE if blocker else
+                 HELPER_DRAIN_MESSAGE if helper_uncertain else self._config_issue)
+        unknown = self._unknown_state or blocker is not None or helper_uncertain
         return {"settings": self._settings, "status": status, "issue": issue,
-                "summary": self._summary(status), "unknown": unknown,
+                "summary": ("授权进程退出未确认" if helper_uncertain and not blocker else self._summary(status)),
+                "unknown": unknown,
                 "explanation": explain(status, unknown=unknown, config_issue=issue),
                 "previous": self._previous, "copies": self._copies,
                 "planConflict": conflict, "history": list(reversed(history))}
@@ -964,6 +974,8 @@ class PlanApi:
     def _require_known_state(self):
         if not self._check_rule_startup():
             raise RuntimeError(rule_startup_guard.BLOCKED_MESSAGE)
+        if not elevation.helper_drain_confirmed():
+            raise RuntimeError(HELPER_DRAIN_MESSAGE)
         if self._unknown_state:
             raise RuntimeError(
                 "上次写操作的结果未确认，已阻止新的写入。请先刷新并核对"
@@ -990,6 +1002,8 @@ class PlanApi:
 
     def _verify_pending_write(self, plans):
         if self._unknown_state:
+            if not elevation.helper_drain_confirmed():
+                raise RuntimeError(HELPER_DRAIN_MESSAGE)
             try:
                 target = self._pending_recovery
                 result = recovery.verify(target, plans)

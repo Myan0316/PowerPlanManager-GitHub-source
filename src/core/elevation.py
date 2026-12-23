@@ -785,7 +785,7 @@ class HelperProcess:
 
     def wait(self, milliseconds: int) -> bool:
         if not self.handle:
-            return True
+            return False  # A discarded handle is not proof of child exit.
         return _kernel32.WaitForSingleObject(
             self.handle, milliseconds
         ) == 0
@@ -809,10 +809,65 @@ class HelperProcess:
     def close(self) -> None:
         if self._closed:
             return
+        if self.handle and not _kernel32.CloseHandle(self.handle):
+            raise OSError("Unable to close the verified helper handle.")
+        self.handle = None
         self._closed = True
-        if self.handle:
-            _kernel32.CloseHandle(self.handle)
-            self.handle = None
+
+
+# Retain exact owned handles on uncertain teardown. They are never reopened
+# by PID, discarded merely on TerminateProcess, or waited on indefinitely.
+# This is process-local evidence: the operating system closes our handles
+# when this desktop exits. It is not a fence against an orphan after exit.
+_DEFERRED_HELPERS: dict[int, HelperProcess] = {}
+_HELPER_DRAIN_LOCK = threading.Lock()
+_helper_handle_unavailable = False
+
+
+def _wait_proved_exit(process: HelperProcess, milliseconds: int) -> bool:
+    try:
+        return process.wait(milliseconds) is True
+    except Exception:
+        return False
+
+
+def _close_proved(process: HelperProcess) -> bool:
+    try:
+        process.close()
+        return True
+    except Exception:
+        return False
+
+
+def _finish_helper(process: HelperProcess, first_wait: int) -> tuple[bool, bool]:
+    exited_before_termination = _wait_proved_exit(process, first_wait)
+    exited = exited_before_termination
+    if not exited:
+        try:
+            process.terminate()
+        except Exception:
+            pass  # A failed termination attempt is not exit proof.
+        exited = _wait_proved_exit(process, 1000)
+    if exited and _close_proved(process):
+        return True, exited_before_termination
+    with _HELPER_DRAIN_LOCK:
+        _DEFERRED_HELPERS[id(process)] = process
+    return False, exited_before_termination
+
+
+def helper_drain_confirmed() -> bool:
+    """Nonblocking reap: only a signalled, owned process handle proves exit."""
+    with _HELPER_DRAIN_LOCK:
+        for identity, process in tuple(_DEFERRED_HELPERS.items()):
+            if _wait_proved_exit(process, 0) and _close_proved(process):
+                del _DEFERRED_HELPERS[identity]
+        return not _DEFERRED_HELPERS and not _helper_handle_unavailable
+
+
+def _note_missing_helper_handle():
+    global _helper_handle_unavailable
+    with _HELPER_DRAIN_LOCK:
+        _helper_handle_unavailable = True
 
 
 def _helper_command(config: SessionConfig, pipe_name: str, session_id: str,
@@ -877,12 +932,18 @@ def launch_helper(config: SessionConfig, pipe_name: str, session_id: str,
             raise ElevationCancelled(
                 "已取消 Windows 授权，未执行写入；草稿已保留。"
             )
+        _note_missing_helper_handle()
         raise ElevationStartFailed("Windows 授权进程未返回有效句柄。")
-    pid = int(_kernel32.GetProcessId(info.hProcess))
-    if not pid:
-        _close(info.hProcess)
+    process = HelperProcess(info.hProcess, 0)
+    try:
+        process.pid = int(_kernel32.GetProcessId(info.hProcess))
+    except BaseException:
+        _finish_helper(process, 0)
+        raise
+    if not process.pid:
+        _finish_helper(process, 0)
         raise ElevationStartFailed("无法获取 Windows 授权进程标识。")
-    return HelperProcess(info.hProcess, pid)
+    return process
 
 
 def request_message(session_id: str, seq: int, expires: int, command: str,
@@ -964,6 +1025,8 @@ class ElevationClient:
         self.pipe_name = new_pipe_name()
         self._pipe = None
         self._process: HelperProcess | None = None
+        self._process_lock = threading.Lock()
+        self._drain_unconfirmed = False
         self._seq = 0
         self._timed_out = False
         self._timer: threading.Timer | None = None
@@ -974,6 +1037,8 @@ class ElevationClient:
             raise ElevationProtocolError(
                 "当前进程已具有管理员权限，不会递归请求授权。"
             )
+        if not helper_drain_confirmed():
+            raise ElevationStartFailed("上一次 Windows 授权进程尚未确认退出，没有启动新的授权进程。")
         self._process = launch_helper(
             self.config, self.pipe_name, self.session_id, self.expires
         )
@@ -983,19 +1048,14 @@ class ElevationClient:
                 timeout=self.connect_timeout,
             )
         except ElevationConnectTimeout:
-            exited = self._process.wait(1000)
-            self._process.terminate()
-            self._process.close()
-            self._process = None
+            _, exited = self._drain_process(1000)
             if exited:
                 raise ElevationStartFailed(
                     "Windows 授权进程启动后异常退出，未执行写入。"
                 )
             raise
-        except Exception:
-            self._process.terminate()
-            self._process.close()
-            self._process = None
+        except BaseException:
+            self._drain_process(0)
             raise
         self._started = True
         return self
@@ -1048,25 +1108,32 @@ class ElevationClient:
 
     def _on_timeout(self) -> None:
         self._timed_out = True
-        if self._process:
-            # The helper is idle or stuck.  Terminating only bounds cleanup;
-            # the caller still reports the result as unconfirmed.
-            self._process.terminate()
+        with self._process_lock:
+            if self._process:
+                # Termination bounds cleanup; it does not confirm write or exit.
+                self._process.terminate()
 
-    def close(self) -> None:
+    def _drain_process(self, first_wait: int) -> tuple[bool, bool]:
+        with self._process_lock:
+            if self._process is None:
+                return not self._drain_unconfirmed, False
+            drained, exited = _finish_helper(self._process, first_wait)
+            self._process = None  # deferred registry now owns an unproved handle
+            self._drain_unconfirmed = not drained
+            return drained, exited
+
+    def close(self) -> bool:
         if self._timer:
             self._timer.cancel()
             self._timer = None
-        if self._pipe:
-            _close(self._pipe)
-            self._pipe = None
-        if self._process:
-            if not self._process.wait(2000):
-                self._process.terminate()
-                self._process.wait(1000)
-            self._process.close()
-            self._process = None
         self._started = False
+        try:
+            if self._pipe:
+                _close(self._pipe)
+        finally:
+            self._pipe = None
+            drained, _ = self._drain_process(2000)
+        return drained
 
     def __enter__(self) -> "ElevationClient":
         return self.start()
@@ -1082,7 +1149,7 @@ __all__ = [
     "ElevationCrashed", "ElevationProtocolError", "ElevationDenied",
     "ElevationPolicyDenied", "ElevationValidationError",
     "OperationStateChanged", "ElevationUnconfirmed", "PrimitiveDenied",
-    "SessionConfig", "ElevationClient", "is_process_elevated",
+    "SessionConfig", "ElevationClient", "is_process_elevated", "helper_drain_confirmed",
     "current_identity", "process_identity", "create_server_pipe",
     "connect_server_pipe", "verify_client", "connect_pipe", "read_frame",
     "write_frame", "request_message", "response_message",

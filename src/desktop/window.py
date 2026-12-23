@@ -59,5 +59,5 @@ def run(*, instance=None, started=None, timings=None):
         if not drained:
             # Do not transfer ownership while this process has not verified
             # its writer drain. This does not prove child exit after a crash.
-            raise RuntimeError("自动规则尚未完全停止，写入租约将保留到进程退出。")
+            raise RuntimeError("自动规则或 Windows 授权进程尚未确认停止，写入租约将保留到本进程退出。")
         lease.close_after_shutdown()
