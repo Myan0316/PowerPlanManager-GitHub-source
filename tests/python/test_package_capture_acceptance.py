@@ -15,7 +15,7 @@ def fixture():
              "session": "private-session-A", "target": "cpu.package", "unit": "°C",
              "value": 53.125, "session_started_at_ms": 990, "observed_at_ms": 1_000}
     advances = {**first, "observed_at_ms": 1_020}
-    restarted = {**first, "session": "private-session-B", "session_started_at_ms": 1_155,
+    restarted = {**first, "session": "private-session-B", "session_started_at_ms": 1_141,
                  "observed_at_ms": 1_160, "value": 57.125}
     events = [(1_001, first, "initial"),
               (1_021, advances, "same_value_advance"),
@@ -91,6 +91,16 @@ class PackageCaptureAcceptanceTests(unittest.TestCase):
         trace["events"][5]["measurement"].update(session="private-session-A", session_started_at_ms=990)
         self.assertEqual(assess_trace(encode(trace))["reason"], "session_did_not_change")
 
+    def test_restart_must_start_strictly_after_the_exit_receipt(self):
+        for started in (1_139, 1_140):
+            with self.subTest(started=started):
+                trace = fixture()
+                for index in (5, 7):
+                    trace["events"][index]["measurement"]["session_started_at_ms"] = started
+                result = assess_trace(encode(trace))
+                self.assertEqual((result["status"], result["reason"], result["phase"]),
+                                 ("trace_rejected", "session_did_not_start_after_exit", "new_session"))
+
     def test_invalid_sensors_shapes_and_bounds_fail_closed(self):
         duplicate = encode(fixture()).replace(b'"schema_version": 1', b'"schema_version": 1, "schema_version": 1')
         traces = [b"", b" " * (MAX_BYTES + 1), duplicate, b'{"events":[NaN]}',
@@ -121,6 +131,20 @@ class PackageCaptureAcceptanceTests(unittest.TestCase):
         self.assertEqual(run(b"x" * (MAX_BYTES + 1))[1]["reason"], "trace_empty_or_over_limit")
         code, result = run(b"", "https://private.example/path")
         self.assertEqual((code, result["reason"]), (2, "use_stdin_without_arguments"))
+
+    def test_real_subprocess_closed_or_missing_stdin_fails_without_traceback(self):
+        for setup in ("sys.stdin.close()", "sys.stdin = None"):
+            for args, reason in (([], "trace_input_unavailable"),
+                                 (["private-argument"], "use_stdin_without_arguments")):
+                with self.subTest(setup=setup, args=args):
+                    command = ("import sys; " + setup
+                               + "; from core.package_capture_acceptance import main; raise SystemExit(main())")
+                    result = subprocess.run([sys.executable, "-B", "-c", command, *args], cwd=support.SRC,
+                                            input=b"", capture_output=True, timeout=10)
+                    self.assertEqual((result.returncode, result.stderr), (2, b""))
+                    self.assertEqual(json.loads(result.stdout), {"status": "trace_rejected",
+                                     "provenance": "unverified", "live_support": False,
+                                     "reason": reason, "phase": None})
 
 
 if __name__ == "__main__":

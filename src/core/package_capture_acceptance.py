@@ -66,7 +66,7 @@ def assess_trace(raw):
         return _report("trace_rejected", "invalid_trace")
 
     previous_receipt = -1
-    first = advanced = restarted = None
+    first = advanced = restarted = exit_receipt = None
     for event, (phase, status, reason) in zip(trace["events"], PHASES):
         if (type(event) is not dict or set(event) != _EVENT_FIELDS or event["phase"] != phase
                 or not _tick(event["receipt_time_ms"]) or event["receipt_time_ms"] <= previous_receipt):
@@ -96,9 +96,13 @@ def assess_trace(raw):
             advanced = measurement
         elif phase == "responsive_but_frozen" and measurement != advanced:
             return _report("trace_rejected", "not_the_frozen_measurement", phase)
+        elif phase == "provider_exit":
+            exit_receipt = previous_receipt
         elif phase == "new_session":
             if measurement.session == first.session:
                 return _report("trace_rejected", "session_did_not_change", phase)
+            if measurement.session_started_at_ms <= exit_receipt:
+                return _report("trace_rejected", "session_did_not_start_after_exit", phase)
             restarted = measurement
         elif phase == "retired_session_replay" and measurement != advanced:
             return _report("trace_rejected", "not_the_original_retired_measurement", phase)
@@ -109,15 +113,16 @@ def assess_trace(raw):
 
 def main(argv=None, *, stream=None, output=None):
     """Read bounded UTF-8 JSON from stdin only; never open a supplied path or URL."""
-    stream = sys.stdin.buffer if stream is None else stream
     if (sys.argv[1:] if argv is None else argv):
         result = _report("trace_rejected", "use_stdin_without_arguments")
-    elif stream.isatty():
-        result = _report("trace_rejected", "trace_input_required")
     else:
         try:
-            result = assess_trace(stream.read(MAX_BYTES + 1))
-        except OSError:
+            stream = sys.stdin.buffer if stream is None else stream
+            if stream.isatty():
+                result = _report("trace_rejected", "trace_input_required")
+            else:
+                result = assess_trace(stream.read(MAX_BYTES + 1))
+        except (AttributeError, OSError, ValueError):
             result = _report("trace_rejected", "trace_input_unavailable")
     print(json.dumps(result, ensure_ascii=True), file=sys.stdout if output is None else output)
     return 0 if result["status"] == "trace_contract_passed_provenance_unverified" else 2
