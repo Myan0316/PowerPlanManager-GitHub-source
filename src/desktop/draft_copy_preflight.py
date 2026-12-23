@@ -72,6 +72,22 @@ class CopyPreflight:
         with self._lock:
             return deepcopy(self._receipts.get(token)) if type(token) is str else None
 
+    def latest_outcome(self):
+        """Minimal in-process history for a reopened local panel, never authority."""
+        with self._lock:
+            receipt = next(reversed(self._receipts.values()), None)
+            if receipt is None:
+                return {"status": "no_session_receipt"}
+            status = receipt.get("status")
+            if (type(status) is not str
+                    or status not in ("pending", "verified", "partial", "not_executed", "unknown", "reconciled")):
+                return {"status": "unknown"}
+            view = {"status": status}
+            activation = receipt.get("activation")
+            if status == "verified" and type(activation) is str and activation in ("verified", "unconfirmed", "failed"):
+                view["activation"] = activation
+            return view
+
     def verified_copy(self, token):
         """Internal only: a verified creation can be shown for separate activation."""
         with self._lock:

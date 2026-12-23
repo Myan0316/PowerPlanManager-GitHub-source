@@ -32,6 +32,8 @@ fs.mkdirSync(out,{recursive:true});
       const preferences={CloseAction:'exit',StartInTray:false,ExternalReadOnly:false};
       window.testState={fail:true,saves:[],preferenceWrites:[],previewReads:[],draftReads:[],copyPreflightReads:[],copyRequests:[],copyActivations:[],reportSaves:[],visibilityWrites,
         explanation:{state:'cooling',basis:'all_matches_exited',restore:'recheck_after_cooldown',remaining_seconds:3}};
+      window.testState.latestOutcomeReads=[];
+      window.testState.lostCopyReceiptReads=0;
       window.pywebview={api:{list_plans:async()=>plans,system_accent:async()=>'#16805d',mark_draft:()=>{},
         home_status:async()=>({status:{enabled:false,matchedProcesses:window.testState.matchedProcesses || []},unknown:false,
           explanation:structuredClone(window.testState.explanation),
@@ -57,6 +59,11 @@ fs.mkdirSync(out,{recursive:true});
         },
         create_local_draft_copy:async id=>{
           window.testState.copyRequests.push(id);
+          if (window.testState.loseBothCopyReplies) {
+            plans.push({name:'已创建但响应丢失的副本',id:guid(997),active:false});
+            window.testState.latestOutcome={status:'verified'};
+            throw Error('模拟：已创建但响应丢失');
+          }
           if (window.testState.verifiedCopy) {
             plans.push({id:guid(998),name:'可启用的副本',active:false});
             return {status:'verified',copy_name:'可启用的副本',plan_id:guid(998)};
@@ -77,8 +84,21 @@ fs.mkdirSync(out,{recursive:true});
           window.testState.restoredCopyPresent=plans.some(plan=>plan.id===from && !plan.active);
           window.testState.previous=null;
         },
-        local_draft_copy_result:async id=>id==='review-id-fixture' ?
-          {status:'not_executed',message:'已取消，没有创建计划。'} : null,
+        local_draft_copy_result:async id=>{
+          if (window.testState.loseBothCopyReplies) {
+            window.testState.lostCopyReceiptReads++;
+            throw Error('模拟：原回执通道未连接');
+          }
+          return id==='review-id-fixture' ? {status:'not_executed',message:'已取消，没有创建计划。'} : null;
+        },
+        latest_local_draft_copy_outcome:async (...args)=>{
+          window.testState.latestOutcomeReads.push(args);
+          const outcome = structuredClone(window.testState.latestOutcome || {status:'no_session_receipt'});
+          if (window.testState.delayLatestOutcome) return new Promise(resolve=>{
+            window.testState.resolveLatestOutcome=()=>resolve(outcome);
+          });
+          return outcome;
+        },
         preview_pasted_draft:async raw=>{
           const input=JSON.parse(raw);
           window.testState.draftReads.push(input);
@@ -572,6 +592,64 @@ fs.mkdirSync(out,{recursive:true});
     assert.equal(await page.evaluate(()=>window.testState.draftReads.length), draftReads.length);
     await page.locator('#close-panel').click();
     report.checks.push('assistant draft gives a local AC-only preview and revalidates single-item removals without applying');
+
+    const reopenDraft = page.getByRole('button',{name:'辅助定制',exact:true});
+    const latestOutcome = page.getByRole('button',{name:'查看本次会话的上次副本结果',exact:true});
+    const outcomeStatus = page.locator('#panel-body section > [role=status]').first();
+    await page.evaluate(()=>{
+      const nativeList=window.pywebview.api.list_plans;
+      window.testState.parityPlanReads=0;
+      window.pywebview.api.list_plans=async()=>{
+        window.testState.parityPlanReads++;
+        return nativeList();
+      };
+      window.testState.loseBothCopyReplies=true;
+    });
+    const beforeLost = await page.evaluate(()=>({copies:testState.copyRequests.length,
+      activations:testState.copyActivations.length, planReads:testState.parityPlanReads}));
+    await reopenDraft.click();
+    await page.getByRole('button',{name:'粘贴助手草案'}).click();
+    await paste.fill(sample);
+    await checkDraft.click();
+    await copyReview.click();
+    await copyName.fill('已创建但响应丢失的副本');
+    await reviewOnly.click();
+    await createCopy.click();
+    await page.getByText(/结果尚未确认.*不要重复创建/).waitFor();
+    await page.locator('#close-panel').click();
+    await reopenDraft.click();
+    assert.equal(await createCopy.count(),0);
+    await latestOutcome.focus();
+    await page.keyboard.press('Enter');
+    await outcomeStatus.getByText(/上次已核对副本创建成功.*创建步骤没有启用/).waitFor();
+    assert.deepEqual(await page.evaluate(()=>testState.latestOutcomeReads),[[]]);
+    assert.equal(await page.evaluate(()=>testState.lostCopyReceiptReads),1);
+    assert.equal(await enableCopy.count(),0);
+
+    // Closing/reopening while a readonly response is pending must not
+    // repaint or re-enable controls on the next panel.
+    await page.evaluate(()=>{testState.delayLatestOutcome=true;});
+    await latestOutcome.click();
+    await page.waitForFunction(()=>typeof testState.resolveLatestOutcome==='function');
+    await page.locator('#close-panel').click();
+    await page.evaluate(()=>{
+      testState.delayLatestOutcome=false;
+      testState.latestOutcome={status:'no_session_receipt'};
+    });
+    await reopenDraft.click();
+    await latestOutcome.click();
+    await outcomeStatus.getByText(/没有可查询的记录，不代表未创建/).waitFor();
+    await page.evaluate(()=>testState.resolveLatestOutcome());
+    await outcomeStatus.getByText(/没有可查询的记录，不代表未创建/).waitFor();
+    assert.doesNotMatch(await outcomeStatus.innerText(), /上次已核对副本创建成功|review-id-fixture/);
+    assert.deepEqual(await page.evaluate(()=>({
+      copies:testState.copyRequests.length,activations:testState.copyActivations.length,
+      planReads:testState.parityPlanReads,readonlyCalls:testState.latestOutcomeReads
+    })),{copies:beforeLost.copies+1,activations:beforeLost.activations,planReads:beforeLost.planReads,
+          readonlyCalls:[[],[],[]]});
+    await page.locator('#close-panel').click();
+    report.checks.push('after both copy replies are lost, keyboard can query a status-only receipt from a reopened panel without readback or retry');
+
     assert.deepEqual(report.errors,[]);report.passed=true;
   } catch(e){report.passed=false;report.failure=e.stack;process.exitCode=1;}
   finally{fs.writeFileSync(path.join(out,'results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));await browser.close();}

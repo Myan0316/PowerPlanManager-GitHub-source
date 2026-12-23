@@ -671,6 +671,18 @@ class PlanApiTests(unittest.TestCase):
         return self.api.review_draft_copy_locally(raw((MAXIMUM, "%", 85), side="dc"),
                                                    "仅创建的示例副本")["review_id"]
 
+    def test_latest_draft_copy_outcome_is_local_no_args_and_does_not_read_or_write_plans(self):
+        status = {"status": "unknown"}
+        with (patch.object(self.api._copy_preflight, "latest_outcome", return_value=status) as read,
+              patch.object(self.api, "plan_overview", side_effect=AssertionError("ordinary refresh")),
+              patch.object(api_module.power_plans, "list_plans", side_effect=AssertionError("Windows read")),
+              patch.object(api_module.power_plans, "activate", side_effect=AssertionError("Windows write"))):
+            self.assertIs(self.api.latest_local_draft_copy_outcome(), status)
+            with self.assertRaises(TypeError):
+                self.api.latest_local_draft_copy_outcome({"review_id": "not accepted"})
+            read.assert_called_once_with()
+        self.assertEqual(self.window.dialogs, [])
+
     def test_draft_copy_rejects_forged_permission_and_native_cancel_never_executes(self):
         token = self.install_copy_preview()
         self.window.confirm = False

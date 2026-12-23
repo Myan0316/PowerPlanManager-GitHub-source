@@ -376,11 +376,55 @@ function appendAgentSetup(body) {
   body.append(setup);
 }
 
+function appendLastDraftCopyOutcome(body) {
+  if (typeof api.latest_local_draft_copy_outcome !== "function") return;
+  const area = element("section");
+  const query = element("button", "查看本次会话的上次副本结果");
+  query.type = "button";
+  const status = element("p");
+  status.setAttribute("role", "status");
+  const messages = new Map([
+    ["no_session_receipt", "本次会话没有可查询的记录，不代表未创建。请在计划列表中核对；不要直接重试。"],
+    ["pending", "上次创建请求仍在等待本机确认或执行。请稍后查看，不要重复提交。"],
+    ["verified", "上次已核对副本创建成功。创建步骤没有启用它；请在计划列表中核对现状。"],
+    ["partial", "上次副本只完成了一部分，本程序未启用它。请在计划列表中核对。"],
+    ["not_executed", "上次请求没有执行创建。"],
+    ["unknown", "上次创建结果未确认。请在计划列表中核对，不要重复创建。"],
+    ["reconciled", "上次结果曾刷新核对，但不能据此推定历史操作。请在计划列表中核对现状。"],
+  ]);
+  const activated = new Map([
+    ["verified", "本次会话还曾单独确认并启用过副本。"],
+    ["unconfirmed", "后续单独启用的结果未确认，不要重复提交。"],
+    ["failed", "后续单独启用未成功。"],
+  ]);
+  const visible = () => area.isConnected && el("panel").open &&
+                        !document.hidden && window.desktopVisible !== false;
+  query.onclick = async () => {
+    if (!visible() || query.disabled) return;
+    status.textContent = "";
+    query.disabled = true;
+    try {
+      const outcome = await api.latest_local_draft_copy_outcome();
+      if (!visible()) return;
+      const message = messages.get(outcome?.status) || messages.get("unknown");
+      const detail = outcome?.status === "verified" ? activated.get(outcome.activation) : null;
+      status.textContent = detail ? message + " " + detail : message;
+    } catch {
+      if (visible()) status.textContent = "暂时无法查询上次副本结果。此查询不会重试创建。";
+    } finally {
+      if (area.isConnected) query.disabled = false;
+    }
+  };
+  area.append(query, status);
+  body.append(area);
+}
+
 function draftAdjustPanel(plan) {
   const body = openPanel("辅助定制");
   body.append(element("p", api.create_local_draft_copy ?
     "先预览差异。只有在本机单独确认后才创建副本，不会启用计划或上传。" :
     "只预览差异，不会保存或启用计划，也不会上传。"));
+  appendLastDraftCopyOutcome(body);
   appendAgentSetup(body);
   const mode = element("div", "", "actions");
   const content = element("section");

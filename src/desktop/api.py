@@ -250,6 +250,10 @@ class PlanApi:
     def local_draft_copy_result(self, review_id):
         return self._copy_preflight.result(review_id)
 
+    def latest_local_draft_copy_outcome(self):
+        """Check this desktop session's last request without OS reads or retry."""
+        return self._copy_preflight.latest_outcome()
+
     def create_local_draft_copy(self, review_id):
         from core.draft_copy_apply import create_inactive
 

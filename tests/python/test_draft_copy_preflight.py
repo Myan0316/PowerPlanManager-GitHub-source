@@ -83,6 +83,59 @@ class CopyPreflightTests(unittest.TestCase):
         self.assertIn("不代表之前未创建", reconciled["message"])
         action.assert_called_once()
 
+    def test_latest_session_outcome_sees_pending_and_late_completion_without_replaying(self):
+        self.assertEqual(self.review.latest_outcome(), {"status": "no_session_receipt"})
+        token = self.review.preview(self.proposal, "私有副本名称")["review_id"]
+        self.assertEqual(self.review.latest_outcome(), {"status": "no_session_receipt"})
+        entered, finish = Event(), Event()
+        fault = []
+
+        def action(_review):
+            entered.set()
+            if not finish.wait(3):
+                raise RuntimeError("test barrier")
+            return {"status": "verified", "plan_id": BASE, "copy_name": "私有副本名称",
+                    "backup_path": "C:/private/base.pow", "message": "private raw error",
+                    "applied": [{"raw": "private draft"}]}
+
+        run = Mock(side_effect=action)
+
+        def execute():
+            try:
+                self.review.execute_once(token, run)
+            except Exception as error:
+                fault.append(error)
+
+        worker = Thread(target=execute)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(3))
+            self.assertEqual(self.review.latest_outcome(), {"status": "pending"})
+            self.assertEqual(self.review.execute_once(token, run), {"status": "pending"})
+        finally:
+            finish.set()
+            worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(fault, [])
+        self.assertEqual(self.review.latest_outcome(), {"status": "verified"})
+        self.review.claim_activation(token, BASE)
+        self.assertEqual(self.review.latest_outcome(), {"status": "verified", "activation": "unconfirmed"})
+        self.review.record_activation(token, "verified")
+        self.assertEqual(self.review.latest_outcome(), {"status": "verified", "activation": "verified"})
+        self.review.preview(self.proposal, "新的预览，并未创建")
+        self.assertEqual(self.review.latest_outcome(), {"status": "verified", "activation": "verified"})
+        run.assert_called_once()
+
+    def test_latest_session_outcome_is_allowlisted_and_does_not_claim_absent_copy(self):
+        token = self.review.preview(self.proposal, "私有副本名称")["review_id"]
+        self.review.execute_once(token, lambda _: {"status": "unknown", "plan_id": BASE,
+                                                    "message": "raw failure", "activation": "verified"})
+        self.assertEqual(self.review.latest_outcome(), {"status": "unknown"})
+        self.review.note_reconciled(token, present=False)
+        self.assertEqual(self.review.latest_outcome(), {"status": "reconciled"})
+        restarted = CopyPreflight(observe=self.observe, clock=self.clock)
+        self.assertEqual(restarted.latest_outcome(), {"status": "no_session_receipt"})
+
     def test_in_flight_preview_cannot_overwrite_later_review(self):
         first_read, unblock = Event(), Event()
         old_error = []
