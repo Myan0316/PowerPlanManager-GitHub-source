@@ -111,13 +111,38 @@ class DesktopBackupImportTests(unittest.TestCase):
         with patch.object(self.importer, "_read_selected", wraps=self.importer._read_selected) as read:
             result = self.api.preview_rule_draft_backup_import()
         self.picker.assert_called_once_with(2, allow_multiple=False, file_types=("独立规则草稿备份 (*.json)",))
-        self.assertEqual([call.args for call in read.call_args_list], [(self.file,), (self.file,)])
+        expected = self.file.parent.resolve(strict=True) / self.file.name
+        self.assertTrue(expected.samefile(self.file))
+        self.assertEqual([call.args for call in read.call_args_list], [(expected,), (expected,)])
         self.assertEqual((result["status"], result["can_review_count"], result["needs_review_count"], result["persisted"]),
                          ("preview_ready", 1, 1, False))
         self.assertEqual(self.inventory.call_count, 2)
         self.assertNotIn(str(self.tmp), repr(result))
         self.assertEqual(self.file.read_bytes(), self.payload)
         self.assertFalse(self.draft.exists())
+
+    def test_native_picker_short_parent_alias_expands_without_changing_leaf_or_reads(self):
+        alias = self.tmp / "RUNNER~1"
+        chosen = alias / self.file.name
+        self.picker.return_value = [str(chosen)]
+        expected = self.file.parent.resolve(strict=True) / self.file.name
+        original_resolve = Path.resolve
+        calls = []
+
+        def resolve(path, *, strict=False):
+            if path == alias:
+                calls.append(strict)
+                return expected.parent
+            return original_resolve(path, strict=strict)
+
+        with patch.object(Path, "resolve", autospec=True, side_effect=resolve), \
+                patch.object(self.importer, "_read_selected", wraps=self.importer._read_selected) as read:
+            result = self.api.preview_rule_draft_backup_import()
+        self.assertEqual(result["status"], "preview_ready")
+        self.assertTrue(expected.samefile(self.file))
+        self.assertEqual(calls, [True])
+        self.assertEqual([call.args for call in read.call_args_list], [(expected,), (expected,)])
+        self.picker.assert_called_once_with(2, allow_multiple=False, file_types=("独立规则草稿备份 (*.json)",))
 
     def test_cancel_hidden_or_invalid_never_reaches_inventory_or_draft_reads(self):
         def hide():
