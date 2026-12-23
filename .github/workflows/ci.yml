@@ -7,6 +7,65 @@ permissions:
   contents: read
   actions: read
 jobs:
+  owned-hard-affinity-inheritance-acceptance:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Verify inherited initial hard affinity on one disposable owned child
+        timeout-minutes: 2
+        shell: pwsh
+        working-directory: tests/python
+        env:
+          PPM_CI_OWNED_HARD_AFFINITY_INHERIT_TEST: '1'
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') {
+            throw 'The owned hard affinity inheritance test requires GitHub-hosted Windows x64; not verified.'
+          }
+          $verify = @'
+          import contextlib
+          import io
+          import sys
+          import unittest
+
+          name = 'test_hard_affinity_inherit_windows.OwnedHardAffinityInheritanceWindowsAcceptance.test_only_own_child_initial_mask_survives_launcher_exit'
+          prefix = 'PPM_NATIVE_OWNED_HARD_AFFINITY_INHERIT_PASS'
+          wanted = prefix + ' scope=single_group_initial_mask launcher=exited child=normal_exit\n'
+          loader = unittest.TestLoader()
+          loading = io.StringIO()
+          errors = io.StringIO()
+          try:
+              with contextlib.redirect_stdout(loading), contextlib.redirect_stderr(errors):
+                  suite = loader.loadTestsFromName(name)
+                  items = list(suite)
+                  exact = (not loader.errors and len(items) == 1
+                           and isinstance(items[0], unittest.TestCase) and items[0].id() == name)
+          except (Exception, SystemExit):
+              raise SystemExit('Loading the owned hard affinity inheritance test aborted; not verified.') from None
+          if not exact or loading.getvalue() or errors.getvalue():
+              raise SystemExit('The exact owned hard affinity inheritance test could not be loaded cleanly; not verified.')
+          observed = io.StringIO()
+          diagnostics = io.StringIO()
+          try:
+              with contextlib.redirect_stdout(observed), contextlib.redirect_stderr(errors):
+                  result = unittest.TextTestRunner(stream=diagnostics, verbosity=2).run(suite)
+          except (Exception, SystemExit):
+              raise SystemExit('The owned hard affinity inheritance test runner aborted; not verified.') from None
+          if prefix in diagnostics.getvalue():
+              raise SystemExit('Unittest diagnostics contained an evidence marker; not verified.')
+          sys.stderr.write(diagnostics.getvalue())
+          if result.testsRun != 1 or result.skipped or result.expectedFailures or not result.wasSuccessful():
+              raise SystemExit('The native owned hard affinity inheritance test did not pass; not verified.')
+          if observed.getvalue() != wanted or errors.getvalue():
+              raise SystemExit('The native test did not emit the single exact evidence line; not verified.')
+          sys.stdout.write(observed.getvalue())
+          '@
+          python -B -X utf8 -c $verify
+          exit $LASTEXITCODE
   system-volume-path-observation:
     runs-on: windows-latest
     timeout-minutes: 5
