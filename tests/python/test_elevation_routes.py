@@ -310,6 +310,91 @@ class PlanApiTests(unittest.TestCase):
                 self.api.stage_saved_auto_rule_configuration(review["stage_review_id"])
             self.assertEqual(existing.read_bytes(), file_before)
 
+    def test_inspecting_staged_snapshot_after_restart_never_substitutes_changed_drafts(self):
+        from core.rule_book import DraftRuleStore
+        from core.rule_candidate_store import RuleCandidateStore
+
+        root, plans = self.stage_rule_fixture()
+        plans.append({"id": es.PLAN_C, "active": False, "name": "原渲染计划"})
+        initial = self.api.save_auto_rule_draft("渲染", {"Enabled": False, "Processes": ["render.exe"],
+                     "TargetPlan": es.PLAN_C, "Restore": "plan", "RestorePlan": es.PLAN_B, "CooldownSeconds": 19})
+        with patch.object(api_module.power_plans, "list_plans", return_value=plans):
+            review = self.api.review_saved_auto_rule_configuration(True)
+            self.api.stage_saved_auto_rule_configuration(review["stage_review_id"])
+        self.api = api_module.PlanApi()  # No in-memory review or staged receipt survives restart.
+        candidate = RuleCandidateStore(root / "staged-auto-rules.json")
+        drafts = DraftRuleStore(root / "auto-rule-drafts.json")
+        raw_candidate = candidate.path.read_bytes()
+        self.api.move_auto_rule_draft(initial["rules"][1]["id"], "up", initial["revision"])
+        raw_drafts = drafts.path.read_bytes()
+        plans[2]["name"] = "已改名的渲染计划"
+        with patch.object(api_module.power_plans, "list_plans", return_value=plans) as inventory, \
+                patch.object(api_module.power_plans, "activate") as activate, \
+                patch.object(api_module.app_settings, "save_settings") as save, \
+                patch.object(candidate.__class__, "create") as create, \
+                patch.object(drafts.__class__, "save") as write_drafts:
+            for flag in (False, "true", 1, {"enabled": True}):
+                with self.subTest(flag=flag), self.assertRaises(ValueError):
+                    self.api.inspect_staged_auto_rule_configuration(flag)
+            inventory.assert_not_called()
+            report = self.api.inspect_staged_auto_rule_configuration(True)
+            self.assertEqual((report["snapshot_state"], report["draft_relation"]), ("saved", "different"))
+            self.assertTrue(report["read_only"])
+            self.assertIs(report["armed"], False)
+            self.assertIs(report["activation_available"], False)
+            self.assertNotIn("stage_review_id", report)
+            self.assertEqual(report["interval_seconds"], 4)
+            original, render = report["rules"]
+            self.assertEqual([(original["name"], original["order"]), (render["name"], render["order"])],
+                             [("游戏", 1), ("渲染", 2)])
+            self.assertEqual(render["matches"], [{"kind": "name", "value": "render.exe"}])
+            self.assertEqual((render["target"], render["target_name"], render["restore"], render["restore_plan"],
+                              render["cooldown"]), (es.PLAN_C, "已改名的渲染计划", "plan", es.PLAN_B, 19))
+            self.assertFalse(any(rule["enabled"] for rule in report["rules"]))
+            inventory.assert_called_once_with()
+            activate.assert_not_called()
+            save.assert_not_called()
+            create.assert_not_called()
+            write_drafts.assert_not_called()
+        self.assertEqual(candidate.path.read_bytes(), raw_candidate)
+        self.assertEqual(drafts.path.read_bytes(), raw_drafts)
+
+    def test_staged_inspection_keeps_missing_references_and_refuses_corrupt_or_moving_file(self):
+        from core.rule_book import DraftRuleStore
+        from core.rule_candidate_store import RuleCandidateStore
+
+        root, plans = self.stage_rule_fixture()
+        candidate = RuleCandidateStore(root / "staged-auto-rules.json")
+        drafts = DraftRuleStore(root / "auto-rule-drafts.json")
+        with patch.object(api_module.power_plans, "list_plans") as inventory:
+            absent = self.api.inspect_staged_auto_rule_configuration(True)
+            self.assertEqual(absent["snapshot_state"], "not_staged")
+            inventory.assert_not_called()
+        candidate.create(drafts.read()[1])
+        raw = candidate.path.read_bytes()
+        drafts.path.write_bytes(b"unreadable draft")
+        with patch.object(api_module.power_plans, "list_plans", return_value=plans[:1]):
+            missing = self.api.inspect_staged_auto_rule_configuration(True)
+        self.assertEqual((missing["snapshot_state"], missing["draft_relation"]), ("saved", "unverified"))
+        self.assertEqual(missing["rules"][0]["target"], es.PLAN_B)
+        self.assertIsNone(missing["rules"][0]["target_name"])
+        self.assertIn("missing_target", missing["rules"][0]["findings"])
+        self.assertEqual(candidate.path.read_bytes(), raw)
+        first = candidate.read()
+        with patch.object(RuleCandidateStore, "read", side_effect=[first, (None, None)]), \
+                patch.object(api_module.power_plans, "list_plans", return_value=plans):
+            changed = self.api.inspect_staged_auto_rule_configuration(True)
+        self.assertEqual(changed["snapshot_state"], "changed")
+        self.assertNotIn("rules", changed)
+        for broken in (b"not JSON", raw.replace(b'"version": 1', b'"version": 99', 1)):
+            candidate.path.write_bytes(broken)
+            with patch.object(api_module.power_plans, "list_plans") as inventory:
+                unreadable = self.api.inspect_staged_auto_rule_configuration(True)
+                self.assertEqual(unreadable["snapshot_state"], "unverified")
+                self.assertNotIn("rules", unreadable)
+                inventory.assert_not_called()
+            self.assertEqual(candidate.path.read_bytes(), broken)
+
     def test_saved_drafts_preview_is_explicit_sorted_and_does_not_touch_live_rule(self):
         game = {"Enabled": True, "Processes": ["game.exe"], "TargetPlan": es.PLAN_B,
                 "Restore": "plan", "RestorePlan": es.PLAN_C, "CooldownSeconds": 13}

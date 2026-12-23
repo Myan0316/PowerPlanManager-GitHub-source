@@ -580,9 +580,12 @@ const preferences = (() => {
       simulation.setAttribute("role", "status");
       const configuration = element("section");
       configuration.setAttribute("aria-live", "polite");
+      const stagedSnapshot = element("section");
+      stagedSnapshot.setAttribute("aria-live", "polite");
       function renderDrafts(book, movedId, direction) {
         simulation.replaceChildren();
         configuration.replaceChildren();
+        stagedSnapshot.replaceChildren();
         let refocus;
         drafts.replaceChildren(...book.rules.map((rule, index) => {
           const targetName = plans.find(plan => plan.id === rule.target)?.name || "目标待核对";
@@ -610,6 +613,7 @@ const preferences = (() => {
               const control = button(label, () => work(async () => {
                 simulation.replaceChildren();
                 configuration.replaceChildren();
+                stagedSnapshot.replaceChildren();
                 const updated = await api.move_auto_rule_draft(rule.id, action, book.revision);
                 renderDrafts(updated, rule.id, action);
                 const rank = updated.rules.find(candidate => candidate.id === rule.id).order;
@@ -676,6 +680,35 @@ const preferences = (() => {
             simulation.append(element("p", "这是假设预演，未保存或启用规则，也未切换计划。"));
           })), simulation);
       }
+      function renderRuleSnapshot(output, rows, label, showIds = false) {
+        if (!rows?.length) return;
+        const rules = element("ol");
+        rules.setAttribute("aria-label", label);
+        const findings = {
+          missing_target: "目标计划缺失或未选。",
+          missing_restore: "指定恢复计划缺失或未选。",
+          missing_match: "未配置匹配应用。",
+          path_matching_unavailable: "当前只读取进程文件名，不能核对完整路径，不会降级为同名匹配。",
+        };
+        for (const row of rows) {
+          const item = element("li");
+          item.append(element("strong", `优先级 ${row.order} · ${row.name}`));
+          const targetName = row.target_name || "待核对";
+          const restoreName = row.restore === "previous" ? "本轮开始前的计划" : row.restore_name || "指定计划待核对";
+          const targetId = showIds && row.target ? "（已存 GUID：" + row.target + "）" : "";
+          const restoreId = showIds && row.restore === "plan" && row.restore_plan ?
+            "（已存 GUID：" + row.restore_plan + "）" : "";
+          item.append(element("p", "目标：" + targetName + targetId + "；恢复：" + restoreName + restoreId +
+            "；冷却 " + row.cooldown + " 秒。"));
+          if (row.matches?.length) item.append(element("p", "匹配：" +
+            row.matches.map(match => (match.kind === "path" ? "完整路径 " : "文件名 ") + match.value).join("、")));
+          for (const finding of row.findings || []) {
+            item.append(element("p", findings[finding] || "此规则存在待核对项目。"));
+          }
+          rules.append(item);
+        }
+        output.append(rules);
+      }
       if (api.review_saved_auto_rule_configuration) {
         library.append(button("审查已存多规则配置", () => work(async () => {
           configuration.replaceChildren();
@@ -699,31 +732,7 @@ const preferences = (() => {
           configuration.append(element("p", result.status === "review_ready" ?
             "按本次计划清单核对，未发现这些草稿的配置缺项。" :
             reasons[result.reason] || "配置仍有不能核对的项目，请查看下方说明。"));
-          const rows = result.rules || [];
-          if (rows.length) {
-            const rules = element("ol");
-            rules.setAttribute("aria-label", "配置审查优先顺序");
-            const findings = {
-              missing_target: "目标计划缺失或未选。",
-              missing_restore: "指定恢复计划缺失或未选。",
-              missing_match: "未配置匹配应用。",
-              path_matching_unavailable: "当前只读取进程文件名，不能核对完整路径，不会降级为同名匹配。",
-            };
-            for (const row of rows) {
-              const item = element("li");
-              item.append(element("strong", `优先级 ${row.order} · ${row.name}`));
-              item.append(element("p", "目标：" + (row.target_name || "待核对") + "；恢复：" +
-                (row.restore === "previous" ? "本轮开始前的计划" : row.restore_name || "指定计划待核对") +
-                "；冷却 " + row.cooldown + " 秒。"));
-              if (row.matches?.length) item.append(element("p", "匹配：" +
-                row.matches.map(match => (match.kind === "path" ? "完整路径 " : "文件名 ") + match.value).join("、")));
-              for (const finding of row.findings || []) {
-                item.append(element("p", findings[finding] || "此草稿存在待核对项目。"));
-              }
-              rules.append(item);
-            }
-            configuration.append(rules);
-          }
+          renderRuleSnapshot(configuration, result.rules, "配置审查优先顺序");
           configuration.append(element("p", "此处仅审查，不能启用或应用多规则配置；本次审查没有写入或切换计划。"));
           if (result.stage_state === "already_staged") {
             configuration.append(element("p", "已有待用配置，不会覆盖。旧规则保持原状态，待用规则未启用。"));
@@ -743,11 +752,41 @@ const preferences = (() => {
                 throw Error("未能确认另存结果，请重新审查后核对是否已有待用配置。");
               }
               stage.remove();
+              stagedSnapshot.replaceChildren();
               disposition.textContent = "已另存 " + saved.rule_count + " 条待用规则，尚未启用。旧规则保持原状态，没有切换计划。";
             }));
             configuration.append(element("p", "另存会写入独立的本机文件；不改变旧规则，也不会启动新规则。"), stage, disposition);
           }
         })), configuration);
+      }
+      if (api.inspect_staged_auto_rule_configuration) {
+        library.append(button("查看待用配置快照", () => work(async () => {
+          stagedSnapshot.replaceChildren();
+          const result = await api.inspect_staged_auto_rule_configuration(true);
+          stagedSnapshot.append(element("h4", "已另存的待用快照（未启用）"));
+          if (result.snapshot_state === "saved") {
+            const relations = {
+              same: "当前草稿与待用快照的内容一致；两者仍独立保存。",
+              different: "当前草稿与待用快照的内容不同；下方显示的是当时另存的规则。",
+              unverified: "无法比对当前草稿；下方仍只显示已另存的规则。",
+            };
+            stagedSnapshot.append(element("p", relations[result.draft_relation]));
+            stagedSnapshot.append(element("p", "已存扫描间隔：" + result.interval_seconds + " 秒；规则均未启用。"));
+            stagedSnapshot.append(element("p", "计划名称来自当前清单；顺序、GUID 和规则字段来自待用文件。"));
+            if (result.reason === "inventory_unverified") {
+              stagedSnapshot.append(element("p", "无法核对当前计划清单；仍显示保存的计划 GUID。"));
+            }
+            renderRuleSnapshot(stagedSnapshot, result.rules, "待用快照优先顺序", true);
+          } else {
+            const states = {
+              not_staged: "还没有另存的待用配置。",
+              changed: "候选文件在读取时已变化，请重新查看。",
+              unverified: "无法核对待用文件；没有载入规则，也未修改原文件。",
+            };
+            stagedSnapshot.append(element("p", states[result.snapshot_state] || "无法查看待用配置。"));
+          }
+          stagedSnapshot.append(element("p", "查看不会把快照载入编辑器，不会改写任何配置或切换计划。"));
+        })), stagedSnapshot);
       }
       root.append(library);
     }

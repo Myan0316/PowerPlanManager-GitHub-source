@@ -29,7 +29,7 @@ function fixture() {
       Restore: "previous", RestorePlan: null, CooldownSeconds: 8, IntervalSeconds: 4}},
     copies: {}, writes: [], scans: [], samples: 0, pauses: 0, controls: [], reads: [],
     active: 1, overview: "ready", history: [], mark: false, previewDelay: 0,
-    rules: [], ruleDrafts: [], draftSimulations: [], configReviews: [], stagedRuleRequests: [], stagedRules: false, draftMoves: [], draftRevision: 0, snapshots: Array.from({length: 26}, (_, i) => ({
+    rules: [], ruleDrafts: [], draftSimulations: [], configReviews: [], stagedRuleRequests: [], stagedRules: false, stagedCandidate: [], stagedInspections: [], draftMoves: [], draftRevision: 0, snapshots: Array.from({length: 26}, (_, i) => ({
       Name: ["关闭显示器时间", "睡眠时间", "最大处理器状态"][i] || "设置选项 " + (i + 1),
       GroupName: ["显示", "睡眠", "处理器"][i] || "其他设置", GroupId: key(15 + Math.min(i, 3)),
       SettingId: key(100 + i), AcValue: 20, DcValue: 10, Min: 0, Max: 100,
@@ -197,7 +197,19 @@ function fixture() {
       test.stagedRuleRequests.push(reviewId);
       if(reviewId!=="stage-review-fixture"||test.stagedRules) throw Error("Invalid staging receipt");
       test.stagedRules=true;
+      test.stagedCandidate=copy(test.ruleDrafts);
       return {status:"staged",armed:false,activation_available:false,rule_count:test.ruleDrafts.length};
+    },
+    inspect_staged_auto_rule_configuration:async confirmed=>{
+      test.stagedInspections.push(confirmed);
+      if(confirmed!==true) throw Error("Missing explicit read of staged candidate");
+      const scope={read_only:true,armed:false,activation_available:false};
+      if(!test.stagedRules) return {...scope,snapshot_state:"not_staged"};
+      return {...scope,snapshot_state:"saved",interval_seconds:4,
+        draft_relation:JSON.stringify(test.ruleDrafts)===JSON.stringify(test.stagedCandidate)?"same":"different",
+        rules:test.stagedCandidate.map((row,i)=>({...row,
+          target_name:test.stagedPlanMissing&&i===1?null:test.plans.find(p=>p.id===row.target)?.name,
+          findings:test.stagedPlanMissing&&i===1?["missing_target"]:[]}))};
     },
     preview_processes: async (existing, incoming) => {
       const names = [...new Set([...existing,...incoming.map(name=>name.toLowerCase())])];
@@ -650,11 +662,36 @@ function geometry(scale) {
     await settingsDialog.getByRole("button",{name:"假设启用全部草稿并预演"}).click();
     await settingsIdle();
     await settingsDialog.getByText("本次快照 · 假设开启新一轮",{exact:true}).waitFor();
+    const inspectConfiguration=settingsDialog.getByRole("button",{name:"查看待用配置快照",exact:true});
+    assert.deepEqual(await read("stagedInspections"),[]);
+    await inspectConfiguration.click();
+    await settingsIdle();
+    await settingsDialog.getByText("当前草稿与待用快照的内容一致；两者仍独立保存。",{exact:true}).waitFor();
     await settingsDialog.getByRole("textbox",{name:"独立草稿名称"}).fill("第三份草稿");
     await settingsDialog.getByRole("button",{name:"另存为独立草稿"}).click();
     await settingsIdle();
     assert.equal(await settingsDialog.getByText("本次快照 · 假设开启新一轮",{exact:true}).count(),0);
     assert.deepEqual(await read("draftSimulations"),[true,true]);
+    assert.equal(await settingsDialog.getByRole("heading",{name:"已另存的待用快照（未启用）"}).count(),0);
+    await inspectConfiguration.click();
+    await settingsIdle();
+    await settingsDialog.getByRole("heading",{name:"已另存的待用快照（未启用）"}).waitFor();
+    await settingsDialog.getByText("当前草稿与待用快照的内容不同；下方显示的是当时另存的规则。",{exact:true}).waitFor();
+    await settingsDialog.getByText("已存扫描间隔：4 秒；规则均未启用。",{exact:true}).waitFor();
+    const stagedOrder=settingsDialog.getByRole("list",{name:"待用快照优先顺序"});
+    await stagedOrder.getByText(/优先级 1 · 晚间游戏/).waitFor();
+    await stagedOrder.getByText(/优先级 2 · 备用游戏草稿/).waitFor();
+    assert.equal(await stagedOrder.getByText(/第三份草稿/).count(),0);
+    assert.equal(await stagedOrder.getByText(/已存 GUID：/).count(),2);
+    assert.deepEqual(await read("stagedInspections"),[true,true]);
+    await p.evaluate(()=>{fixture.stagedPlanMissing=true;});
+    await inspectConfiguration.click();
+    await settingsIdle();
+    await stagedOrder.getByText("目标计划缺失或未选。",{exact:true}).waitFor();
+    assert.equal(await stagedOrder.getByText(/已存 GUID：/).count(),2);
+    assert.deepEqual(await read("stagedRuleRequests"),["stage-review-fixture"]);
+    assert.deepEqual(await read("writes"),beforeTrial);
+    assert.deepEqual(await read("rules"),[]);
     const upBackup = settingsDialog.getByRole("button",{name:"上移 备用游戏草稿",exact:true});
     const downBackup = settingsDialog.getByRole("button",{name:"下移 备用游戏草稿",exact:true});
     assert.equal(await settingsDialog.getByRole("button",{name:"上移 晚间游戏",exact:true}).isDisabled(),true);
@@ -729,7 +766,7 @@ function geometry(scale) {
     await click("#control-rule");
     await idle();
     assert.equal((await read("controls")).at(-1)[0],"resume");
-    report.checks.push("one-shot matching, disabled draft save, editable draft priority, independent configuration review, explicit dormant save and hypothetical ranked preview, rule choices and resume");
+    report.checks.push("one-shot matching, disabled draft save, editable draft priority, independent configuration review, explicit dormant save and snapshot inspection, hypothetical ranked preview, rule choices and resume");
     await p.evaluate(()=>{fixture.partial=true;});
     await preview("performance");
     await click("#apply-preview");

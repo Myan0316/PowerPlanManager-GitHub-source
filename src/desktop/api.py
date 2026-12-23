@@ -520,6 +520,43 @@ class PlanApi:
             return {"status": "staged", "armed": False, "activation_available": False,
                     "rule_count": len(saved.rules)}
 
+    def inspect_staged_auto_rule_configuration(self, requested):
+        """Read the stored disabled snapshot, independently of live drafts."""
+        from core.paths import data_directory
+        from core.rule_activation_review import review_activation
+        from core.rule_book import DraftRuleStore
+        from core.rule_candidate_store import RuleCandidateStore
+
+        if requested is not True:
+            raise ValueError("请明确选择查看待用配置。")
+        scope = {"read_only": True, "armed": False, "activation_available": False}
+        try:
+            root = data_directory()
+            candidate = RuleCandidateStore(root / "staged-auto-rules.json")
+            revision, staged = candidate.read()
+        except (OSError, RuntimeError, ValueError):
+            return {**scope, "snapshot_state": "unverified"}
+        if staged is None:
+            return {**scope, "snapshot_state": "not_staged"}
+
+        try:
+            plans = power_plans.list_plans()
+        except (OSError, RuntimeError, ValueError):
+            plans = []
+        try:
+            _, drafts = DraftRuleStore(root / "auto-rule-drafts.json").read()
+            relation = "same" if drafts == staged else "different"
+        except (OSError, ValueError):
+            relation = "unverified"
+        try:
+            current, _ = candidate.read()
+        except (OSError, ValueError):
+            return {**scope, "snapshot_state": "unverified"}
+        if revision != current:
+            return {**scope, "snapshot_state": "changed"}
+        return {**review_activation(staged, plans), **scope, "snapshot_state": "saved",
+                "draft_relation": relation}
+
     def save_auto_rule_draft(self, name, draft):
         """Append a disabled, independent draft; never update live AutoSwitch state."""
         from core.rule_book import DraftRuleStore, MAX_RULES, draft_book_view, migrate_legacy, parse_book, to_object
