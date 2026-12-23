@@ -6,7 +6,7 @@ import unittest
 import support
 from core.rule_book import parse_book
 from core.rule_mode_change import LegacyRound, LiveEvidence, LocalChoice
-from desktop.rule_mode_controller import EnableChoice, RuleModeController, SessionSnapshot
+from desktop.rule_mode_controller import EnableChoice, RuleModeController, SessionSnapshot, StopChoice
 
 A, B = support.PLAN_A, support.PLAN_B
 C = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
@@ -208,6 +208,115 @@ class RuleModeControllerTests(unittest.TestCase):
         result = port.controller.tick()
         self.assertEqual((result.status, result.reason, port.active), ("frozen", "write_outcome_unknown", B))
         self.assertEqual(port.controller.tick(), result)
+        self.assertEqual(port.writes, [(B, A)])
+
+    def test_known_pre_effect_pause_is_visible_and_can_be_stopped_without_write(self):
+        port = Ports()
+        port.select()
+        port.enable()
+        # The active read changes after the decision snapshot, before write.
+        port.read_hook = lambda: C
+        paused = port.controller.tick()
+        self.assertEqual((paused.status, paused.reason, port.controller.phase),
+                         ("paused", "prewrite_active_changed", "paused"))
+        self.assertEqual(port.controller.tick(), paused)
+        self.assertEqual(port.writes, [])
+        reviewed = port.controller.review_stop().stop_review
+        result = port.controller.stop_session(reviewed, local_choice=StopChoice.KEEP_CURRENT)
+        self.assertEqual((result.status, result.reason), ("stopped", "kept_without_plan_change"))
+        self.assertEqual(port.controller.tick(), result)
+        self.assertTrue(port.stopped)
+        self.assertEqual((port.active, port.stops, port.writes), (A, 1, []))
+
+    def test_stop_of_frozen_session_leaves_pending_and_never_restarts_or_replays(self):
+        port = Ports()
+        port.select()
+        port.enable()
+        def timeout(target, _):
+            port.active = target
+            port.pending = True
+            raise TimeoutError("cannot confirm submission")
+        port.write_hook = timeout
+        failed = port.controller.tick()
+        self.assertEqual((failed.status, port.controller.phase), ("frozen", "frozen"))
+        reviewed = port.controller.review_stop().stop_review
+        result = port.controller.stop_session(reviewed, local_choice=StopChoice.KEEP_CURRENT)
+        self.assertEqual((result.status, result.reason, result.driver),
+                         ("stopped_recovery_required", failed.reason, failed.driver))
+        self.assertEqual(port.controller.tick(), result)
+        self.assertEqual(port.select(), result)
+        self.assertEqual(port.enable(), result)
+        self.assertEqual((port.active, port.pending, port.stops, port.writes), (B, True, 1, [(B, A)]))
+
+    def test_stop_is_explicit_and_never_calls_the_guard_or_ports(self):
+        port = Ports()
+        self.assertEqual(port.controller.review_stop().reason, "session_not_stoppable")
+        port.select()
+        self.assertEqual(port.controller.stop_session(None).status, "unchanged")
+        review = port.controller.review_stop().stop_review
+        self.assertEqual(port.controller.stop_session(review, local_choice="keep_current").status, "blocked")
+        self.assertEqual(port.controller.tick().status, "unchanged")
+        port.guard_exit_hook = lambda: self.fail("stop must not call hardware or the app guard")
+        result = port.controller.stop_session(review, local_choice=StopChoice.KEEP_CURRENT)
+        self.assertEqual(port.controller.phase, "stopped")
+        self.assertEqual(port.controller.tick(), result)
+        self.assertEqual((port.active, port.stops, port.writes), (A, 1, []))
+
+    def test_stop_rejects_foreign_replaced_or_stale_reviews(self):
+        port, foreign = Ports(), Ports()
+        port.select()
+        port.enable()
+        foreign.select()
+        foreign.enable()
+        old = port.controller.review_stop().stop_review
+        shown = port.controller.review_stop().stop_review
+        self.assertEqual(old, shown)
+        self.assertEqual(port.controller.stop_session(old, local_choice=StopChoice.KEEP_CURRENT).reason,
+                         "stop_review_required")
+        shown = port.controller.review_stop().stop_review
+        other = foreign.controller.review_stop().stop_review
+        self.assertEqual(shown, other)
+        self.assertEqual(port.controller.stop_session(other, local_choice=StopChoice.KEEP_CURRENT).reason,
+                         "stop_review_required")
+        shown = port.controller.review_stop().stop_review
+        self.assertEqual(port.controller.tick().status, "applied")
+        self.assertEqual(port.controller.stop_session(shown, local_choice=StopChoice.KEEP_CURRENT).reason,
+                         "stop_review_stale")
+        shown = port.controller.review_stop().stop_review
+        self.assertEqual(port.controller.stop_session(shown, local_choice=StopChoice.KEEP_CURRENT).status, "stopped")
+        port.now = 99
+        port.apps = []
+        self.assertEqual(port.controller.tick().status, "stopped")
+        self.assertEqual((port.active, port.stops, port.writes), (B, 1, [(B, A)]))
+
+    def test_stop_during_native_tick_is_busy_and_does_not_reserve_stop(self):
+        port = Ports()
+        port.select()
+        port.enable()
+        shown = port.controller.review_stop().stop_review
+        def submitting(target, _):
+            self.assertEqual(port.controller.review_stop().status, "busy")
+            self.assertEqual(port.controller.stop_session(shown, local_choice=StopChoice.KEEP_CURRENT).status, "busy")
+            port.active = target
+        port.write_hook = submitting
+        self.assertEqual(port.controller.tick().status, "applied")
+        self.assertEqual(port.controller.phase, "enabled_session")
+        self.assertEqual(port.controller.stop_session(shown, local_choice=StopChoice.KEEP_CURRENT).reason,
+                         "stop_review_stale")
+        self.assertEqual(port.controller.tick().status, "keep")
+        self.assertEqual(port.writes, [(B, A)])
+
+    def test_interrupt_during_write_is_immediately_frozen_without_replay(self):
+        port = Ports()
+        port.select()
+        port.enable()
+        def interrupt(target, _):
+            port.active = target
+            raise KeyboardInterrupt()
+        port.write_hook = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            port.controller.tick()
+        self.assertEqual((port.controller.phase, port.controller.tick().reason), ("frozen", "driver_interrupted"))
         self.assertEqual(port.writes, [(B, A)])
 
     def test_restart_is_unarmed_and_reentrant_callback_cannot_start_second_writer(self):

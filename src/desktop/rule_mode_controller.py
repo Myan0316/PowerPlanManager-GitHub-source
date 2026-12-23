@@ -15,10 +15,15 @@ from core.rule_driver import DriverResult, RuleDriver, Snapshot, WriteRejectedBe
 from core.rule_mode_change import (
     LiveEvidence, LocalChoice, ReviewedModeChange, plan_mode_change, review_mode_change,
 )
+from core.rule_runtime import LiveState
 
 
 class EnableChoice(Enum):
     ENABLE_THIS_SESSION = "enable_this_session"
+
+
+class StopChoice(Enum):
+    KEEP_CURRENT = "keep_current"
 
 
 @dataclass(frozen=True)
@@ -40,14 +45,24 @@ class SessionReview:
 
 
 @dataclass(frozen=True)
+class StopReview:
+    """In-process stop observation only; not a bridge token or authority."""
+    phase: str
+    state: LiveState | None
+
+
+@dataclass(frozen=True)
 class SessionResult:
     status: str
     reason: str
     review: SessionReview | None = None
     driver: DriverResult | None = None
+    stop_review: StopReview | None = None
 
 
 class RuleModeController:
+    _STOPPABLE = {"selected_disabled", "enabled_session", "paused", "frozen"}
+
     def __init__(self, *, guard, source, stop_legacy, legacy_is_quiescent, read_active, write_active):
         self._guard, self._source = guard, source
         self._stop_legacy, self._quiescent = stop_legacy, legacy_is_quiescent
@@ -55,6 +70,7 @@ class RuleModeController:
         self._lock = Lock()
         self._phase = "legacy"
         self._selection = self._review = self._arm_review = self._driver = self._halt = None
+        self._stop_review = None
 
     @property
     def phase(self):
@@ -62,15 +78,15 @@ class RuleModeController:
 
     def _freeze(self, reason, driver=None):
         self._phase = "frozen"
-        self._review = self._arm_review = None
+        self._review = self._arm_review = self._stop_review = None
         self._halt = SessionResult("frozen", reason, driver=driver)
         return self._halt
 
-    def _serial(self, action, *, use_guard=True):
+    def _serial(self, action, *, use_guard=True, allow_halted=False):
         if not self._lock.acquire(blocking=False):
             return SessionResult("busy", "controller_busy")
         try:
-            if self._halt is not None:
+            if self._halt is not None and not allow_halted:
                 return self._halt
             if not use_guard:
                 return action()
@@ -228,6 +244,49 @@ class RuleModeController:
             raise WriteRejectedBeforeEffect("Another writer may be active.")
         return self._write(target, expected_active)
 
+    def _stop_observation(self):
+        return StopReview(self._phase, self._driver.state if self._driver is not None else None)
+
+    def review_stop(self):
+        """For trusted UI only; does not inspect or claim the current plan."""
+        def action():
+            self._stop_review = None
+            if self._phase not in self._STOPPABLE:
+                return SessionResult("blocked", "session_not_stoppable")
+            self._stop_review = self._stop_observation()
+            return SessionResult("review_ready", "keep_current_without_write", stop_review=self._stop_review)
+        return self._serial(action, use_guard=False, allow_halted=True)
+
+    def stop_session(self, reviewed=None, *, local_choice=None):
+        """Stop this controller only, leaving the power plan and journal alone.
+
+        Shares the tick mutex and refuses a busy call instead of declaring an
+        in-flight write stopped. Does not acquire the app guard or call any
+        port: it cannot reconcile a frozen write, drain another owner, or
+        restart the fenced legacy worker.
+        """
+        def action():
+            if local_choice is None:
+                return SessionResult("unchanged", "session_not_stopped")
+            if local_choice is not StopChoice.KEEP_CURRENT:
+                return SessionResult("blocked", "explicit_keep_current_required")
+            if self._phase not in self._STOPPABLE:
+                return SessionResult("blocked", "session_not_stoppable")
+            shown, self._stop_review = self._stop_review, None
+            if shown is None or reviewed is not shown:
+                return SessionResult("blocked", "stop_review_required")
+            if shown != self._stop_observation():
+                return SessionResult("blocked", "stop_review_stale")
+            previous_halt = self._halt
+            needs_recovery = self._phase == "frozen"
+            self._phase = "stopped_recovery_required" if needs_recovery else "stopped"
+            self._review = self._arm_review = None
+            self._halt = SessionResult(self._phase,
+                                       previous_halt.reason if needs_recovery else "kept_without_plan_change",
+                                       driver=previous_halt.driver if previous_halt else None)
+            return self._halt
+        return self._serial(action, use_guard=False, allow_halted=True)
+
     def tick(self):
         def action():
             if self._phase != "enabled_session":
@@ -236,10 +295,18 @@ class RuleModeController:
                 result = self._driver.tick()
             except Exception:
                 return self._halt or self._freeze("driver_failed")
+            except BaseException:
+                self._freeze("driver_interrupted")
+                raise
             if self._halt:
                 return self._halt
             if result.status == "frozen":
                 return self._freeze(result.reason, result)
+            if result.status == "paused":
+                self._phase = "paused"
+                self._review = self._arm_review = self._stop_review = None
+                self._halt = SessionResult("paused", result.reason, driver=result)
+                return self._halt
             return SessionResult(result.status, result.reason, driver=result)
         # RuleDriver owns the injected guard at tick time. Avoid reacquiring
         # a non-reentrant desktop guard; the controller lock still serializes.
