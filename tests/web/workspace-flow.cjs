@@ -29,7 +29,7 @@ function fixture() {
       Restore: "previous", RestorePlan: null, CooldownSeconds: 8, IntervalSeconds: 4}},
     copies: {}, writes: [], scans: [], samples: 0, pauses: 0, controls: [], reads: [],
     active: 1, overview: "ready", history: [], mark: false, previewDelay: 0,
-    rules: [], ruleDrafts: [], draftSimulations: [], configReviews: [], stagedRuleRequests: [], stagedRules: false, stagedCandidate: [], stagedInspections: [], readinessChecks: [], archiveRequests: [], archives: [], draftMoves: [], draftRevision: 0, snapshots: Array.from({length: 26}, (_, i) => ({
+    rules: [], ruleDrafts: [], draftSimulations: [], configReviews: [], stagedRuleRequests: [], stagedRules: false, stagedCandidate: [], stagedInspections: [], readinessChecks: [], recoveryChecks: [], archiveRequests: [], archives: [], draftMoves: [], draftRevision: 0, snapshots: Array.from({length: 26}, (_, i) => ({
       Name: ["关闭显示器时间", "睡眠时间", "最大处理器状态"][i] || "设置选项 " + (i + 1),
       GroupName: ["显示", "睡眠", "处理器"][i] || "其他设置", GroupId: key(15 + Math.min(i, 3)),
       SettingId: key(100 + i), AcValue: 20, DcValue: 10, Min: 0, Max: 100,
@@ -227,6 +227,19 @@ function fixture() {
         candidate:"verified_snapshot",candidate_count:test.stagedCandidate.length,journal:"invalid_provenance",
         legacy:"round_active",blockers:["runtime_not_connected",
           "journal_not_connected","journal_provenance_unverified","legacy_round_active"]};
+    },
+    review_rule_recovery_locally:async (...args)=>{
+      test.recoveryChecks.push(args);
+      if(args.length || test.recoveryState==="rejected") throw Error("private recovery error");
+      const view={
+        status:test.recoveryState || "unverified_history",read_only:true,
+        acknowledgement_available:false,activation_available:false,provenance:"unverified",
+        current_plan:{id:key(1),name:"本机当前 <计划>"},
+        history:{state:"confirmed",expected_plan_id:key(2),target_plan_id:key(1),recorded_observed_plan_id:key(1)},
+        comparison:"matches_target",historical_outcome:"unverified",
+      };
+      if(test.recoveryState) return {...view,current_plan:null,history:null,comparison:"unavailable",historical_outcome:null};
+      return view;
     },
     preview_processes: async (existing, incoming) => {
       const names = [...new Set([...existing,...incoming.map(name=>name.toLowerCase())])];
@@ -744,6 +757,42 @@ function geometry(scale) {
     await blockers.getByText("必须先处理旧单规则正在运行或尚未结束的一轮。",{exact:true}).waitFor();
     assert.equal(await settingsDialog.getByRole("button",{name:"启用多规则",exact:true}).count(),0);
     assert.deepEqual(await read("readinessChecks"),[true]);
+    const seeRecovery=settingsDialog.getByRole("button",{name:"查看启动写入保护记录",exact:true});
+    const recovery=settingsDialog.getByRole("region",{name:"启动写入保护记录",exact:true});
+    assert.deepEqual(await read("recoveryChecks"),[]);
+    await seeRecovery.focus();
+    await p.keyboard.press("Enter");
+    await settingsIdle();
+    await recovery.getByRole("heading",{name:"启动写入保护记录（只读）"}).waitFor();
+    await recovery.getByText("当前 Windows 电源计划：本机当前 <计划>",{exact:true}).waitFor();
+    assert.equal(await recovery.locator("code").nth(0).textContent(),"00000000-0000-4000-8000-000000000001");
+    assert.equal(await recovery.locator("p").filter({hasText:"历史预期原计划 GUID："}).locator("code").textContent(),
+      "00000000-0000-4000-8000-000000000002");
+    assert.equal(await recovery.locator("p").filter({hasText:"历史目标计划 GUID："}).locator("code").textContent(),
+      "00000000-0000-4000-8000-000000000001");
+    await recovery.getByText("仅比较当前 GUID：与历史目标计划相同。",{exact:true}).waitFor();
+    await recovery.getByText("历史结果未核实。当前计划相符不代表此前写入成功。",{exact:true}).waitFor();
+    assert.equal(await recovery.getByRole("button").count(),0);
+    assert.equal(await blockers.isVisible(),true);
+    for (const [index,[state,message]] of [
+      ["no_history","未找到历史记录；即使没有记录，也不能据此解除已触发的启动写入保护。"],
+      ["history_changed","读取时记录已变化，请重新查看。"],
+      ["rejected","无法核对启动写入保护记录。"],
+    ].entries()) {
+      if (index > 0) {
+        await p.evaluate(()=>{delete fixture.recoveryState;});
+        await seeRecovery.click();
+        await settingsIdle();
+        assert.equal(await recovery.locator("code").count(),4);
+      }
+      await p.evaluate(value=>{fixture.recoveryState=value;},state);
+      await seeRecovery.click();
+      await settingsIdle();
+      await recovery.getByText(message,{exact:true}).waitFor();
+      assert.equal(await recovery.locator("code").count(),0);
+      assert.doesNotMatch(await recovery.innerText(),/本机当前|历史目标计划 GUID|private recovery error/);
+    }
+    assert.deepEqual(await read("recoveryChecks"),[[],[],[],[],[],[]]);
     assert.deepEqual(await read("stagedRuleRequests"),["stage-review-fixture"]);
     assert.deepEqual(await read("writes"),beforeTrial);
     assert.deepEqual(await read("rules"),[]);
@@ -851,7 +900,7 @@ function geometry(scale) {
     await click("#control-rule");
     await idle();
     assert.equal((await read("controls")).at(-1)[0],"resume");
-    report.checks.push("one-shot matching, disabled draft save, editable draft priority, independent configuration review, explicit dormant save, snapshot inspection and archival, read-only runtime readiness, hypothetical ranked preview, rule choices and resume");
+    report.checks.push("one-shot matching, disabled draft save, editable draft priority, independent configuration review, explicit dormant save, snapshot inspection and archival, read-only runtime readiness and startup recovery history, hypothetical ranked preview, rule choices and resume");
     await p.evaluate(()=>{fixture.partial=true;});
     await preview("performance");
     await click("#apply-preview");

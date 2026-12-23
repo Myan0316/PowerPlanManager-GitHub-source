@@ -12,11 +12,84 @@ const preferences = (() => {
     el("settings-note").textContent = text;
   }
 
+  function renderRuleRecovery(output, view) {
+    output.append(element("h4", "启动写入保护记录（只读）"),
+      element("p", "查看记录不会解除启动写入保护，也不会恢复、启用规则或切换计划。"));
+    const unavailable = "无法核对启动写入保护记录。";
+    const register = (text, value) => {
+      const row = element("p", text);
+      row.append(element("code", value));
+      output.append(row);
+    };
+    const guid = value => typeof value === "string" &&
+      /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value);
+    const failures = new Map([
+      ["invalid_provenance", "历史来源标记无效，不能据此核对历史。"],
+      ["invalid_journal", "历史记录无效，不能据此核对历史。"],
+      ["missing_journal", "发现历史来源标记，但缺少对应的记录。"],
+      ["history_changed", "读取时记录已变化，请重新查看。"],
+    ]);
+    if (view?.read_only !== true || view.acknowledgement_available !== false ||
+        view.activation_available !== false) {
+      output.append(element("p", unavailable));
+      return;
+    }
+    const history = view.history;
+    const showHistory = view.status === "unverified_history" && view.historical_outcome === "unverified" &&
+      ["pending", "confirmed", "reconciled"].includes(history?.state) &&
+      [history.expected_plan_id, history.target_plan_id, history.recorded_observed_plan_id]
+        .every(id => id === null || guid(id));
+    if (view.status !== "no_history" && !showHistory) {
+      output.append(element("p", failures.get(view.status) ?? unavailable));
+      return;
+    }
+    const current = view.current_plan;
+    if (guid(current?.id) && typeof current.name === "string" && current.name.trim()) {
+      output.append(element("p", "当前 Windows 电源计划：" + current.name));
+      register("当前计划 GUID：", current.id);
+    } else {
+      output.append(element("p", "无法核对当前 Windows 电源计划。"));
+    }
+    if (!showHistory) {
+      output.append(element("p", "未找到历史记录；即使没有记录，也不能据此解除已触发的启动写入保护。"));
+      return;
+    }
+    output.append(element("p", "历史结果未核实。当前计划相符不代表此前写入成功。"));
+    register("历史预期原计划 GUID：", history.expected_plan_id ?? "未记录");
+    register("历史目标计划 GUID：", history.target_plan_id ?? "未记录");
+    register("记录中的读回 GUID（未核实）：", history.recorded_observed_plan_id ?? "未记录");
+    const comparisons = new Map([
+      ["matches_expected", "仅比较当前 GUID：与历史预期原计划相同。"],
+      ["matches_target", "仅比较当前 GUID：与历史目标计划相同。"],
+      ["differs", "仅比较当前 GUID：与历史预期和目标计划均不同。"],
+      ["no_attempt", "没有历史预期或目标计划可供比较。"],
+    ]);
+    output.append(element("p", guid(current?.id) ? comparisons.get(view.comparison) ?? "无法比较当前与历史 GUID。"
+      : "无法比较当前与历史 GUID。"));
+  }
+
   function button(label, click, cls = "") {
     const b = element("button", label, cls);
     b.type = "button";
     b.onclick = click;
     return b;
+  }
+
+  function appendRuleRecovery(parent) {
+    if (typeof api.review_rule_recovery_locally !== "function") return;
+    const recovery = element("section");
+    recovery.setAttribute("aria-label", "启动写入保护记录");
+    recovery.setAttribute("aria-live", "polite");
+    parent.append(button("查看启动写入保护记录", () => work(async () => {
+      recovery.replaceChildren();
+      let view;
+      try {
+        view = await api.review_rule_recovery_locally();
+      } catch {
+        // No native exception text and no fallback to any writer or old snapshot.
+      }
+      renderRuleRecovery(recovery, view);
+    })), recovery);
   }
 
   function mark(changed) {
@@ -853,8 +926,9 @@ const preferences = (() => {
           runtime.append(list, element("p", "本页不能启用或停止规则。检查未写入设置、日志，也未切换电源计划。"));
         })), runtime);
       }
+      appendRuleRecovery(library);
       root.append(library);
-    }
+    } else appendRuleRecovery(root);
     body().append(root);
     function current() {
       return {Enabled: enabled.checked, Processes: names, TargetPlan: target.value || null,
