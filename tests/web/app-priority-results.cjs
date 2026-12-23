@@ -1,0 +1,138 @@
+// Real Chromium with mocked Windows bridge. No writes or native access.
+const assert = require("node:assert/strict");
+const path = require("node:path");
+const {pathToFileURL} = require("node:url");
+const {chromium} = require("playwright");
+
+const url = pathToFileURL(path.resolve(__dirname, "../../src/web/index.html")).href;
+
+function fixture() {
+  const state = window.priorityResultsAudit = {calls:[], pending:[], closes:[], operations:[], views:0};
+  const reply = name => (...args) => new Promise(resolve => {
+    state.calls.push([name, ...args]);
+    state.pending.push(resolve);
+  });
+  window.pywebview = {api:{
+    operation: async (action, options) => {
+      state.operations.push([action, options]);
+      if (action !== "appearance") throw Error("unexpected native operation");
+      return {value:{Mode:"Light", Accent:"Ocean", Workspace:"normal"}};
+    },
+    plan_overview: async () => ({status:"ready", plans:[{name:"测试计划", active:true,
+      id:"00000000-0000-4000-8000-000000000001",
+      timeouts:{display:{ac:30, dc:30}, sleep:{ac:60, dc:60}}}]}),
+    prepare_priority_scan: async () => ({status:"ready", ticket:"ticket"}),
+    list_priority_apps: async () => ({status:"ready", view:"view" + (++state.views), limit:32,
+      choices:[{index:0,name:"same.exe",title:"测试窗口",readable:true},
+               {index:1,name:"same.exe",title:"测试窗口",readable:true}]}),
+    close_priority_view: async view => { state.closes.push(view); },
+    read_app_priority: reply("priority"),
+    read_app_default_cpu_sets: reply("cpu-set"),
+  }};
+}
+
+(async () => {
+  const launch = process.env.PPM_CHROMIUM_BINARY
+    ? {executablePath:process.env.PPM_CHROMIUM_BINARY}
+    : {channel:"chrome"};
+  const browser = await chromium.launch({...launch, headless:true});
+  try {
+    const page = await browser.newPage({viewport:{width:364,height:490}});
+    page.setDefaultTimeout(5000);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.addInitScript(fixture);
+    await page.goto(url);
+    await page.getByRole("button", {name:"专业模式"}).click();
+    await page.getByRole("navigation", {name:"专业模式导航"})
+      .getByRole("button", {name:"进程工具",exact:true}).click();
+    const entry = page.getByRole("button", {name:"读取应用进程信息"});
+    const dialog = page.getByRole("dialog", {name:"应用优先级"});
+    const select = dialog.getByRole("combobox");
+    const priority = dialog.getByRole("button", {name:"读取当前优先级"});
+    const sets = dialog.getByRole("button", {name:"读取默认 CPU Set"});
+    const results = page.locator("#app-priority-results");
+    const p = results.locator("#app-priority-result");
+    const s = results.locator("#app-default-cpu-sets-result");
+    const calls = () => page.evaluate(() => priorityResultsAudit.calls);
+    const resolve = (n, result) => page.evaluate(([index, outcome]) => priorityResultsAudit.pending[index](outcome),
+                                                  [n, result]);
+    async function open() {
+      await entry.focus();
+      await page.keyboard.press("Enter");
+      await dialog.waitFor();
+      await dialog.getByRole("status").getByText(/选择窗口后/).waitFor();
+      assert.equal(await page.evaluate(() => document.activeElement.id), "app-priority-title");
+    }
+    async function cleared() {
+      assert.equal(await results.isHidden(), true);
+      assert.equal(await p.textContent(), "");
+      assert.equal(await s.textContent(), "");
+    }
+    await open();
+    await cleared();
+    await select.selectOption("0");
+    assert.deepEqual(await calls(), []);
+    await priority.focus();
+    await page.keyboard.press("Enter");
+    assert.equal(await sets.isDisabled(), true);
+    assert.equal(await p.textContent(), "正在读取…");
+    assert.equal(await s.textContent(), "未读取");
+    await resolve(0, {status:"available",priority:"normal"});
+    await p.getByText("正常", {exact:true}).waitFor();
+    await sets.click();
+    assert.equal(await p.textContent(), "正常");
+    await resolve(1, {status:"available",selection:"selected",coordinates:[
+      {group_id:0,processor_number:4}, {group_id:1,processor_number:4}]});
+    await s.getByText(/组 1 · 逻辑处理器 4/).waitFor();
+    assert.equal(await p.textContent(), "正常");
+    assert.match(await results.innerText(), /非实时/);
+    assert.match(await dialog.innerText(), /不是硬锁/);
+    assert.equal(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+    await sets.click();
+    await resolve(2, {status:"available",selection:"unselected",coordinates:[]});
+    await s.getByText("未设置", {exact:true}).waitFor();
+    await sets.click();
+    await resolve(3, {status:"unavailable"});
+    await s.getByText("未知（未能核对）", {exact:true}).waitFor();
+    assert.equal(await p.textContent(), "正常");
+
+    await priority.click();
+    await select.selectOption("1");
+    await cleared();
+    await sets.click();
+    await resolve(4, {status:"available",priority:"high"});
+    assert.equal(await p.textContent(), "未读取");
+    await resolve(5, {status:"available",selection:"unselected",coordinates:[]});
+    await s.getByText("未设置", {exact:true}).waitFor();
+    await dialog.getByRole("button", {name:"重新扫描窗口"}).click();
+    await dialog.getByRole("status").getByText(/选择窗口后/).waitFor();
+    await cleared();
+    await select.selectOption("0");
+    await priority.click();
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({state:"hidden"});
+    await page.waitForFunction(() => document.activeElement.id === "process-app-priority");
+    await resolve(6, {status:"available",priority:"high"});
+    await cleared();
+
+    await page.evaluate(() => { delete window.pywebview.api.read_app_default_cpu_sets; });
+    await open();
+    await select.selectOption("0");
+    assert.equal(await sets.isDisabled(), true);
+    await priority.click();
+    await resolve(7, {status:"available",priority:"below_normal"});
+    await p.getByText("低于正常", {exact:true}).waitFor();
+    assert.equal(await s.textContent(), "当前连接不支持");
+    assert.deepEqual(await calls(), [
+      ["priority","view1",0], ["cpu-set","view1",0], ["cpu-set","view1",0], ["cpu-set","view1",0],
+      ["priority","view1",0], ["cpu-set","view1",1], ["priority","view2",0], ["priority","view3",0],
+    ]);
+    assert.equal(await page.evaluate(() => priorityResultsAudit.operations.some(([action]) => action !== "appearance")), false);
+    assert.deepEqual(errors, []);
+    await page.close();
+    console.log("Independent read-only process snapshots passed");
+  } finally {
+    await browser.close();
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });

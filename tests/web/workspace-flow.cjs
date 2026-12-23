@@ -29,7 +29,7 @@ function fixture() {
       Restore: "previous", RestorePlan: null, CooldownSeconds: 8, IntervalSeconds: 4}},
     copies: {}, writes: [], scans: [], samples: 0, pauses: 0, controls: [], reads: [], homeReads: 0,
     active: 1, overview: "ready", history: [], mark: false, previewDelay: 0,
-    rules: [], ruleDrafts: [], draftSimulations: [], configReviews: [], stagedRuleRequests: [], stagedRules: false, stagedCandidate: [], stagedInspections: [], readinessChecks: [], recoveryChecks: [], archiveRequests: [], archives: [], draftMoves: [], draftRevision: 0, snapshots: Array.from({length: 26}, (_, i) => ({
+    rules: [], ruleDrafts: [], draftSimulations: [], sequenceCalls: [], configReviews: [], stagedRuleRequests: [], stagedRules: false, stagedCandidate: [], stagedInspections: [], readinessChecks: [], recoveryChecks: [], archiveRequests: [], archives: [], draftMoves: [], draftRevision: 0, snapshots: Array.from({length: 26}, (_, i) => ({
       Name: ["关闭显示器时间", "睡眠时间", "最大处理器状态"][i] || "设置选项 " + (i + 1),
       GroupName: ["显示", "睡眠", "处理器"][i] || "其他设置", GroupId: key(15 + Math.min(i, 3)),
       SettingId: key(100 + i), AcValue: 20, DcValue: 10, Min: 0, Max: 100,
@@ -37,6 +37,7 @@ function fixture() {
     }))
   };
   const copy = value => structuredClone(value);
+  const revision = () => test.draftRevision.toString(16).padStart(64,"0");
   const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
   function activate(id, record = true) {
     const previous = test.plans.find(item => item.active).id;
@@ -155,23 +156,25 @@ function fixture() {
         restore_basis:draft.Restore,cooldown_seconds:draft.CooldownSeconds,
         states:[{matched_names:matched}],simulated_enable:!draft.Enabled};
     },
-    list_auto_rule_drafts:async()=>({interval_seconds:4,rules:copy(test.ruleDrafts),revision:String(test.draftRevision)}),
+    list_auto_rule_drafts:async()=>({interval_seconds:4,rules:copy(test.ruleDrafts),revision:revision()}),
     save_auto_rule_draft:async(name,draft)=>{
       test.ruleDrafts.push({id:key(201+test.ruleDrafts.length),order:1+test.ruleDrafts.length,
         name,target:draft.TargetPlan,enabled:false,
         restore:draft.Restore,restore_plan:draft.RestorePlan,cooldown:draft.CooldownSeconds,
         matches:draft.Processes.map(value=>({kind:"name",value}))});
-      return {interval_seconds:draft.IntervalSeconds,rules:copy(test.ruleDrafts),revision:String(++test.draftRevision)};
+      test.draftRevision++;
+      return {interval_seconds:draft.IntervalSeconds,rules:copy(test.ruleDrafts),revision:revision()};
     },
-    move_auto_rule_draft:async(id,direction,revision)=>{
-      test.draftMoves.push([id,direction,revision]);
-      if(revision!==String(test.draftRevision)) throw Error("草稿列表已变化，请重新查看后再调整顺序。");
+    move_auto_rule_draft:async(id,direction,expected)=>{
+      test.draftMoves.push([id,direction,expected]);
+      if(expected!==revision()) throw Error("草稿列表已变化，请重新查看后再调整顺序。");
       const start=test.ruleDrafts.findIndex(row=>row.id===id);
       const end=start+(direction==="up"?-1:1);
       const from=test.ruleDrafts[start], to=test.ruleDrafts[end];
       [from.order,to.order]=[to.order,from.order];
       [test.ruleDrafts[start],test.ruleDrafts[end]]=[to,from];
-      return {interval_seconds:4,rules:copy(test.ruleDrafts),revision:String(++test.draftRevision)};
+      test.draftRevision++;
+      return {interval_seconds:4,rules:copy(test.ruleDrafts),revision:revision()};
     },
     preview_saved_auto_rule_drafts:async hypothetical=>{
       test.draftSimulations.push(hypothetical);
@@ -183,6 +186,15 @@ function fixture() {
         restore_basis:"previous",cooldown_seconds:first.cooldown,waiting:rest.map(row=>row.id),
         plan_names:Object.fromEntries(test.plans.map(p=>[p.id,p.name])),
         states:test.ruleDrafts.map(row=>({id:row.id,name:row.name,order:row.order,state:"matched",matched_names:["game.exe"]}))};
+    },
+    preview_saved_auto_rule_sequence:async(steps,expected)=>{
+      test.sequenceCalls.push([copy(steps),expected]);
+      const scope={hypothetical:true,read_only:true};
+      if(expected!==revision())return {...scope,status:"blocked",reason:"drafts_changed",steps:[]};
+      if(test.sequenceBlocked)return {...scope,status:"blocked",reason:test.sequenceBlocked,steps:[]};
+      const view={...copy(test.sequenceReply),...scope};
+      if(test.sequenceDelay)return new Promise(resolve=>{test.releaseSequence=()=>resolve(view);});
+      return view;
     },
     review_saved_auto_rule_configuration:async confirmed=>{
       test.configReviews.push(confirmed);
@@ -1320,6 +1332,194 @@ function geometry(scale) {
     assert.equal((await read("controls")).at(-1)[0],"resume");
     report.checks.push("tray respects current menu plan, panel request survives show refresh, pause and resume");
     await p.close();
+
+    // Separate renderer: the sequence builder must not save, scan, or change
+    // the concurrent legacy rule editor or current Windows plan.
+    const seq = await testPage();
+    const testState = () => seq.evaluate(() => ({
+      writes:fixture.writes,scans:fixture.scans,enabled:fixture.settings.AutoSwitch.Enabled,
+      drafts:fixture.ruleDrafts,plan:fixture.plans.find(p=>p.active).id,
+      calls:fixture.sequenceCalls,
+    }));
+    const IDs = await seq.evaluate(() => {
+      const [a,b,c] = fixture.plans.map(p=>p.id);
+      const make = (i,name,kind,value,target) => ({
+        id:"00000000-0000-4000-8000-"+String(i).padStart(12,"0"),order:i,
+        name,target,enabled:false,restore:"previous",restore_plan:null,cooldown:8,matches:[{kind,value}]
+      });
+      const [game,render,pathRule] = fixture.ruleDrafts = [
+        make(1,"游戏优先","name","game.exe",c),
+        make(2,"渲染","name","render.exe",b),
+        make(3,"仅路径匹配","path","C:\\分类\\机密\\private.exe",c),
+      ];
+      fixture.draftRevision=4;
+      const policy={restore_rule:render.id,restore_target:a,restore_basis:"previous",cooldown_seconds:8};
+      const row=(at,before,after,attrs={})=>({at_seconds:at,active_before:before,active_after:after,
+        status:"idle",reason:"no_match",explanation:"no_match",winner:null,waiting:[],previous_winner:null,
+        unverified_rule:null,manual_plan:null,...policy,...attrs});
+      fixture.sequenceReply={status:"preview_ready",initial_plan:a,
+        plan_names:Object.fromEntries(fixture.plans.map(p=>[p.id,p.name])),
+        steps:[
+          row(0,a,b,{status:"switch",reason:"first_winner",explanation:"first_winner",winner:render.id}),
+          row(5,b,b,{status:"keep",reason:"handoff",explanation:"same_winner",winner:render.id}),
+          row(10,b,c,{status:"switch",reason:"handoff",explanation:"handoff",winner:game.id,previous_winner:render.id,waiting:[render.id]}),
+          row(15,c,c,{status:"cooldown",reason:"all_apps_exited",explanation:"all_apps_exited"}),
+          row(20,c,c,{status:"blocked",reason:"target_missing",explanation:"target_missing",waiting:[render.id,game.id]}),
+          row(25,c,c,{status:"blocked",reason:"higher_priority_unverified",explanation:"higher_priority_unverified",unverified_rule:pathRule.id}),
+          row(30,c,a,{status:"held",reason:"manual_override",explanation:"manual_override",manual_plan:a}),
+          row(35,a,a,{status:"released",reason:"manual_override",explanation:"manual_override"}),
+        ]};
+      return {a,b,c};
+    });
+    const before = await testState();
+    await seq.setViewportSize({width:364,height:361});
+    const dialog = seq.getByRole("dialog");
+    const openRule = async () => {
+      await seq.locator("#configure-rule").click();
+      await dialog.getByText("独立规则草稿（不会运行）",{exact:true}).click();
+    };
+    await openRule();
+    const entry = dialog.getByRole("button",{name:"启动与退出顺序预演",exact:true});
+    await entry.focus();
+    await seq.keyboard.press("Enter");
+    const builder = dialog.getByRole("region",{name:"启动与退出顺序预演"});
+    const start = builder.getByRole("button",{name:"开始顺序预演",exact:true});
+    await start.waitFor();
+    assert.equal(await builder.getByLabel("private.exe",{exact:true}).count(),1);
+    assert.doesNotMatch(await builder.textContent(),/分类|机密|C:\\/);
+    assert.equal(await builder.getByRole("spinbutton").count(),0);
+    const append = builder.getByRole("button",{name:"在末尾添加步骤"});
+    const remove = builder.getByRole("button",{name:"删除所选步骤"});
+    const selector = builder.getByLabel("选择要编辑的步骤");
+    const seconds = builder.getByLabel("时间（整数秒）");
+    const manual = builder.getByLabel("模拟手动选择电源计划（可选）");
+    const pick = name => builder.getByLabel(name,{exact:true});
+    await pick("render.exe").check();
+    await append.click();
+    assert.equal(await seconds.inputValue(),"5");
+    assert.equal(await pick("render.exe").isChecked(),true);
+    await seconds.fill("0");
+    assert.equal(await start.getAttribute("aria-disabled"),"true");
+    await seconds.fill("601");
+    assert.equal(await start.getAttribute("aria-disabled"),"true");
+    assert.equal((await testState()).calls.length,0);
+    await seconds.fill("5");
+    await append.click();
+    await pick("game.exe").check();
+    await append.click();
+    await pick("game.exe").uncheck();
+    await pick("render.exe").uncheck();
+    await append.click();
+    await pick("game.exe").check();
+    await pick("render.exe").check();
+    await append.click();
+    await pick("game.exe").uncheck();
+    await pick("render.exe").uncheck();
+    await pick("private.exe").check();
+    await append.click();
+    await pick("private.exe").uncheck();
+    await pick("game.exe").check();
+    await manual.selectOption(IDs.a);
+    await append.click();
+    assert.equal(await manual.inputValue(),"");
+    await pick("game.exe").uncheck();
+    for (let i=8;i<12;i++) await append.click();
+    assert.equal(await append.isDisabled(),true);
+    for (let i=12;i>8;i--) await remove.click();
+    assert.equal(await selector.locator("option").count(),8);
+    assert.equal(await seq.evaluate(()=>document.activeElement.tagName),"SELECT");
+    await start.focus();
+    await seq.keyboard.press("Enter");
+    const output=builder.getByRole("region",{name:"顺序预演结果"});
+    const results=output.locator("li");
+    const timeLine = output.getByRole("heading",{name:"模拟时间线"});
+    await timeLine.waitFor();
+    assert.equal(await timeLine.evaluate(node=>node===document.activeElement),true);
+    assert.equal(await results.count(),8);
+    assert.match(await results.nth(0).textContent(),/日常办公.*工作室.*本轮首次采用.*渲染/);
+    assert.match(await results.nth(1).textContent(),/继续采用.*渲染/);
+    assert.doesNotMatch(await results.nth(1).textContent(),/交接/);
+    assert.match(await results.nth(2).textContent(),/从.*渲染.*交接给.*游戏优先.*未采用.*渲染.*恢复策略.*渲染.*日常办公.*冷却 8 秒/);
+    assert.match(await results.nth(3).textContent(),/仍在等待冷却/);
+    assert.match(await results.nth(4).textContent(),/目标计划不可用.*游戏优先.*渲染.*本步不据此恢复/);
+    assert.doesNotMatch(await results.nth(4).textContent(),/没有匹配/);
+    assert.match(await results.nth(5).textContent(),/匹配待核对.*仅路径匹配/);
+    assert.match(await results.nth(6).textContent(),/渲染.*日常办公.*模拟手动选择.*接管.*本步不据此恢复/);
+    assert.match(await results.nth(7).textContent(),/本轮结束，保留手动选择/);
+    assert.doesNotMatch(await output.textContent(),/分类|机密|C:\\/);
+    const request = (await testState()).calls[0];
+    assert.deepEqual(request, [[
+      {at_seconds:0,running:["render.exe"]},{at_seconds:5,running:["render.exe"]},
+      {at_seconds:10,running:["render.exe","game.exe"]},{at_seconds:15,running:[]},
+      {at_seconds:20,running:["game.exe","render.exe"]},{at_seconds:25,running:["private.exe"]},
+      {at_seconds:30,running:["game.exe"],manual_plan:IDs.a},{at_seconds:35,running:[]}
+    ],"4".padStart(64,"0")]);
+    assert.deepEqual(await seq.evaluate(inspectFrame),[]);
+    assert.equal(await builder.evaluate(node=>node.scrollWidth <= node.clientWidth+1),true);
+    await seq.screenshot({path:path.join(out,"rule-sequence-narrow-MOCK.png")});
+    await results.nth(2).locator("strong").scrollIntoViewIfNeeded();
+    await seq.screenshot({path:path.join(out,"rule-sequence-handoff-MOCK.png")});
+    // Editing invalidates an in-flight result; closing while still in flight
+    // remains available by keyboard and never writes or displays a late result.
+    await seq.evaluate(()=>{fixture.sequenceDelay=true;});
+    await start.click();
+    await seq.waitForFunction(()=>typeof fixture.releaseSequence==="function");
+    await seconds.fill("36");
+    await seq.evaluate(()=>{fixture.releaseSequence();delete fixture.releaseSequence;});
+    assert.equal(await output.getByRole("heading").count(),0);
+    await seconds.fill("35");
+    await start.click();
+    await seq.waitForFunction(()=>typeof fixture.releaseSequence==="function");
+    await start.focus();
+    await seq.keyboard.press("Escape");
+    await builder.waitFor({state:"hidden"});
+    assert.equal(await entry.evaluate(node=>node===document.activeElement),true);
+    await seq.evaluate(()=>{fixture.releaseSequence();delete fixture.releaseSequence;fixture.sequenceDelay=false;});
+    assert.equal(await output.getByRole("heading").count(),0);
+    await entry.click();
+    await start.waitFor();
+    await seq.evaluate(()=>{fixture.draftRevision++;});
+    await start.click();
+    await builder.getByText("已存草稿已变化，请关闭预演并重新打开。",{exact:true}).waitFor();
+    assert.equal(await output.getByRole("heading").count(),0);
+    await builder.getByRole("button",{name:"关闭顺序预演"}).click();
+    await entry.click();
+    await start.waitFor();
+    await seq.evaluate(()=>{fixture.sequenceBlocked="write_unconfirmed";});
+    await start.click();
+    await builder.getByText("上次写入结果未确认，请先刷新核对。",{exact:true}).waitFor();
+    assert.equal(await output.getByRole("heading").count(),0);
+    await builder.getByRole("button",{name:"关闭顺序预演"}).click();
+    await entry.click();
+    await start.waitFor();
+    await seq.evaluate(()=> {
+      fixture.sequenceBlocked=null;
+      const view = fixture.sequenceReply;
+      const [first,cooling] = [view.steps[0],view.steps[3]];
+      view.steps = [first,{...cooling,at_seconds:5,active_before:first.active_after,active_after:first.active_after},
+        {...cooling,at_seconds:15,status:"switch",reason:"restore",explanation:"restore",
+          active_before:first.active_after,active_after:view.initial_plan}];
+    });
+    await pick("render.exe").check();
+    await append.click();
+    await pick("render.exe").uncheck();
+    await append.click();
+    await seconds.fill("15");
+    await start.click();
+    await timeLine.waitFor();
+    assert.match(await results.nth(2).textContent(),/工作室.*日常办公.*冷却结束，本步模拟恢复/);
+    await builder.getByRole("button",{name:"关闭顺序预演"}).click();
+    await seq.locator("#settings-close").click();
+    await seq.evaluate(()=>{delete api.preview_saved_auto_rule_sequence;});
+    await openRule();
+    await dialog.getByText("当前桌面连接不支持启动与退出顺序预演。",{exact:true}).waitFor();
+    assert.equal(await entry.count(),0);
+    assert.equal(await dialog.getByRole("button",{name:"假设启用全部草稿并预演"}).isVisible(),true);
+    const {calls,...after}=await testState();
+    assert.equal(calls.length,6);
+    assert.deepEqual(after,{writes:before.writes,scans:before.scans,enabled:before.enabled,drafts:before.drafts,plan:before.plan});
+    report.checks.push("read-only rule sequence runs from the existing draft editor: wait, same winner, handoff, blocked, uncertainty, takeover, editing, cancel and legacy bridge");
+    await seq.close();
 
     for (const scale of [1,1.25,1.5,2]) {
       const page = await testPage(scale);

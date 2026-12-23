@@ -13,9 +13,47 @@
   let returnFocus;
   const restart = "无法确认上次操作已结束。请完全退出应用后重开。";
 
+  const results = document.createElement("section");
+  results.id = "app-priority-results";
+  results.hidden = true;
+  results.setAttribute("aria-labelledby", "app-priority-results-title");
+  const resultTitle = document.createElement("h3");
+  resultTitle.id = "app-priority-results-title";
+  resultTitle.textContent = "所选窗口的最近读取（非实时）";
+  const listResults = document.createElement("dl");
+  function addResult(id, title) {
+    const label = document.createElement("dt");
+    label.textContent = title;
+    const value = document.createElement("dd");
+    value.id = id;
+    value.style.marginInlineStart = "0";
+    value.style.overflowWrap = "anywhere";
+    listResults.append(label, value);
+    return value;
+  }
+  const priorityResult = addResult("app-priority-result", "进程优先级");
+  const setsResult = addResult("app-default-cpu-sets-result", "默认 CPU Set");
+  results.append(resultTitle, listResults);
+  reload.after(results);
+
+  function clearResults() {
+    results.hidden = true;
+    priorityResult.textContent = setsResult.textContent = "";
+  }
+
+  function beginResult(target) {
+    if (results.hidden) {
+      priorityResult.textContent = typeof bridge()?.read_app_priority === "function" ? "未读取" : "当前连接不支持";
+      setsResult.textContent = typeof bridge()?.read_app_default_cpu_sets === "function" ? "未读取" : "当前连接不支持";
+      results.hidden = false;
+    }
+    target.textContent = "正在读取…";
+  }
+
   function stop() {
     blocked = true;
     generation++;
+    clearResults();
     list.disabled = read.disabled = readSets.disabled = reload.disabled = true;
     status.textContent = restart;
   }
@@ -36,6 +74,7 @@
     cancel(activeTicket);
     activeTicket = undefined;
     currentView = undefined;
+    clearResults();
     list.replaceChildren();
     list.disabled = read.disabled = readSets.disabled = true;
     reload.disabled = blocked;
@@ -106,6 +145,7 @@
 
   list.addEventListener("change", () => {
     generation++;
+    clearResults();
     updateReadButtons();
     status.textContent = list.value === "" ? "请选择应用窗口。" : "已选择窗口，请点击要读取的项目。";
   });
@@ -118,38 +158,47 @@
 
   function describeSets(reply) {
     if (reply?.status !== "available" || !Array.isArray(reply.coordinates)) return null;
-    if (reply.selection === "unselected" && !reply.coordinates.length) return "本次读取：此进程未设置默认 CPU Set。";
+    if (reply.selection === "unselected" && !reply.coordinates.length) {
+      return {message:"本次读取：此进程未设置默认 CPU Set。", value:"未设置"};
+    }
     if (reply.selection !== "selected" || !reply.coordinates.length || reply.coordinates.length > 4096) return null;
     const shown = reply.coordinates.map(item =>
       Number.isInteger(item?.group_id) && item.group_id >= 0 && item.group_id <= 65535 &&
       Number.isInteger(item?.processor_number) && item.processor_number >= 0 && item.processor_number < 64
         ? `组 ${item.group_id} · 逻辑处理器 ${item.processor_number}` : null);
     if (shown.includes(null) || new Set(shown).size !== shown.length) return null;
-    return `本次读取的默认 CPU Set：${shown.join("；")}。`;
+    const value = shown.join("；");
+    return {message:"本次读取的默认 CPU Set：" + value + "。", value};
   }
 
-  async function readSelected(method, loading, unavailable, describe) {
+  async function readSelected(method, target, loading, unavailable, describe) {
     if (blocked || !local() || !currentView || list.value === "" || list.selectedOptions[0]?.disabled ||
         typeof bridge()?.[method] !== "function") return;
     const request = ++generation;
     const view = currentView, selection = list.value;
     const current = () => local() && generation === request && view === currentView && selection === list.value;
     status.textContent = loading;
+    beginResult(target);
     read.disabled = readSets.disabled = true;
+    function show(outcome) {
+      status.textContent = outcome?.message ?? unavailable;
+      target.textContent = outcome?.value ?? "未知（未能核对）";
+    }
     try {
       const reply = await bridge()[method](view, Number(selection));
       if (reply?.reason === "cleanup_unconfirmed") { stop(); return; }
-      if (current()) status.textContent = describe(reply) || unavailable;
+      if (current()) show(describe(reply));
     } catch {
-      if (current()) status.textContent = unavailable;
+      if (current()) show(null);
     } finally {
       if (current()) updateReadButtons();
     }
   }
-  read.addEventListener("click", () => readSelected("read_app_priority", "正在读取优先级…",
+  read.addEventListener("click", () => readSelected("read_app_priority", priorityResult, "正在读取优先级…",
     "优先级未知。窗口可能已关闭或无法读取，请重新扫描。",
-    reply => reply?.status === "available" && labels.has(reply.priority) ? `当前进程优先级：${labels.get(reply.priority)}。` : null));
-  readSets.addEventListener("click", () => readSelected("read_app_default_cpu_sets", "正在读取默认 CPU Set…",
+    reply => reply?.status === "available" && labels.has(reply.priority)
+      ? {message:"当前进程优先级：" + labels.get(reply.priority) + "。", value:labels.get(reply.priority)} : null));
+  readSets.addEventListener("click", () => readSelected("read_app_default_cpu_sets", setsResult, "正在读取默认 CPU Set…",
     "默认 CPU Set 未知。窗口可能已关闭，或 Windows 未能提供可核对的配置。请重新扫描后再试。", describeSets));
 
   reload.addEventListener("click", refresh);

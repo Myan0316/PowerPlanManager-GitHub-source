@@ -60,6 +60,14 @@
 .rule-form summary { color: var(--ink); }
 .rule-form .app-actions { justify-content: flex-start; margin: 12px 0 6px; gap: 5px; }
 .rule-form button { padding: 5px 8px; font-size: 13px; }
+.rule-sequence { margin-block: 8px 16px; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+.rule-sequence h4, .rule-sequence h5 { margin: 4px 0 8px; }
+.rule-sequence-tools { display: flex; flex-wrap: wrap; gap: 4px; }
+.rule-sequence select, .rule-sequence input:not([type=checkbox]) { max-width: 100%; }
+.rule-sequence-apps label { display: block; overflow-wrap: anywhere; }
+.rule-sequence button[aria-disabled=true] { opacity: .6; cursor: default; }
+.rule-sequence-results { padding-inline-start: 22px; }
+.rule-sequence-results > li + li { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 8px; }
 .app-menu, .app-source:not(:empty) {
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px;
   background: var(--subtle); border-radius: 8px; margin: 8px 0; border: 1px solid var(--line);

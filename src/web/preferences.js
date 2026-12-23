@@ -642,6 +642,7 @@ const preferences = (() => {
     root.append(grid, create, advanced, summary);
     if (api.list_auto_rule_drafts && api.save_auto_rule_draft) {
       const library = element("details");
+      let sequence;
       library.append(element("summary", "独立规则草稿（不会运行）"),
         element("p", "将当前编辑内容另存为本机草稿，不替换运行中的规则。优先级数字越小越优先；上移或下移会立即保存草稿顺序。"));
       const draftName = field(library, "独立草稿名称", element("input"));
@@ -658,6 +659,7 @@ const preferences = (() => {
       const runtime = element("section");
       runtime.setAttribute("aria-live", "polite");
       function renderDrafts(book, movedId, direction) {
+        sequence?.observeDrafts(book);
         simulation.replaceChildren();
         configuration.replaceChildren();
         stagedSnapshot.replaceChildren();
@@ -687,6 +689,7 @@ const preferences = (() => {
           if (api.move_auto_rule_draft && book.revision) {
             function move(action, label, disabled) {
               const control = button(label, () => work(async () => {
+                sequence?.beforeDraftEdit();
                 simulation.replaceChildren();
                 configuration.replaceChildren();
                 stagedSnapshot.replaceChildren();
@@ -709,6 +712,7 @@ const preferences = (() => {
         if (refocus) requestAnimationFrame(() => { if (refocus.isConnected) refocus.focus(); });
       }
       library.append(button("另存为独立草稿", () => work(async () => {
+        sequence?.beforeDraftEdit();
         renderDrafts(await api.save_auto_rule_draft(draftName.value, current()));
         draftName.value = "";
         return "已另存为停用草稿，当前规则未改变。";
@@ -756,6 +760,8 @@ const preferences = (() => {
             simulation.append(element("p", "这是假设预演，未保存或启用规则，也未切换计划。"));
           })), simulation);
       }
+      sequence = appendRuleSequence(library, api, () =>
+        planStatus === "ready" && !window.workspace.unknown() ? planOptions() : []);
       function renderRuleSnapshot(output, rows, label, showIds = false) {
         if (!rows?.length) return;
         const rules = element("ol");

@@ -26,6 +26,7 @@ from desktop import rule_profile_win_interactive as interactive
 from desktop.rule_profile_win_token import _Rejected as _TokenRejected
 
 _HOST_ENABLED = False
+_DISABLED_EXIT = 78  # Distinguishes the reached hard gate from a bootloader failure.
 _EXE = "PowerPlanManager-InitialAffinity.exe"
 _LOCK, _ENTERED = Lock(), False
 _SESSION_SECONDS = 180
@@ -166,8 +167,9 @@ def _session(host, *, clock=monotonic):
 
 def main():
     """Future packager entry only. No external callers or argument parsing."""
-    if (not _HOST_ENABLED or not launch._RELEASE_ENABLED
-            or sys.platform != "win32" or C.sizeof(_P) != 8
+    if not _HOST_ENABLED or not launch._RELEASE_ENABLED:
+        return _DISABLED_EXIT
+    if (sys.platform != "win32" or C.sizeof(_P) != 8
             or sysconfig.get_platform() != "win-amd64"
             or getattr(sys, "frozen", None) is not True
             or not _fixed_path(sys.executable)

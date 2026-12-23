@@ -39,13 +39,13 @@ class HostTests(unittest.TestCase):
         for args in ([], ["--enable", "C:\\test.exe", "2"]):
             completed = subprocess.run([sys.executable, str(root / "src" / "affinity_launcher.py"), *args],
                                        capture_output=True, check=False, timeout=10)
-            self.assertEqual((completed.returncode, completed.stdout, completed.stderr), (1, b"", b""))
+            self.assertEqual((completed.returncode, completed.stdout, completed.stderr), (78, b"", b""))
 
     def test_release_gates_are_independent_and_do_not_initialize_native(self):
         for host_gate, adapter_gate in ((False, False), (True, False), (False, True)):
             with patch.multiple(host, _HOST_ENABLED=host_gate), \
                     patch.object(win, "_RELEASE_ENABLED", adapter_gate), patch.object(host, "_NativeHost") as factory:
-                self.assertEqual(host.main(), 1)
+                self.assertEqual(host.main(), 78)
             factory.assert_not_called()
 
     def test_hypothetical_package_rejects_any_argument_and_wrong_native_image(self):
