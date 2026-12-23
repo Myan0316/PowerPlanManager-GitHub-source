@@ -386,7 +386,7 @@ class PlanApiTests(unittest.TestCase):
             changed = self.api.inspect_staged_auto_rule_configuration(True)
         self.assertEqual(changed["snapshot_state"], "changed")
         self.assertNotIn("rules", changed)
-        for broken in (b"not JSON", raw.replace(b'"version": 1', b'"version": 99', 1)):
+        for broken in (b"not JSON", raw.replace(b'"version": 2', b'"version": 99', 1)):
             candidate.path.write_bytes(broken)
             with patch.object(api_module.power_plans, "list_plans") as inventory:
                 unreadable = self.api.inspect_staged_auto_rule_configuration(True)
@@ -394,6 +394,64 @@ class PlanApiTests(unittest.TestCase):
                 self.assertNotIn("rules", unreadable)
                 inventory.assert_not_called()
             self.assertEqual(candidate.path.read_bytes(), broken)
+
+    def test_archive_requires_native_confirmation_and_preserves_exact_disabled_snapshot(self):
+        from core import rule_candidate_store
+        from core.rule_book import DraftRuleStore
+
+        root, plans = self.stage_rule_fixture()
+        drafts = DraftRuleStore(root / "auto-rule-drafts.json")
+        candidate = rule_candidate_store.RuleCandidateStore(root / "staged-auto-rules.json")
+        candidate.create(drafts.read()[1])
+        originally_staged = candidate.path.read_bytes()
+        raw_drafts = drafts.path.read_bytes()
+        with patch.object(api_module.power_plans, "list_plans", return_value=plans), \
+                patch.object(api_module.power_plans, "activate") as activate, \
+                patch.object(api_module.app_settings, "save_settings") as save, \
+                patch.object(rule_candidate_store, "_windows_archive",
+                             side_effect=lambda src, dst, revision: src.rename(dst)) as move:
+            with self.assertRaisesRegex(ValueError, "有效的待用快照"):
+                self.api.archive_staged_auto_rule_configuration({"confirmed": True})
+            report = self.api.inspect_staged_auto_rule_configuration(True)
+            token = report["archive_review_id"]
+            self.window.confirm = False
+            self.assertEqual(self.api.archive_staged_auto_rule_configuration(token)["status"], "cancelled")
+            move.assert_not_called()
+            self.assertEqual(candidate.path.read_bytes(), originally_staged)
+            self.window.confirm = True
+            archived = self.api.archive_staged_auto_rule_configuration(token)
+            self.assertEqual(archived["status"], "archived")
+            self.assertFalse(archived["activation_available"])
+            self.assertEqual(candidate.read(), (None, None))
+            self.assertEqual((root / archived["archive_name"]).read_bytes(), originally_staged)
+            with self.assertRaisesRegex(ValueError, "有效的待用快照"):
+                self.api.archive_staged_auto_rule_configuration(token)
+            self.assertEqual(drafts.path.read_bytes(), raw_drafts)
+            self.assertEqual(self.api.review_saved_auto_rule_configuration(True)["stage_state"], "available")
+            activate.assert_not_called()
+            save.assert_not_called()
+
+    def test_archive_never_moves_revised_candidate_after_native_dialog(self):
+        from core import rule_candidate_store
+        from core.rule_book import DraftRuleStore
+
+        root, plans = self.stage_rule_fixture()
+        drafts = DraftRuleStore(root / "auto-rule-drafts.json")
+        candidate = rule_candidate_store.RuleCandidateStore(root / "staged-auto-rules.json")
+        candidate.create(drafts.read()[1])
+        with patch.object(api_module.power_plans, "list_plans", return_value=plans), \
+                patch.object(rule_candidate_store, "_windows_archive") as move:
+            token = self.api.inspect_staged_auto_rule_configuration(True)["archive_review_id"]
+            later = candidate.path.read_bytes() + b" "
+            def confirm(*_):
+                candidate.path.write_bytes(later)
+                return True
+            with patch.object(self.window, "create_confirmation_dialog", side_effect=confirm), \
+                    self.assertRaisesRegex(ValueError, "待用配置已变化"):
+                self.api.archive_staged_auto_rule_configuration(token)
+            move.assert_not_called()
+            self.assertEqual(candidate.path.read_bytes(), later)
+            self.assertFalse(list(root.glob("archived-auto-rules-*.json")))
 
     def test_saved_drafts_preview_is_explicit_sorted_and_does_not_touch_live_rule(self):
         game = {"Enabled": True, "Processes": ["game.exe"], "TargetPlan": es.PLAN_B,

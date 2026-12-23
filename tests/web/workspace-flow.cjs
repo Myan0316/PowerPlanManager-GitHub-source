@@ -29,7 +29,7 @@ function fixture() {
       Restore: "previous", RestorePlan: null, CooldownSeconds: 8, IntervalSeconds: 4}},
     copies: {}, writes: [], scans: [], samples: 0, pauses: 0, controls: [], reads: [],
     active: 1, overview: "ready", history: [], mark: false, previewDelay: 0,
-    rules: [], ruleDrafts: [], draftSimulations: [], configReviews: [], stagedRuleRequests: [], stagedRules: false, stagedCandidate: [], stagedInspections: [], draftMoves: [], draftRevision: 0, snapshots: Array.from({length: 26}, (_, i) => ({
+    rules: [], ruleDrafts: [], draftSimulations: [], configReviews: [], stagedRuleRequests: [], stagedRules: false, stagedCandidate: [], stagedInspections: [], archiveRequests: [], archives: [], draftMoves: [], draftRevision: 0, snapshots: Array.from({length: 26}, (_, i) => ({
       Name: ["关闭显示器时间", "睡眠时间", "最大处理器状态"][i] || "设置选项 " + (i + 1),
       GroupName: ["显示", "睡眠", "处理器"][i] || "其他设置", GroupId: key(15 + Math.min(i, 3)),
       SettingId: key(100 + i), AcValue: 20, DcValue: 10, Min: 0, Max: 100,
@@ -205,11 +205,20 @@ function fixture() {
       if(confirmed!==true) throw Error("Missing explicit read of staged candidate");
       const scope={read_only:true,armed:false,activation_available:false};
       if(!test.stagedRules) return {...scope,snapshot_state:"not_staged"};
-      return {...scope,snapshot_state:"saved",interval_seconds:4,
+      return {...scope,snapshot_state:"saved",interval_seconds:4,archive_review_id:"archive-fixture",
         draft_relation:JSON.stringify(test.ruleDrafts)===JSON.stringify(test.stagedCandidate)?"same":"different",
         rules:test.stagedCandidate.map((row,i)=>({...row,
           target_name:test.stagedPlanMissing&&i===1?null:test.plans.find(p=>p.id===row.target)?.name,
           findings:test.stagedPlanMissing&&i===1?["missing_target"]:[]}))};
+    },
+    archive_staged_auto_rule_configuration:async token=>{
+      test.archiveRequests.push(token);
+      if(token!=="archive-fixture"||!test.stagedRules) throw Error("Invalid archive receipt");
+      if(!test.confirmArchive) return {status:"cancelled",activation_available:false};
+      test.archives.push(copy(test.stagedCandidate));
+      test.stagedRules=false;
+      test.stagedCandidate=[];
+      return {status:"archived",archive_name:"archived-auto-rules-fixture.json",activation_available:false};
     },
     preview_processes: async (existing, incoming) => {
       const names = [...new Set([...existing,...incoming.map(name=>name.toLowerCase())])];
@@ -721,6 +730,28 @@ function geometry(scale) {
     assert.deepEqual(await read("ruleDrafts"),beforeMoves);
     assert.deepEqual(await read("writes"),beforeTrial);
     assert.deepEqual(await read("rules"),[]);
+    await inspectConfiguration.click();
+    await settingsIdle();
+    const archiveConfiguration=settingsDialog.getByRole("button",{name:"将待用配置移入归档",exact:true});
+    await archiveConfiguration.waitFor();
+    assert.deepEqual(await read("archiveRequests"),[]);
+    await archiveConfiguration.click();
+    await settingsIdle();
+    await settingsDialog.getByText("已取消，待用配置未移动。",{exact:true}).waitFor();
+    assert.deepEqual(await read("stagedCandidate"),draftsBeforeSimulation);
+    await p.evaluate(()=>{fixture.confirmArchive=true;});
+    await archiveConfiguration.click();
+    await settingsIdle();
+    await settingsDialog.getByRole("heading",{name:"待用配置已归档（未启用）"}).waitFor();
+    await settingsDialog.getByText("archived-auto-rules-fixture.json",{exact:true}).waitFor();
+    assert.deepEqual(await read("archives"),[draftsBeforeSimulation]);
+    assert.deepEqual(await read("archiveRequests"),["archive-fixture","archive-fixture"]);
+    assert.equal(await archiveConfiguration.count(),0);
+    await settingsDialog.getByRole("button",{name:"审查已存多规则配置"}).click();
+    await settingsIdle();
+    await stageConfiguration.waitFor();
+    assert.deepEqual(await read("writes"),beforeTrial);
+    assert.deepEqual(await read("rules"),[]);
     dismissNext.add(p);
     await settingsDialog.getByRole("button",{name:"载入编辑 晚间游戏"}).click();
     assert.equal(await settingsDialog.getByRole("textbox",{name:"独立草稿名称"}).inputValue(),"");
@@ -766,7 +797,7 @@ function geometry(scale) {
     await click("#control-rule");
     await idle();
     assert.equal((await read("controls")).at(-1)[0],"resume");
-    report.checks.push("one-shot matching, disabled draft save, editable draft priority, independent configuration review, explicit dormant save and snapshot inspection, hypothetical ranked preview, rule choices and resume");
+    report.checks.push("one-shot matching, disabled draft save, editable draft priority, independent configuration review, explicit dormant save, snapshot inspection and archival, hypothetical ranked preview, rule choices and resume");
     await p.evaluate(()=>{fixture.partial=true;});
     await preview("performance");
     await click("#apply-preview");

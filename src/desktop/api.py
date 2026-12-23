@@ -50,6 +50,8 @@ class PlanApi:
         self._rule_stage_lock = threading.Lock()
         self._rule_stage_generation = 0
         self._rule_stage_review = None
+        self._rule_archive_generation = 0
+        self._rule_archive_review = None
         self._allow_background = False
         self._desktop_visible = True
         self._monitor = None
@@ -529,6 +531,10 @@ class PlanApi:
 
         if requested is not True:
             raise ValueError("请明确选择查看待用配置。")
+        with self._rule_stage_lock:
+            self._rule_archive_generation += 1
+            generation = self._rule_archive_generation
+            self._rule_archive_review = None
         scope = {"read_only": True, "armed": False, "activation_available": False}
         try:
             root = data_directory()
@@ -554,8 +560,52 @@ class PlanApi:
             return {**scope, "snapshot_state": "unverified"}
         if revision != current:
             return {**scope, "snapshot_state": "changed"}
-        return {**review_activation(staged, plans), **scope, "snapshot_state": "saved",
-                "draft_relation": relation}
+        result = {**review_activation(staged, plans), **scope, "snapshot_state": "saved",
+                  "draft_relation": relation}
+        with self._rule_stage_lock:
+            if generation != self._rule_archive_generation or self._unknown_state or not self._desktop_visible:
+                return result
+            receipt = uuid.uuid4().hex
+            self._rule_archive_review = receipt, revision, len(staged.rules), time.monotonic() + 120
+        return {**result, "archive_review_id": receipt}
+
+    def archive_staged_auto_rule_configuration(self, token):
+        """Move the exact inactive snapshot aside only after native consent."""
+        from core.paths import data_directory
+        from core.rule_candidate_store import RuleCandidateStore
+
+        with self._exclusive():
+            self._require_known_state()
+            if not self._desktop_visible or not webview.windows:
+                raise ValueError("请在可见的本机窗口确认归档。")
+            candidate = RuleCandidateStore(data_directory() / "staged-auto-rules.json")
+            with self._rule_stage_lock:
+                receipt = self._rule_archive_review
+                if type(token) is not str or receipt is None or token != receipt[0]:
+                    raise ValueError("缺少有效的待用快照，请重新查看。")
+            _, expected, count, expires = receipt
+            if time.monotonic() > expires or candidate.read()[0] != expected:
+                raise ValueError("待用配置已变化或查看已过期，请重新查看。")
+            if webview.windows[0].create_confirmation_dialog(
+                    "将待用配置移入归档",
+                    f"将 {count} 条未启用规则移入独立的本机备份。归档不是删除，不会启用新规则、"
+                    "改动旧规则或切换电源计划。归档后可重新审查并另存新的待用配置。继续吗？") is not True:
+                return {"status": "cancelled", "activation_available": False}
+            with self._rule_stage_lock:
+                if self._rule_archive_review is not receipt or time.monotonic() > expires:
+                    raise ValueError("待用配置已重新查看或确认已过期，请重新查看。")
+                self._require_known_state()
+                self._rule_archive_review = None
+                # A review that saw the old candidate must not issue a stage
+                # ticket just after the archive releases the candidate slot.
+                self._rule_stage_generation += 1
+                self._rule_stage_review = None
+                try:
+                    name = candidate.archive(expected)
+                except OSError as error:
+                    raise ValueError("未能确认归档结果；请重新查看待用配置和本机归档。没有自动重试。") from error
+            return {"status": "archived", "archive_name": name, "activation_available": False}
+
 
     def save_auto_rule_draft(self, name, draft):
         """Append a disabled, independent draft; never update live AutoSwitch state."""

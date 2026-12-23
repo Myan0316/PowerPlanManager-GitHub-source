@@ -777,6 +777,21 @@ const preferences = (() => {
               stagedSnapshot.append(element("p", "无法核对当前计划清单；仍显示保存的计划 GUID。"));
             }
             renderRuleSnapshot(stagedSnapshot, result.rules, "待用快照优先顺序", true);
+            if (result.archive_review_id && api.archive_staged_auto_rule_configuration) {
+              const archive = button("将待用配置移入归档", () => work(async () => {
+                const outcome = await api.archive_staged_auto_rule_configuration(result.archive_review_id);
+                if (outcome.status === "cancelled") return "已取消，待用配置未移动。";
+                if (outcome.status !== "archived") throw Error("无法确认归档结果，请重新查看待用配置。");
+                configuration.replaceChildren();
+                stagedSnapshot.replaceChildren(
+                  element("h4", "待用配置已归档（未启用）"),
+                  element("p", "原配置仍保存在本机归档文件，没有删除或启用任何规则。"),
+                  element("code", outcome.archive_name),
+                  element("p", "如需保存新配置，请重新审查当前草稿。旧规则和电源计划未改变。"));
+                return "";
+              }));
+              stagedSnapshot.append(archive);
+            }
           } else {
             const states = {
               not_staged: "还没有另存的待用配置。",
