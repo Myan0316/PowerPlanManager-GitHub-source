@@ -133,7 +133,7 @@ class PriorityInspector:
             if type(ticket) is str:
                 self._tickets.pop(ticket, None)
 
-    def refresh(self, ticket, *, allowed=lambda: True):
+    def refresh(self, ticket, *, allowed=lambda: True, scope=None):
         with self._lock:
             permit = self._tickets.pop(ticket, None) if type(ticket) is str else None
             if (not allowed() or self._cleanup_unknown or permit is None
@@ -167,7 +167,7 @@ class PriorityInspector:
                 if not allowed():
                     self._clear()
                     return dict(_UNKNOWN)
-                self._view = (view, self._clock() + 60)
+                self._view = (view, self._clock() + 60, scope)
                 timer = self._make_timer(60, self.close, args=(view,))
                 self._timer = timer
                 timer.daemon = True
@@ -178,10 +178,24 @@ class PriorityInspector:
                 return self._unavailable()
 
     def observe(self, view, index):
+        def priority(api, handle):
+            value = _PRIORITIES.get(api.priority(handle))
+            return {"status": "available", "priority": value} if value else None
+
+        return self._observe(view, index, priority)
+
+    def observe_cpu_sets(self, view, index, *, scope=None, allowed=lambda: True):
+        from core.process_default_cpu_sets import observe_defaults
+
+        return self._observe(view, index, lambda _api, handle: observe_defaults(handle),
+                             scope=scope, allowed=allowed)
+
+    def _observe(self, view, index, read, *, scope=None, allowed=lambda: True):
         with self._lock:
             if self._cleanup_unknown:
                 return self._unavailable()
-            if not self._view or type(view) is not str or view != self._view[0]:
+            if (not allowed() or not self._view or type(view) is not str or view != self._view[0]
+                    or (scope is not None and scope is not self._view[2])):
                 return dict(_UNKNOWN)
             if self._clock() >= self._view[1]:
                 self._clear()
@@ -193,15 +207,18 @@ class PriorityInspector:
                 return dict(_UNKNOWN)
             try:
                 if api.identity(handle, row) != identity:
-                    priority = None
+                    result = None
                 else:
-                    priority = _PRIORITIES.get(api.priority(handle))
+                    result = read(api, handle)
                     if api.identity(handle, row) != identity:
-                        priority = None
+                        result = None
             except (OSError, AttributeError, ValueError):
-                priority = None
-            if priority:
-                return {"status": "available", "priority": priority}
+                result = None
+            if self._clock() >= self._view[1]:
+                self._clear()
+                return self._unavailable()
+            if result is not None:
+                return result if allowed() else self._unavailable()
             self._rows[index] = (api, None, row, None)
             self._release(api, handle)
             if self._cleanup_unknown:

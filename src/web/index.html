@@ -104,11 +104,12 @@
   </section>
   <dialog id="app-priority-dialog" aria-labelledby="app-priority-title">
     <h2 id="app-priority-title" tabindex="-1" autofocus>应用优先级</h2>
-    <p>仅查看所选窗口对应进程的当前优先级，不修改设置，也不判断运行在哪个核心。</p>
+    <p>仅查看所选进程的优先级和默认 CPU Set，不修改设置。默认 CPU Set 不是硬锁，也不代表线程实际运行在哪个核心。</p>
     <label for="priority-app">可见应用窗口</label>
     <select id="priority-app" disabled style="max-inline-size: 100%"></select>
     <p id="app-priority-status" role="status"></p>
     <button id="read-app-priority" type="button" disabled>读取当前优先级</button>
+    <button id="read-app-default-cpu-sets" type="button" disabled>读取默认 CPU Set</button>
     <button id="reload-priority-apps" type="button">重新扫描窗口</button>
     <form method="dialog"><button>关闭</button></form>
   </dialog>

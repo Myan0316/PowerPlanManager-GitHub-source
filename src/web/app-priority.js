@@ -2,6 +2,7 @@
   const el = id => document.getElementById(id);
   const panel = el("app-priority-dialog"), menu = el("tools-menu");
   const list = el("priority-app"), status = el("app-priority-status"), read = el("read-app-priority");
+  const readSets = el("read-app-default-cpu-sets");
   const reload = el("reload-priority-apps");
   const labels = new Map([["idle", "空闲"], ["below_normal", "低于正常"], ["normal", "正常"],
                           ["above_normal", "高于正常"], ["high", "高"], ["realtime", "实时"]]);
@@ -13,7 +14,7 @@
   function stop() {
     blocked = true;
     generation++;
-    list.disabled = read.disabled = reload.disabled = true;
+    list.disabled = read.disabled = readSets.disabled = reload.disabled = true;
     status.textContent = restart;
   }
 
@@ -34,7 +35,7 @@
     activeTicket = undefined;
     currentView = undefined;
     list.replaceChildren();
-    list.disabled = read.disabled = true;
+    list.disabled = read.disabled = readSets.disabled = true;
     reload.disabled = blocked;
     status.textContent = blocked ? restart : "";
   }
@@ -103,28 +104,51 @@
 
   list.addEventListener("change", () => {
     generation++;
-    read.disabled = list.value === "";
-    status.textContent = read.disabled ? "请选择应用窗口。" : "已选择窗口，尚未读取优先级。";
+    updateReadButtons();
+    status.textContent = list.value === "" ? "请选择应用窗口。" : "已选择窗口，请点击要读取的项目。";
   });
 
-  read.addEventListener("click", async () => {
-    if (blocked || !local() || !currentView || list.value === "" || typeof bridge()?.read_app_priority !== "function") return;
+  function updateReadButtons() {
+    const missing = blocked || !currentView || list.value === "" || list.selectedOptions[0]?.disabled;
+    read.disabled = missing || typeof bridge()?.read_app_priority !== "function";
+    readSets.disabled = missing || typeof bridge()?.read_app_default_cpu_sets !== "function";
+  }
+
+  function describeSets(reply) {
+    if (reply?.status !== "available" || !Array.isArray(reply.coordinates)) return null;
+    if (reply.selection === "unselected" && !reply.coordinates.length) return "本次读取：此进程未设置默认 CPU Set。";
+    if (reply.selection !== "selected" || !reply.coordinates.length || reply.coordinates.length > 4096) return null;
+    const shown = reply.coordinates.map(item =>
+      Number.isInteger(item?.group_id) && item.group_id >= 0 && item.group_id <= 65535 &&
+      Number.isInteger(item?.processor_number) && item.processor_number >= 0 && item.processor_number < 64
+        ? `组 ${item.group_id} · 逻辑处理器 ${item.processor_number}` : null);
+    if (shown.includes(null) || new Set(shown).size !== shown.length) return null;
+    return `本次读取的默认 CPU Set：${shown.join("；")}。`;
+  }
+
+  async function readSelected(method, loading, unavailable, describe) {
+    if (blocked || !local() || !currentView || list.value === "" || list.selectedOptions[0]?.disabled ||
+        typeof bridge()?.[method] !== "function") return;
     const request = ++generation;
-    const current = () => local() && generation === request;
-    status.textContent = "正在读取优先级…";
-    read.disabled = true;
-    const unavailable = "优先级未知。窗口可能已关闭或无法读取，请重新扫描。";
+    const view = currentView, selection = list.value;
+    const current = () => local() && generation === request && view === currentView && selection === list.value;
+    status.textContent = loading;
+    read.disabled = readSets.disabled = true;
     try {
-      const reply = await bridge().read_app_priority(currentView, Number(list.value));
+      const reply = await bridge()[method](view, Number(selection));
       if (reply?.reason === "cleanup_unconfirmed") { stop(); return; }
-      if (current()) status.textContent = reply?.status === "available" && labels.has(reply.priority)
-        ? `当前进程优先级：${labels.get(reply.priority)}。` : unavailable;
+      if (current()) status.textContent = describe(reply) || unavailable;
     } catch {
       if (current()) status.textContent = unavailable;
     } finally {
-      if (current()) read.disabled = false;
+      if (current()) updateReadButtons();
     }
-  });
+  }
+  read.addEventListener("click", () => readSelected("read_app_priority", "正在读取优先级…",
+    "优先级未知。窗口可能已关闭或无法读取，请重新扫描。",
+    reply => reply?.status === "available" && labels.has(reply.priority) ? `当前进程优先级：${labels.get(reply.priority)}。` : null));
+  readSets.addEventListener("click", () => readSelected("read_app_default_cpu_sets", "正在读取默认 CPU Set…",
+    "默认 CPU Set 未知。窗口可能已关闭，或 Windows 未能提供可核对的配置。请重新扫描后再试。", describeSets));
 
   reload.addEventListener("click", refresh);
   el("show-app-priority").addEventListener("click", () => {

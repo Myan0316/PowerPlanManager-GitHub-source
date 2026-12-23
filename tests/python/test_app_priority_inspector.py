@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 import support
 from core import processes
+from core import process_default_cpu_sets
 from desktop.app_priority_inspector import PriorityInspector, _Windows
 
 
@@ -56,6 +57,50 @@ class AppPriorityTests(unittest.TestCase):
             self.assertEqual(self.port.observe(view, 0), {"status": "unavailable"})
             self.win.close.assert_called_once_with(10)
             self.assertEqual(self.win.open.call_count, 2)
+
+    def test_default_read_uses_exact_existing_handle_and_unknown_does_not_retire_it(self):
+        scope = object()
+        view = self.refresh(scope=scope)["view"]
+        selected = {"status": "available", "selection": "selected",
+                    "coordinates": [{"group_id": 1, "processor_number": 3}]}
+        with patch.object(process_default_cpu_sets, "observe_defaults",
+                          side_effect=[{"status": "unavailable"}, selected]) as read:
+            for expected in ({"status": "unavailable"}, selected):
+                self.assertEqual(self.port.observe_cpu_sets(view, 1, scope=scope), expected)
+            self.assertEqual([call.args for call in read.call_args_list], [(20,), (20,)])
+        self.assertEqual(self.port.observe(view, 1)["status"], "available")
+        self.assertEqual(self.win.open.call_count, 2)
+        self.win.close.assert_not_called()
+
+    def test_default_read_refuses_stale_scope_hidden_or_new_window_identity(self):
+        scope = object()
+        view = self.refresh(scope=scope)["view"]
+        selected = {"status": "available", "selection": "unselected", "coordinates": []}
+        with patch.object(process_default_cpu_sets, "observe_defaults", return_value=selected) as read:
+            for option in ({"scope": object()}, {"scope": scope, "allowed": lambda: False}):
+                self.assertEqual(self.port.observe_cpu_sets(view, 0, **option), {"status": "unavailable"})
+            read.assert_not_called()
+            allowed = Mock(side_effect=[True, False])
+            self.assertEqual(self.port.observe_cpu_sets(view, 0, scope=scope, allowed=allowed),
+                             {"status": "unavailable"})
+            self.win.identity.side_effect = [(1, 100), (1, 101)]
+            self.assertEqual(self.port.observe_cpu_sets(view, 0, scope=scope), {"status": "unavailable"})
+            self.assertEqual(read.call_count, 2)
+        self.assertEqual(self.win.open.call_count, 2)
+        self.win.close.assert_called_once_with(10)
+
+    def test_read_finishing_after_deadline_releases_entire_view(self):
+        view = self.refresh()["view"]
+
+        def elapsed(_):
+            self.clock.return_value = 80
+            return {"status": "available", "selection": "unselected", "coordinates": []}
+
+        with patch.object(process_default_cpu_sets, "observe_defaults", side_effect=elapsed) as read:
+            self.assertEqual(self.port.observe_cpu_sets(view, 0), {"status": "unavailable"})
+            self.assertEqual(self.port.observe_cpu_sets(view, 0), {"status": "unavailable"})
+            read.assert_called_once_with(10)
+        self.assertEqual([call.args for call in self.win.close.call_args_list], [(10,), (20,)])
 
     def test_old_view_and_expired_handles_cannot_be_used(self):
         older = self.refresh()["view"]

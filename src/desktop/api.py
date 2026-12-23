@@ -79,6 +79,7 @@ class PlanApi:
         self._workspace = "normal"
         from desktop.app_priority_inspector import PriorityInspector
         self._priority_inspector = PriorityInspector()
+        self._priority_epoch = object()
         self._grant = None
         self._switcher = AutoSwitcher(guard=self._background_guard, notify=self._notify)
         self._switcher.configure(self._settings["AutoSwitch"])
@@ -162,6 +163,8 @@ class PlanApi:
             self._monitor = None
 
     def _display_changed(self, visible):
+        if not visible:
+            self._priority_epoch = object()
         self._desktop_visible = visible
         if not visible:
             self._priority_inspector.close()
@@ -243,7 +246,10 @@ class PlanApi:
         return self._priority_inspector.prepare(allowed=self._priority_visible)
 
     def list_priority_apps(self, ticket):
-        return self._priority_inspector.refresh(ticket, allowed=self._priority_visible)
+        epoch = self._priority_epoch
+
+        return self._priority_inspector.refresh(ticket, scope=epoch,
+                                                allowed=lambda: self._priority_visible() and self._priority_epoch is epoch)
 
     def cancel_priority_scan(self, ticket):
         self._priority_inspector.cancel(ticket)
@@ -259,6 +265,16 @@ class PlanApi:
     def close_priority_view(self, view):
         if type(view) is str:
             return self._priority_inspector.close(view)
+
+    def read_app_default_cpu_sets(self, view, index):
+        """Read defaults from the selected local window's existing process handle."""
+        epoch = self._priority_epoch
+
+        def allowed():
+            return self._priority_visible() and self._priority_epoch is epoch
+
+        result = self._priority_inspector.observe_cpu_sets(view, index, scope=epoch, allowed=allowed)
+        return result if allowed() else {"status": "unavailable"}
 
     def review_plan_locally(self, plan_id):
         from core.read_queries import ReadOnlyQueries
@@ -1287,6 +1303,8 @@ class PlanApi:
         with self._exclusive(), self._appearance_lock:
             prefs = appearance.read_appearance()
             appearance.save_appearance(prefs["Mode"], prefs["Accent"], workspace=workspace)
+            if workspace != "pro":
+                self._priority_epoch = object()
             self._workspace = workspace
             if workspace != "pro":
                 self._priority_inspector.close()
@@ -1400,7 +1418,10 @@ class PlanApi:
                 if action == "appearance":
                     if self._config_issue:
                         result["value"]["Workspace"] = "normal"
-                    self._workspace = result["value"].get("Workspace", "normal")
+                    workspace = result["value"].get("Workspace", "normal")
+                    if workspace != "pro":
+                        self._priority_epoch = object()
+                    self._workspace = workspace
                 return result
         with self._exclusive():
             if action in MUTATING_ACTIONS:

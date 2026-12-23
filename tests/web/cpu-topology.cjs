@@ -230,7 +230,8 @@ function fixture() {
     await page.keyboard.press("Escape");
     await modal.waitFor({state:"hidden"});
     await page.evaluate(() => {
-      const audit = window.priorityAudit = {lists:0, reads:[], closes:[], pending:[], tickets:0, cancelled:[]};
+      const audit = window.priorityAudit = {lists:0, reads:[], closes:[], pending:[], tickets:0, cancelled:[],
+                                            setReads:[], setPending:[]};
       window.pywebview.api.prepare_priority_scan = async () => ({status:"ready", ticket:`ticket${++audit.tickets}`});
       window.pywebview.api.cancel_priority_scan = async ticket => { audit.cancelled.push(ticket); };
       window.pywebview.api.list_priority_apps = async () => ({status:"ready", view:`view${++audit.lists}`, limit:32,
@@ -241,12 +242,17 @@ function fixture() {
         audit.reads.push(args);
         audit.pending.push(resolve);
       });
+      window.pywebview.api.read_app_default_cpu_sets = (...args) => new Promise((resolve, reject) => {
+        audit.setReads.push(args);
+        audit.setPending.push({resolve, reject});
+      });
       window.pywebview.api.close_priority_view = async view => { audit.closes.push(view); };
     });
     const priorityPanel = page.getByRole("dialog", {name:"应用优先级"});
     const priorityEntry = page.getByRole("button", {name:"应用优先级",exact:true});
     const priorityList = priorityPanel.getByRole("combobox");
     const priorityRead = priorityPanel.getByRole("button", {name:"读取当前优先级"});
+    const setRead = priorityPanel.getByRole("button", {name:"读取默认 CPU Set"});
     const priorityStatus = priorityPanel.getByRole("status");
     await more.focus();
     await page.keyboard.press("Enter");
@@ -279,12 +285,43 @@ function fixture() {
     await priorityStatus.getByText("选择窗口后，再点击读取。").waitFor();
     await page.evaluate(() => priorityAudit.pending[3]({status:"available", priority:"high"}));
     assert.doesNotMatch(await priorityStatus.textContent(), /优先级：高/);
+    assert.match(await priorityPanel.textContent(), /不是硬锁/);
+    assert.equal(await setRead.isDisabled(), true);
+    await priorityList.selectOption("0");
+    assert.deepEqual(await page.evaluate(() => priorityAudit.setReads), []);
+    await setRead.focus();
+    await page.keyboard.press("Enter");
+    await priorityList.selectOption("1");
+    await setRead.click();
+    assert.deepEqual(await page.evaluate(() => priorityAudit.setReads), [["view2", 0], ["view2", 1]]);
+    await page.evaluate(() => priorityAudit.setPending[1].resolve({status:"available", selection:"selected", coordinates:[
+      {group_id:0, processor_number:4}, {group_id:1, processor_number:4}]}));
+    await priorityStatus.getByText(/组 0 · 逻辑处理器 4；组 1 · 逻辑处理器 4/).waitFor();
+    await page.evaluate(() => priorityAudit.setPending[0].resolve({status:"available", selection:"unselected", coordinates:[]}));
+    assert.match(await priorityStatus.textContent(), /组 1 · 逻辑处理器 4/);
+    await setRead.click();
+    await page.evaluate(() => priorityAudit.setPending[2].resolve({status:"available", selection:"unselected", coordinates:[]}));
+    await priorityStatus.getByText("此进程未设置默认 CPU Set。").waitFor();
+    await setRead.click();
+    await page.evaluate(() => priorityAudit.setPending[3].resolve({status:"unavailable"}));
+    await priorityStatus.getByText(/默认 CPU Set 未知/).waitFor();
+    await setRead.click();
+    await page.evaluate(() => priorityAudit.setPending[4].reject(new Error("unavailable")));
+    await priorityStatus.getByText(/默认 CPU Set 未知/).waitFor();
+    await setRead.click();
+    await page.evaluate(() => priorityAudit.setPending[5].resolve({status:"available", selection:"selected", coordinates:[
+      {group_id:0, processor_number:4}, {group_id:0, processor_number:4}]}));
+    await priorityStatus.getByText(/默认 CPU Set 未知/).waitFor();
     await page.clock.fastForward(6000);
     assert.equal(await page.evaluate(() => priorityAudit.reads.length), 4);
+    assert.equal(await page.evaluate(() => priorityAudit.setReads.length), 6);
     assert.equal(await priorityPanel.evaluate(element => element.scrollWidth <= element.clientWidth), true);
+    await setRead.click();
     await page.keyboard.press("Escape");
     await priorityPanel.waitFor({state:"hidden"});
+    await page.evaluate(() => priorityAudit.setPending[6].resolve({status:"available", selection:"unselected", coordinates:[]}));
     await page.waitForFunction(() => priorityAudit.closes.length === 2);
+    assert.equal(await page.locator("#app-priority-status").textContent(), "");
     assert.deepEqual(await page.evaluate(() => priorityAudit.closes), ["view1", "view2"]);
     // A is issued but held before entering the host. Reopen B first in the
     // renderer; B must not enter the host while A is still outstanding.
