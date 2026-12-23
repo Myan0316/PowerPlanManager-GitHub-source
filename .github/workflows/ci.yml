@@ -536,6 +536,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node tests/web/manual-priority-local-flow.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests/web/sleep-wake-timeline.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test and build portable ZIP
         env:
           PPM_CI_OWNED_PRIORITY_TEST: '1'

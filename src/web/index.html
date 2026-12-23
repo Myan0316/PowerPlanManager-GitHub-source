@@ -157,7 +157,7 @@
             <svg aria-hidden="true"><use href="#icon-monitor"/></svg><span><b>硬件监控</b><small>查看可用读数与来源</small></span><i aria-hidden="true">›</i>
           </button>
           <button type="button" class="professional-feature" data-mark="violet" data-workspace="processes"
-                  data-keywords="CPU 拓扑 逻辑处理器 应用优先级 默认 CPU Set 睡眠诊断">
+                  data-keywords="CPU 拓扑 逻辑处理器 应用优先级 默认 CPU Set 睡眠诊断 睡眠记录 唤醒 定时器">
             <svg aria-hidden="true"><use href="#icon-chip"/></svg><span><b>诊断与进程工具</b><small>查看拓扑、优先级与默认 CPU Set</small></span><i aria-hidden="true">›</i>
           </button>
         </div>
@@ -230,10 +230,21 @@
         <button type="button" id="process-cpu-topology" aria-haspopup="dialog">查看 CPU 拓扑</button></div>
       <div class="workspace-task"><h2>检查一个正在运行的应用</h2><p>选一个可见窗口，读取该进程的优先级或默认 CPU Set。</p>
         <button type="button" id="process-app-priority" aria-haspopup="dialog">读取应用进程信息</button></div>
-      <div class="workspace-task"><h2>排查睡眠问题</h2><p>查看现有 Windows 睡眠诊断信息。</p>
-        <button type="button" data-task-tool="diagnostics">浏览诊断信息</button></div>
+      <div class="workspace-task"><h2>排查睡眠问题</h2><p>先看最近何时进入睡眠和唤醒，再检查当前的睡眠条件。</p>
+        <button type="button" id="open-sleep-wake-timeline" aria-haspopup="dialog">查看睡眠和唤醒记录</button>
+        <button type="button" data-task-tool="diagnostics" aria-haspopup="dialog">浏览诊断信息</button></div>
     </div>
   </section>
+  <dialog id="sleep-wake-timeline" aria-labelledby="sleep-wake-title" aria-describedby="sleep-wake-note">
+    <h2 id="sleep-wake-title" tabindex="-1" autofocus>睡眠和唤醒记录</h2>
+    <p id="sleep-wake-note">只读本机 Windows 系统日志，查看近 7 天最多 12 条。时间为本地显示的日志记录时间，不保存日志原文。一轮可能有多条记录，相邻事件不代表因果。</p>
+    <p id="sleep-wake-status" role="status"></p>
+    <ol id="sleep-wake-records" aria-label="按时间倒序的睡眠和唤醒记录" hidden></ol>
+    <div class="actions">
+      <button id="reload-sleep-wake-timeline" type="button">重新读取</button>
+      <form method="dialog"><button>关闭</button></form>
+    </div>
+  </dialog>
   <dialog id="app-priority-dialog" aria-labelledby="app-priority-title">
     <h2 id="app-priority-title" tabindex="-1" autofocus>应用优先级</h2>
     <p>仅查看所选进程的优先级和默认 CPU Set，不修改设置。默认 CPU Set 不是硬锁，也不代表线程实际运行在哪个核心。</p>
@@ -433,4 +444,5 @@
 <script src="app.js"></script>
 <script src="cpu-topology.js"></script>
 <script src="app-priority.js"></script>
+<script src="sleep-wake-timeline.js"></script>
 </html>

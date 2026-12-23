@@ -293,6 +293,18 @@ class PlanApi:
 
         return ReadOnlyQueries().get_cpu_topology()
 
+    def get_sleep_wake_timeline_locally(self):
+        """Read only while the professional desktop view remains present."""
+        from core import sleep_wake_timeline
+
+        epoch = self._visible_desktop_epoch()
+        if epoch is None or self._workspace != "pro":
+            return sleep_wake_timeline.unavailable("view_unavailable")
+        snapshot = sleep_wake_timeline.get_sleep_wake_timeline()
+        if self._visible_desktop_epoch() != epoch or self._workspace != "pro":
+            return sleep_wake_timeline.unavailable("view_unavailable")
+        return snapshot
+
     def preview_cpu_coordinates(self, shown, selected):
         """Compare active logical processor coordinates in the local desktop only."""
         from core.cpu_selection_preview import preview_cpu_coordinates
