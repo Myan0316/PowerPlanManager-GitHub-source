@@ -7,6 +7,7 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
+import support  # make the source tree importable for isolated discovery
 from desktop import rule_owner_anchor as ownership
 
 
