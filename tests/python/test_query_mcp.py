@@ -36,10 +36,15 @@ class QueryMcpTests(unittest.IsolatedAsyncioTestCase):
                     listed = await client.list_tools()
                     self.assertEqual({tool.name for tool in listed.tools}, {
                         "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings", "review_plan",
-                        "explain_setting", "preview_preset", "propose_preset"})
+                        "explain_setting", "preview_preset", "propose_preset", "get_cpu_topology"})
                     for tool in listed.tools:
                         self.assertTrue(tool.annotations.read_only_hint)
+                    topology = next(tool for tool in listed.tools if tool.name == "get_cpu_topology")
+                    self.assertEqual(topology.input_schema, {"type": "object", "properties": {},
+                                                             "additionalProperties": False})
                     self.assertEqual(text_payload(await client.call_tool("get_power_state", {})),
+                                     {"status": "denied", "reason": "external_read_not_enabled"})
+                    self.assertEqual(text_payload(await client.call_tool("get_cpu_topology", {})),
                                      {"status": "denied", "reason": "external_read_not_enabled"})
                     self.assertFalse(settings.exists())
                     settings.parent.mkdir()
@@ -50,6 +55,15 @@ class QueryMcpTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(cli.stderr, "")
                     self.assertEqual(text_payload(await client.call_tool("get_capabilities", {})),
                                      json.loads(cli.stdout))
+                    cli = subprocess.run([sys.executable, str(SRC / "query_cli.py"), "get_cpu_topology"],
+                                         env=dict(os.environ, LOCALAPPDATA=temp), timeout=10,
+                                         capture_output=True, text=True, check=True)
+                    self.assertEqual(cli.stderr, "")
+                    self.assertTrue((await client.call_tool("get_cpu_topology", {"confirmed": True})).is_error)
+                    snapshot = await client.call_tool("get_cpu_topology", {})
+                    self.assertFalse(snapshot.is_error)
+                    self.assertEqual(snapshot.structured_content, json.loads(cli.stdout))
+                    self.assertEqual(json.loads(snapshot.content[0].text), snapshot.structured_content)
                     group = "54533251-82BE-4824-96C1-47B60B740D00"
                     setting = "BC5038F7-23E0-4960-96DA-33ABAF5935EC"
                     arguments = {"group_id": group, "setting_id": setting}
@@ -74,6 +88,8 @@ class QueryMcpTests(unittest.IsolatedAsyncioTestCase):
                                      {"status": "denied", "reason": "external_read_not_enabled"})
                     self.assertEqual(text_payload(await client.call_tool("get_capabilities", {})),
                                      {"status": "denied", "reason": "external_read_not_enabled"})
+                    self.assertEqual(text_payload(await client.call_tool("get_cpu_topology", {})),
+                                     {"status": "denied", "reason": "external_read_not_enabled"})
                     self.assertEqual(text_payload(await client.call_tool("propose_preset", proposal)),
                                      {"status": "denied", "reason": "external_read_not_enabled"})
                     self.assertEqual({p.name for p in settings.parent.iterdir()}, {"settings.json"})
@@ -91,6 +107,7 @@ class QueryMcpTests(unittest.IsolatedAsyncioTestCase):
 
         async with Client(build_server(call)) as client:
             for name, params in (("get_power_state", {"unexpected": True}),
+                                 ("get_cpu_topology", {"confirmed": True}),
                                  ("activate", {}),
                                  ("list_power_settings", {"plan_id": "unknown"}),
                                  ("review_plan", {"confirmed": True}),

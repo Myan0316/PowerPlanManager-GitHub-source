@@ -31,9 +31,18 @@ class ReadQueryTests(unittest.TestCase):
         caps = self.reader.get_capabilities()
         self.assertEqual(set(caps["queries"]), {
             "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings", "review_plan",
-            "explain_setting", "preview_preset", "propose_preset"})
+            "explain_setting", "preview_preset", "propose_preset", "get_cpu_topology"})
         self.assertEqual(caps["permission"], "read_only")
         self.assertEqual(caps["external_access"], "not_enabled")
+        self.inventory.assert_not_called()
+        self.sample.assert_not_called()
+
+    def test_topology_uses_only_the_validating_collector(self):
+        with patch("core.cpu_topology.get_cpu_topology", return_value={"status": "unavailable"}) as topology:
+            self.assertTrue(self.reader.get_capabilities()["queries"]["get_cpu_topology"]["available"])
+            topology.assert_not_called()
+            self.assertEqual(self.reader.get_cpu_topology(), {"status": "unavailable"})
+            topology.assert_called_once_with()
         self.inventory.assert_not_called()
         self.sample.assert_not_called()
 

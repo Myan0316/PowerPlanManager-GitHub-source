@@ -56,7 +56,7 @@ class QueryCliTests(unittest.TestCase):
     def test_unknown_and_extra_arguments_never_reach_permission_or_providers(self):
         allowed = Mock()
         provider = Mock()
-        for args in ([], ["activate"], ["get_power_state", "--enable"],
+        for args in ([], ["activate"], ["get_power_state", "--enable"], ["get_cpu_topology", "{}"],
                      ["get_capabilities", "--elevation-helper"]):
             self.assertEqual(query_cli.execute(args, allowed=allowed, make_queries=provider)[0], 2)
         allowed.assert_not_called()
@@ -71,6 +71,50 @@ class QueryCliTests(unittest.TestCase):
         self.assertNotIn("active_plan_id", data)
         provider.return_value.get_power_state.assert_called_once_with()
         provider.return_value.get_sensor_snapshot.assert_not_called()
+
+    def test_topology_rechecks_permission_after_dispatch_and_discards_snapshot(self):
+        provider = Mock()
+        denied = (3, {"status": "denied", "reason": "external_read_not_enabled"})
+        self.assertEqual(query_cli.execute(["get_cpu_topology"], allowed=lambda: False,
+                                           make_queries=provider), denied)
+        provider.assert_not_called()
+        provider.return_value.get_cpu_topology.return_value = {"cores": [{"core_index": 1}]}
+        self.assertEqual(query_cli.execute(["get_cpu_topology"], allowed=Mock(side_effect=[True, False]),
+                                           make_queries=provider), denied)
+        provider.return_value.get_cpu_topology.assert_called_once_with()
+
+    def test_actual_topology_entry_is_opt_in_and_returns_the_shared_schema(self):
+        with TemporaryDirectory() as temp:
+            settings = Path(temp) / "PowerPlanManager" / "settings.json"
+
+            def call(*suffix):
+                result = subprocess.run([sys.executable, str(SRC / "query_cli.py"), "get_cpu_topology", *suffix],
+                                        env=dict(os.environ, LOCALAPPDATA=temp), text=True,
+                                        capture_output=True, timeout=15, check=False)
+                self.assertEqual(result.stderr, "")
+                return result.returncode, json.loads(result.stdout)
+
+            self.assertEqual(call(), (3, {"status": "denied", "reason": "external_read_not_enabled"}))
+            self.assertEqual(list(Path(temp).iterdir()), [])
+            settings.parent.mkdir()
+            consent = '{"ExternalReadOnly":true}'
+            settings.write_text(consent, encoding="utf-8")
+            self.assertEqual(call("{}"), (2, {"status": "error", "reason": "unknown_query_or_arguments"}))
+            code, data = call()
+            self.assertEqual((code, data["query"]), (0, "get_cpu_topology"))
+            snapshot = data["result"]
+            self.assertEqual(snapshot["schema_version"], 1)
+            self.assertEqual(snapshot["source"], "windows.get_logical_processor_information_ex")
+            self.assertEqual(snapshot["ccd"], {"status": "unknown", "reason": "not_proven"})
+            self.assertEqual(snapshot["core_type"], {"status": "unknown", "reason": "not_proven"})
+            if os.name != "nt":
+                self.assertEqual((snapshot["status"], snapshot["reason"]), ("unavailable", "unsupported_platform"))
+                self.assertIsNone(snapshot["physical_core_count"])
+                self.assertIsNone(snapshot["logical_processor_count"])
+                self.assertEqual(snapshot["groups"], [])
+                self.assertEqual(snapshot["cores"], [])
+            self.assertEqual(settings.read_text(encoding="utf-8"), consent)
+            self.assertEqual(list(settings.parent.iterdir()), [settings])
 
     def test_explicit_base_never_bypasses_permission_or_dispatches_invalid_input(self):
         base = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
@@ -123,7 +167,7 @@ class QueryCliTests(unittest.TestCase):
         self.assertEqual(len(out.getvalue().splitlines()), 1)
         self.assertEqual(set(json.loads(out.getvalue())["queries"]), {
             "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings", "review_plan",
-            "explain_setting", "preview_preset", "propose_preset"})
+            "explain_setting", "preview_preset", "propose_preset", "get_cpu_topology"})
 
     def test_draft_adapter_is_permission_gated_and_opening_no_writer(self):
         plan_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"

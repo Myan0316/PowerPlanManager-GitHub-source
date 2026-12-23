@@ -12,7 +12,7 @@ from core.validation import resolve_guid
 
 
 QUERY_NAMES = ("get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings",
-               "review_plan", "explain_setting", "preview_preset", "propose_preset")
+               "review_plan", "explain_setting", "preview_preset", "propose_preset", "get_cpu_topology")
 _STATIC_QUERIES = ("get_capabilities", "explain_setting")
 
 
@@ -178,6 +178,13 @@ class ReadOnlyQueries:
 
     def review_plan(self, base_plan_id=None):
         return review_snapshot(self.list_power_settings(base_plan_id))
+
+    def get_cpu_topology(self):
+        # One on-demand OS read. The collector validates the complete snapshot
+        # and owns platform/architecture checks and unavailable result shapes.
+        from core.cpu_topology import get_cpu_topology
+
+        return get_cpu_topology()
 
     def get_sensor_snapshot(self):
         def result(status, reason, observed_at=None, metrics=()):

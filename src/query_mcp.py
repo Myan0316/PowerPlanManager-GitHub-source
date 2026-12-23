@@ -16,6 +16,7 @@ def build_server(run_query=execute):
         "get_capabilities": "Report available local read-only queries or that access is disabled.",
         "get_power_state": "Read verified Windows power-plan state without reconciling app writes.",
         "get_sensor_snapshot": "Take one basic sensor snapshot without starting background polling.",
+        "get_cpu_topology": "Read Windows active cores, SMT and processor groups; CCD and P/E types are unknown and core indices are snapshot-only.",
         "list_power_settings": "Read allowlisted settings and AC/DC values of a verified plan; default: active plan.",
         "review_plan": "Check verified plan settings for known conflicts, possible tradeoffs and missing evidence.",
         "explain_setting": "Explain one allowlisted power setting; general guidance only, no local values.",

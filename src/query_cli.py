@@ -72,7 +72,8 @@ def execute(arguments, *, allowed=_allowed, make_queries=ReadOnlyQueries):
                 "get_power_state": reader.get_power_state,
                 "get_sensor_snapshot": reader.get_sensor_snapshot,
                 "list_power_settings": reader.list_power_settings,
-                "review_plan": reader.review_plan}
+                "review_plan": reader.review_plan,
+                "get_cpu_topology": reader.get_cpu_topology}
     result = handlers[query](base) if selected_base else handlers[query]()
     if not allowed():
         return 3, {"status": "denied", "reason": "external_read_not_enabled"}
