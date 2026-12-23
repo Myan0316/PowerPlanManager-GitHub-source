@@ -6,10 +6,12 @@ const preferences = (() => {
   const body = () => el("preferences");
   const dialog = () => el("settings");
   const actions = () => el("settings-actions");
-  let tab, data, running = false, dirty = false, trigger, ruleSessionPane;
-  function disposeRuleSession() {
+  let tab, data, running = false, dirty = false, trigger, ruleSessionPane, ruleMigrationPane;
+  function disposeRuleViews() {
     ruleSessionPane?.dispose();
     ruleSessionPane = undefined;
+    ruleMigrationPane?.dispose();
+    ruleMigrationPane = undefined;
   }
 
   function note(text = "") {
@@ -138,7 +140,7 @@ const preferences = (() => {
 
   function close() {
     if (!mayLeave()) return;
-    disposeRuleSession();
+    disposeRuleViews();
     invalidateGeneralRegistration = undefined;
     dialog().close();
     body().replaceChildren();
@@ -484,7 +486,7 @@ const preferences = (() => {
 
   function navigate(next, force = false) {
     if (!force && (tab === next || !mayLeave())) return;
-    disposeRuleSession();
+    disposeRuleViews();
     invalidateGeneralRegistration = undefined;
     tab = next;
     dialog().dataset.detail = String(!!tab);
@@ -793,6 +795,7 @@ const preferences = (() => {
         stagedSnapshot.replaceChildren();
         runtime.replaceChildren();
         backupReview?.replaceChildren();
+        ruleMigrationPane?.invalidate();
         let refocus;
         drafts.replaceChildren(...book.rules.map((rule, index) => {
           const targetName = plans.find(plan => plan.id === rule.target)?.name || "目标待核对";
@@ -907,6 +910,86 @@ const preferences = (() => {
           return "";
         }));
         backup.append(disclosure, preview, backupReview);
+        if (api.preview_rule_draft_backup_import) {
+          const migration = element("section");
+          migration.id = "rule-draft-migration-preview";
+          const output = element("section");
+          output.setAttribute("aria-live", "polite");
+          let previewEpoch = 0, disposed = false;
+          const visible = () => !disposed && output.isConnected && dialog().open && library.open && backup.open &&
+            !document.hidden && window.desktopVisible !== false;
+          const invalidate = () => { ++previewEpoch; output.replaceChildren(); };
+          // Native validation cannot prevent an already-computed bridge
+          // reply from arriving after a hide/show. Never reopen from it.
+          document.addEventListener("visibilitychange", invalidate);
+          window.addEventListener("ppm-desktop-visibility", invalidate);
+          const lifecycle = new MutationObserver(changes => {
+            if (changes.some(change => change.oldValue !== null)) invalidate();
+          });
+          for (const details of [library, backup]) lifecycle.observe(details, {
+            attributes:true, attributeFilter:["open"], attributeOldValue:true,
+          });
+          ruleMigrationPane = {invalidate, dispose() {
+            disposed = true;
+            invalidate();
+            lifecycle.disconnect();
+            document.removeEventListener("visibilitychange", invalidate);
+            window.removeEventListener("ppm-desktop-visibility", invalidate);
+          }};
+          const importReasons = {
+            backup_busy: "正在处理另一项草稿备份，请稍后重新选择。",
+            visible_local_window_required: "窗口状态已变化，请在可见的本机窗口重新选择。",
+            native_dialog_unavailable: "无法打开本机文件选择窗口。",
+            backup_file_unverified: "无法核对所选的本机 JSON 文件。",
+            invalid_backup: "文件不是受支持的独立规则草稿备份，或者内容无法核对。",
+            unsupported_backup_version: "此规则草稿备份的版本不受支持。",
+            backup_changed: "备份在读取时发生变化，请重新选择。",
+          };
+          const issueText = {
+            no_application: "缺少匹配应用。", paths_unverified: "完整路径未核对，不会降级为同名匹配。",
+            local_drafts_unverified: "无法核对已有草稿冲突。", local_id_conflict: "与已保存草稿的标识重复。",
+            local_name_conflict: "与已保存草稿同名。", backup_name_conflict: "备份内部含同名草稿。",
+            interval_conflict: "与已有草稿共用的检查间隔不同。",
+            capacity_conflict: "与已有草稿合计可能超过数量上限。",
+          };
+          const reference = {verified:"已核对 GUID",missing:"GUID 在本机不存在",unverified:"本机计划清单未核对",
+            not_set:"未指定",previous:"仍为本轮之前的计划，未猜测具体计划"};
+          const guid = value => typeof value === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value) ? `（${value}）` : "";
+          const pick = button("从备份预览迁移", () => work(async () => {
+            if (!visible()) return "";
+            const request = ++previewEpoch;
+            output.replaceChildren();
+            let result;
+            try { result = await api.preview_rule_draft_backup_import(); }
+            catch { result = null; }
+            if (request !== previewEpoch || !visible()) return "";
+            if (result?.status === "cancelled") output.append(element("p", "已取消，没有导入。"));
+            else if (result?.status !== "preview_ready" || result.read_only !== true || result.persisted !== false ||
+                !Array.isArray(result.rows) || !Number.isInteger(result.can_review_count) || !Number.isInteger(result.needs_review_count)) {
+              output.append(element("p", (importReasons[result?.reason] || "无法核对备份。") + " 没有导入或启用。"));
+            } else {
+              output.append(element("p", `可作为新草稿核对 ${result.can_review_count} 条，待核 ${result.needs_review_count} 条。尚未导入或启用。`));
+              if (result.scope === "redacted") output.append(element("p", "隐私备份中替换的原名称和排除的完整路径规则无法恢复。"));
+              output.append(element("p", "本版本不包含前台或供电条件，不会推测补齐。完整路径不会在此显示或检查。"));
+              const rows = element("ol");
+              rows.setAttribute("aria-label", "备份迁移结果");
+              for (const row of result.rows) {
+                const item = element("li");
+                item.append(element("strong", `第 ${row.order} 位 · ${row.state === "can_review_as_new" ? "可核对" : "待核"}`),
+                  element("p", `目标计划：${reference[row.target_state] || "待核"}${guid(row.target_id)}`),
+                  element("p", `恢复计划：${reference[row.restore_state] || "待核"}${guid(row.restore_id)}`));
+                if (row.path_count) item.append(element("p", `${row.path_count} 个完整路径匹配待人工核对。`));
+                for (const code of row.issues || []) if (issueText[code]) item.append(element("p", issueText[code]));
+                rows.append(item);
+              }
+              output.append(rows);
+            }
+            return "";
+          }));
+          migration.append(element("h4", "导入备份前核对（只读）"),
+            element("p", "选择本机备份，检查能否作为新的停用草稿。不会载入编辑器、覆盖或保存。"), pick, output);
+          backup.append(migration);
+        }
         library.append(backup);
       }
       if (api.preview_saved_auto_rule_drafts) {

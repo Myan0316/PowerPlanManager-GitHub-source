@@ -231,3 +231,16 @@ class DraftBackupSession:
             return {"status": "exported", **shown.backup.summary()}
         finally:
             self._lock.release()
+
+    def preview_import(self, *, native_pick, read_inventory, inventory_allowed):
+        from desktop.rule_draft_backup_import import preview_local_import
+
+        # Only one native backup picker/operation may run at a time.
+        if not self._lock.acquire(blocking=False):
+            return self._blocked("backup_busy")
+        try:
+            return preview_local_import(native_pick=native_pick, visible_epoch=self._visibility,
+                                        draft_source=self._source, read_inventory=read_inventory,
+                                        inventory_allowed=inventory_allowed)
+        finally:
+            self._lock.release()

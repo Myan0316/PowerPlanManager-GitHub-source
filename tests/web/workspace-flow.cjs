@@ -2253,6 +2253,8 @@ function geometry(scale) {
         fixture.backupCalls=[];
         fixture.backupFiles=[];
         fixture.backupOutcome="cancelled";
+        fixture.backupImports=[];
+        fixture.backupImportOutcome="cancelled";
         const api=pywebview.api;
         api.preview_rule_draft_backup=async scope=>{
           fixture.backupCalls.push(scope);
@@ -2266,6 +2268,24 @@ function geometry(scale) {
           if(outcome==="lost") throw Error("private fixture path should not leak");
           if(outcome==="cleanup") return {status:"blocked",reason:"backup_cleanup_unconfirmed",scratch_prefix:".ppm-rule-backup-"};
           return outcome==="cancelled"?{status:"cancelled"}:{status:"exported",rule_count:2};
+        };
+        api.preview_rule_draft_backup_import=async (...args)=>{
+          fixture.backupImports.push(args);
+          const result=fixture.backupImportOutcome;
+          if(result==="cancelled") return {status:"cancelled"};
+          if(result==="invalid") return {status:"blocked",reason:"unsupported_backup_version"};
+          const response={status:"preview_ready",read_only:true,persisted:false,scope:"redacted",can_review_count:1,needs_review_count:1,
+            rows:[{order:1,state:"can_review_as_new",target_state:"verified",restore_state:"previous",target_id:fixture.plans[0].id},
+                  {order:2,state:"needs_review",target_state:"missing",restore_state:"unverified",path_count:1,
+                   target_id:fixture.plans[2].id,issues:["paths_unverified","local_name_conflict"],privatePath:"C:\\private\\ignored.exe"}]};
+          if(result==="fresh") {
+            response.can_review_count=2;
+            response.rows.push({order:3,state:"can_review_as_new",target_state:"verified",restore_state:"previous"});
+          }
+          if(fixture.delayBackupImport) {
+            await new Promise(resolve=>{fixture.releaseBackupImport=resolve;});
+          }
+          return response;
         };
       });
       await begin();
@@ -2302,9 +2322,64 @@ function geometry(scale) {
       assert.deepEqual(await backupPage.evaluate(()=>fixture.backupFiles),[
         ["mock-redacted"],["mock-complete"],["mock-complete"],["mock-complete"],
       ]);
+      const migration=pane.locator("#rule-draft-migration-preview");
+      const pick=migration.getByRole("button",{name:"从备份预览迁移",exact:true});
+      await pick.click();
+      await migration.getByText("已取消，没有导入。",{exact:true}).waitFor();
+      await backupPage.evaluate(()=>{fixture.backupImportOutcome="valid";});
+      await pick.click();
+      await migration.getByText(/可作为新草稿核对 1 条，待核 1 条/).waitFor();
+      await migration.getByText(/排除的完整路径规则无法恢复/).waitFor();
+      await migration.getByText(/GUID 在本机不存在/).waitFor();
+      await migration.getByText(/完整路径未核对/).waitFor();
+      assert.equal(await migration.getByText(/ignored.exe/).count(),0);
+      assert.deepEqual(await migration.getByRole("button").allTextContents(),["从备份预览迁移"]);
+      const anyMigration = migration.getByText(/可作为新草稿核对/);
+      const changeVisibility = kind => backupPage.evaluate(async trigger=>{
+        if (trigger==="document") {
+          Object.defineProperty(document,"hidden",{configurable:true,value:true});
+          document.dispatchEvent(new Event("visibilitychange"));
+          Object.defineProperty(document,"hidden",{configurable:true,value:false});
+          document.dispatchEvent(new Event("visibilitychange"));
+          delete document.hidden;
+        } else {
+          await desktopEvent({type:"visibility",visible:false});
+          await desktopEvent({type:"visibility",visible:true});
+        }
+      },kind);
+      for (const kind of ["document","desktop"]) {
+        await anyMigration.waitFor();
+        const previous=await backupPage.evaluate(()=>fixture.backupImports.length);
+        await changeVisibility(kind);
+        assert.equal(await anyMigration.count(),0,`${kind} hide/show clears the already-rendered preview`);
+        assert.equal(await backupPage.evaluate(()=>fixture.backupImports.length),previous,"show must not read again");
+        await backupPage.evaluate(()=>{
+          fixture.backupImportOutcome="valid";
+          fixture.delayBackupImport=true;
+          delete fixture.releaseBackupImport;
+        });
+        await pick.click();
+        await backupPage.waitForFunction(()=>typeof fixture.releaseBackupImport==="function");
+        await changeVisibility(kind);
+        await backupPage.evaluate(()=>{
+          fixture.delayBackupImport=false;
+          fixture.releaseBackupImport();
+        });
+        await backupPage.waitForFunction(()=>el("settings").getAttribute("aria-busy")!=="true");
+        assert.equal(await anyMigration.count(),0,`${kind} hide/show rejects a delayed successful reply`);
+        assert.equal(await backupPage.evaluate(()=>fixture.backupImports.length),previous+1,"no hidden or reopened retry");
+        await backupPage.evaluate(()=>{fixture.backupImportOutcome="fresh";});
+        await pick.click();
+        await migration.getByText(/可作为新草稿核对 2 条，待核 1 条/).waitFor();
+        assert.equal(await migration.getByText(/可作为新草稿核对 1 条/).count(),0);
+      }
+      await backupPage.evaluate(()=>{fixture.backupImportOutcome="invalid";});
+      await pick.click();
+      await migration.getByText(/备份的版本不受支持/).waitFor();
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.backupImports),Array.from({length:7},()=>[]));
       assert.deepEqual(await backupPage.evaluate(()=>fixture.writes),[]);
       await backupPage.close();
-      report.checks.push("independent rule backup defaults private, reviews scope, sends only the receipt to native save, and never auto-retries");
+      report.checks.push("independent rule backup uses native save and read-only migration preview, keeps path details private, and never writes rules");
     }
 
     for (const scale of [1,1.25,1.5,2]) {

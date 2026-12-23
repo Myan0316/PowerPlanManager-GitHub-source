@@ -1,0 +1,175 @@
+"""Versioned import evidence, temporary files and the actual read-only route."""
+import ctypes
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import support
+from core import paths
+from core.rule_book import DraftRuleStore
+from core.rule_draft_backup import MAX_BYTES, InvalidBackup, parse_backup, prepare_backup, preview_migration
+from test_rule_draft_backup import book
+
+A, B = support.PLAN_A, support.PLAN_B
+C = "33333333-3333-4333-8333-333333333333"
+
+
+class BackupImportCoreTests(unittest.TestCase):
+    def test_strict_schema_duplicate_keys_and_unknown_versions_are_rejected(self):
+        data = prepare_backup(book(), "complete").payload
+        obj = json.loads(data)
+        variants = [b"x" * (MAX_BYTES + 1), data.replace(b'"version": 1', b'"version": 1, "version": 1', 1),
+                    b'{"format":"PowerPlanManager.RuleDraftBackup"}', b"\xff", b"[" * 1500]
+        for raw in variants:
+            with self.subTest(raw=raw[:40]), self.assertRaisesRegex(InvalidBackup, "invalid_backup"):
+                parse_backup(raw)
+        for version in (True, 2, "1"):
+            with self.subTest(version=version), self.assertRaisesRegex(InvalidBackup, "unsupported_backup_version"):
+                parse_backup(json.dumps({**obj, "version": version}).encode())
+        obj["drafts"]["rules"][0]["enabled"] = True
+        with self.assertRaisesRegex(InvalidBackup, "invalid_backup"):
+            parse_backup(json.dumps(obj).encode())
+
+    def test_redacted_file_cannot_smuggle_paths_free_text_or_instructions(self):
+        original = prepare_backup(book(), "redacted").payload
+        for field, value in (("name", r"C:\Users\Private\data"),
+                             ("matches", [{"kind": "path", "value": r"C:\Private\app.exe"}]),
+                             ("command", "run-me")):
+            obj = json.loads(original)
+            obj["drafts"]["rules"][0][field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(InvalidBackup, "invalid_backup"):
+                parse_backup(json.dumps(obj).encode())
+
+    def test_migration_never_outputs_source_names_or_paths_and_reports_separate_findings(self):
+        data = json.loads(prepare_backup(book(), "complete").payload)
+        data["drafts"]["rules"][1].update(target=C, restore="plan", restore_plan=A)
+        result = preview_migration(parse_backup(json.dumps(data).encode()), book(), {A, B})
+        self.assertTrue(result["read_only"])
+        self.assertFalse(result["persisted"] or result["activation_available"])
+        _, second = result["rows"]
+        self.assertEqual((second["target_state"], second["restore_state"], second["path_count"]), ("missing", "verified", 1))
+        self.assertEqual(second["issues"], ["paths_unverified", "target_missing", "local_id_conflict", "local_name_conflict"])
+        rendered = json.dumps(result).lower()
+        self.assertNotIn("private", rendered)
+        self.assertNotIn(".exe", rendered)
+        self.assertFalse(any(row["enabled"] for row in result["rows"]))
+
+    def test_redacted_projection_only_lists_the_files_actually_present_and_unknown_is_not_match(self):
+        backup = parse_backup(prepare_backup(book(), "redacted").payload)
+        empty = type(backup.book)(4, ())
+        good = preview_migration(backup, empty, {A, B})
+        self.assertEqual((good["scope"], good["rule_count"], good["can_review_count"]), ("redacted", 1, 1))
+        unknown = preview_migration(backup, None, None)
+        self.assertEqual((unknown["can_review_count"], unknown["rows"][0]["target_state"]), (0, "unverified"))
+        self.assertIn("local_drafts_unverified", unknown["rows"][0]["issues"])
+
+    def test_names_conflicting_inside_a_complete_backup_are_not_marked_ready(self):
+        data = json.loads(prepare_backup(book(), "complete").payload)
+        for rule, alias in zip(data["drafts"]["rules"], ("LocalName", "LOCALNAME")):
+            rule.update(name=alias, matches=[{"kind":"name","value":"game.exe"}])
+        backup = parse_backup(json.dumps(data).encode())
+        result = preview_migration(backup, type(backup.book)(4, ()), {A, B})
+        self.assertEqual(result["can_review_count"], 0)
+        self.assertEqual([row["issues"] for row in result["rows"]], [["backup_name_conflict"]] * 2)
+        self.assertNotIn("localname", repr(result).lower())
+
+
+@unittest.skipUnless(hasattr(ctypes, "WinDLL"), "requires Windows bindings or simulated bridge")
+class DesktopBackupImportTests(unittest.TestCase):
+    def setUp(self):
+        from desktop import api as api_module, rule_draft_backup_import as importer
+        self.api_module = api_module
+        self.importer = importer
+        self.tmp = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": str(self.tmp / "profile")}))
+        self.file = self.tmp / "user.selected.backup.json"
+        self.payload = prepare_backup(book(), "complete").payload
+        self.file.write_bytes(self.payload)
+        self.picker = Mock(return_value=[str(self.file)])
+        self.confirm = Mock()
+        fake_window = SimpleNamespace(create_file_dialog=self.picker, create_confirmation_dialog=self.confirm)
+        self.enterContext(patch.object(api_module, "webview", SimpleNamespace(
+            windows=[fake_window], FileDialog=SimpleNamespace(OPEN=2))))
+        self.enterContext(patch.object(importer, "_local_disk", return_value=True))
+        self.plans = [{"id": A, "name": "日常", "active": True}, {"id": B, "name": "游戏", "active": False}]
+        self.inventory = self.enterContext(patch.object(api_module.power_plans, "list_plans", return_value=self.plans))
+        self.scan = self.enterContext(patch.object(api_module.processes, "process_names"))
+        self.write = self.enterContext(patch.object(api_module.power_plans, "activate"))
+        self.execute = self.enterContext(patch.object(api_module, "execute"))
+        self.api = api_module.PlanApi()
+        self.draft = paths.data_directory() / "auto-rule-drafts.json"
+
+    def tearDown(self):
+        for port in (self.scan, self.write, self.execute, self.confirm):
+            port.assert_not_called()
+
+    def test_local_native_picks_exact_one_file_and_previews_without_creating_rules(self):
+        with patch.object(self.importer, "_read_selected", wraps=self.importer._read_selected) as read:
+            result = self.api.preview_rule_draft_backup_import()
+        self.picker.assert_called_once_with(2, allow_multiple=False, file_types=("独立规则草稿备份 (*.json)",))
+        self.assertEqual([call.args for call in read.call_args_list], [(self.file,), (self.file,)])
+        self.assertEqual((result["status"], result["can_review_count"], result["needs_review_count"], result["persisted"]),
+                         ("preview_ready", 1, 1, False))
+        self.assertEqual(self.inventory.call_count, 2)
+        self.assertNotIn(str(self.tmp), repr(result))
+        self.assertEqual(self.file.read_bytes(), self.payload)
+        self.assertFalse(self.draft.exists())
+
+    def test_cancel_hidden_or_invalid_never_reaches_inventory_or_draft_reads(self):
+        def hide():
+            self.api._display_changed(False)
+            self.api._display_changed(True)
+
+        with patch.object(DraftRuleStore, "read") as drafts:
+            self.picker.return_value = []
+            self.assertEqual(self.api.preview_rule_draft_backup_import()["status"], "cancelled")
+            self.picker.side_effect = lambda *_a, **_k: hide() or [str(self.file)]
+            self.assertEqual(self.api.preview_rule_draft_backup_import()["reason"], "visible_local_window_required")
+            self.picker.side_effect = None
+            self.picker.return_value = [str(self.file)]
+            self.file.write_bytes(self.payload.replace(b'"version": 1', b'"version": 2', 1))
+            self.assertEqual(self.api.preview_rule_draft_backup_import()["reason"], "unsupported_backup_version")
+            self.file.write_bytes(b"x" * (MAX_BYTES + 1))
+            self.assertEqual(self.api.preview_rule_draft_backup_import()["reason"], "backup_file_unverified")
+            drafts.assert_not_called()
+        self.inventory.assert_not_called()
+
+    def test_backup_replaced_during_plan_check_or_window_hidden_discards_projection(self):
+        def mutate():
+            self.file.write_bytes(self.payload + b" ")
+            return self.plans
+
+        self.inventory.side_effect = mutate
+        self.assertEqual(self.api.preview_rule_draft_backup_import()["reason"], "backup_changed")
+        self.file.write_bytes(self.payload)
+
+        def hide():
+            self.api._display_changed(False)
+            self.api._display_changed(True)
+            return self.plans
+
+        self.inventory.side_effect = hide
+        self.assertEqual(self.api.preview_rule_draft_backup_import()["reason"], "visible_local_window_required")
+        self.assertFalse(self.draft.exists())
+
+    def test_motion_in_plan_inventory_and_existing_drafts_never_assumed_compatible(self):
+        raw, _ = DraftRuleStore(self.draft).save(book(), expected=None)
+        changed = [{**row, "active": not row["active"]} for row in self.plans]
+
+        def change_drafts():
+            self.draft.write_bytes(raw + b"\n")
+            return changed
+
+        self.inventory.side_effect = [self.plans, changed]
+        first = self.api.preview_rule_draft_backup_import()
+        self.assertFalse(first["inventory_verified"])
+        self.assertEqual(first["rows"][0]["target_state"], "unverified")
+        self.inventory.side_effect = change_drafts
+        second = self.api.preview_rule_draft_backup_import()
+        self.assertFalse(second["local_drafts_verified"])
+        self.assertIn("local_drafts_unverified", second["rows"][0]["issues"])
+        self.assertEqual(self.draft.read_bytes(), raw + b"\n")

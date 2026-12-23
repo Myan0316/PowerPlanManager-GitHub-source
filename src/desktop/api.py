@@ -877,6 +877,13 @@ class PlanApi:
                 webview.FileDialog.SAVE, file_types=("独立规则草稿备份 (*.json)",),
                 save_filename="PowerPlanManager.rule-drafts.json"))
 
+    def preview_rule_draft_backup_import(self):
+        """Check a local backup without loading it into the editor or saving."""
+        return self._rule_backup.preview_import(
+            native_pick=lambda: webview.windows[0].create_file_dialog(
+                webview.FileDialog.OPEN, allow_multiple=False, file_types=("独立规则草稿备份 (*.json)",)),
+            read_inventory=power_plans.list_plans, inventory_allowed=lambda: self._unknown_state is False)
+
     def move_auto_rule_draft(self, rule_id, direction, expected_revision):
         """Persist one adjacent priority change only for the displayed snapshot."""
         from core.rule_book import DraftRuleStore, draft_book_view, move_draft

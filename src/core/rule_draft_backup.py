@@ -1,8 +1,9 @@
 """Format independent disabled rule drafts for a deliberate local backup."""
+from collections import Counter
 from dataclasses import dataclass, field, replace
 import json
 
-from core.rule_book import RuleBook, to_object
+from core.rule_book import MAX_RULES, RuleBook, _unique, parse_book, to_object
 
 
 FORMAT = "PowerPlanManager.RuleDraftBackup"
@@ -25,6 +26,16 @@ class PreparedBackup:
                 "full_path_count": self.full_path_count, "filename_count": self.filename_count,
                 "original_names_included": self.complete and self.rule_count > 0,
                 "plan_guids_included": self.rule_count > 0}
+
+
+class InvalidBackup(ValueError):
+    """Bounded error, never expose the selected file or its contents."""
+
+
+@dataclass(frozen=True)
+class ImportedBackup:
+    scope: str
+    book: RuleBook = field(repr=False)
 
 
 def prepare_backup(book, scope):
@@ -50,3 +61,87 @@ def prepare_backup(book, scope):
         if len(data) > MAX_BYTES:
             raise ValueError("草稿备份超过大小限制。")
     return PreparedBackup(complete, len(chosen), hidden, paths, filenames, data)
+
+
+def parse_backup(raw):
+    if type(raw) is not bytes or not 0 < len(raw) <= MAX_BYTES:
+        raise InvalidBackup("invalid_backup")
+    try:
+        wrapper = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+    except (UnicodeError, ValueError, RecursionError):
+        raise InvalidBackup("invalid_backup") from None
+    if (type(wrapper) is not dict or wrapper.keys() != {"format", "version", "scope", "drafts"}
+            or wrapper["format"] != FORMAT):
+        raise InvalidBackup("invalid_backup")
+    if type(wrapper["version"]) is not int or wrapper["version"] != VERSION:
+        raise InvalidBackup("unsupported_backup_version")
+    scope = wrapper["scope"]
+    if type(scope) is not str or scope not in ("redacted", "complete"):
+        raise InvalidBackup("invalid_backup")
+    try:
+        book = parse_book(wrapper["drafts"])
+    except (TypeError, ValueError, RecursionError):
+        raise InvalidBackup("invalid_backup") from None
+    if not book.rules or any(rule.enabled for rule in book.rules):
+        raise InvalidBackup("invalid_backup")
+    if scope == "redacted" and any(rule.name != f"规则 {rule.order}" or any(m.path for m in rule.matches)
+                                   for rule in book.rules):
+        raise InvalidBackup("invalid_backup")
+    return ImportedBackup(scope, book)
+
+
+def preview_migration(backup, local_book, verified_plan_ids):
+    """Return a migration checklist, not a book that can be saved or run."""
+    known_local = type(local_book) is RuleBook
+    local_rules = local_book.rules if known_local else ()
+    used_ids = {rule.id for rule in local_rules}
+    used_names = {rule.name.casefold() for rule in local_rules}
+    incoming_names = Counter(rule.name.casefold() for rule in backup.book.rules)
+    interval_conflict = (bool(local_rules and local_book.interval_seconds != backup.book.interval_seconds)
+                         if known_local else None)
+    capacity_conflict = (len(local_rules) + len(backup.book.rules) > MAX_RULES if known_local else None)
+
+    def plan_reference(guid):
+        if guid is None:
+            return "not_set"
+        if verified_plan_ids is None:
+            return "unverified"
+        return "verified" if guid in verified_plan_ids else "missing"
+
+    rows = []
+    for rule in backup.book.rules:
+        path_count = sum(match.path is not None for match in rule.matches)
+        target = plan_reference(rule.target)
+        restore = "previous" if rule.restore == "previous" else plan_reference(rule.restore_plan)
+        issues = []
+        if not rule.matches:
+            issues.append("no_application")
+        if path_count:
+            issues.append("paths_unverified")
+        if target != "verified":
+            issues.append("target_" + target)
+        if restore not in ("previous", "verified"):
+            issues.append("restore_" + restore)
+        if not known_local:
+            issues.append("local_drafts_unverified")
+        if rule.id in used_ids:
+            issues.append("local_id_conflict")
+        if rule.name.casefold() in used_names:
+            issues.append("local_name_conflict")
+        if incoming_names[rule.name.casefold()] > 1:
+            issues.append("backup_name_conflict")
+        if interval_conflict:
+            issues.append("interval_conflict")
+        if capacity_conflict:
+            issues.append("capacity_conflict")
+        rows.append({"order": rule.order, "enabled": False, "state": "needs_review" if issues else "can_review_as_new",
+                     "path_count": path_count, "filename_count": len(rule.matches) - path_count,
+                     "target_id": rule.target, "target_state": target,
+                     "restore_id": rule.restore_plan if rule.restore == "plan" else None,
+                     "restore_state": restore, "issues": issues})
+    ready = sum(row["state"] == "can_review_as_new" for row in rows)
+    return {"status": "preview_ready", "read_only": True, "persisted": False, "activation_available": False,
+            "format_version": VERSION, "scope": backup.scope, "rule_count": len(rows), "can_review_count": ready,
+            "needs_review_count": len(rows) - ready, "inventory_verified": verified_plan_ids is not None,
+            "local_drafts_verified": known_local, "interval_conflict": interval_conflict,
+            "capacity_conflict": capacity_conflict, "rows": rows}
