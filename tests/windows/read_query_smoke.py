@@ -127,6 +127,8 @@ def main():
 
         denied = call("get_power_state", status=3)
         check(denied["status"] == "denied" and not folder.exists(), "Default opt-out did not hold")
+        check(call("get_cpu_topology", status=3)["status"] == "denied" and not folder.exists(),
+              "Topology opt-out did not hold")
         folder.mkdir()
         settings = folder / "settings.json"
         granted = '{"ExternalReadOnly": true}'
@@ -134,6 +136,15 @@ def main():
         first = call("get_power_state")["result"]
         check(first["complete"] and first["active_plan_id"] and
               first["rule_state"]["status"] == "unavailable", "No verified Windows plan state")
+        topology = call("get_cpu_topology")["result"]
+        check(topology["status"] == "available"
+              and topology["source"] == "windows.get_logical_processor_information_ex"
+              and topology["physical_core_count"] == len(topology["cores"]) > 0
+              and topology["logical_processor_count"] ==
+              sum(group["logical_processor_count"] for group in topology["groups"]) > 0
+              and topology["ccd"]["status"] == topology["core_type"]["status"] == "unknown",
+              "Windows did not return a verified read-only topology snapshot")
+        print("Windows read-only topology: verified core/group counts; CCD and P/E unknown PASS")
         snapshot = call("get_sensor_snapshot")["result"]
         check(snapshot["status"] in ("available", "unavailable") and snapshot["observed_at_ms"] is not None,
               "Windows monitor did not produce an observation")
@@ -173,6 +184,7 @@ def main():
               "Query wrote or created settings files")
         settings.write_text('{"ExternalReadOnly": false}', encoding="utf-8")
         check(call("get_sensor_snapshot", status=3)["status"] == "denied", "Revocation did not hold")
+        check(call("get_cpu_topology", status=3)["status"] == "denied", "Topology revocation did not hold")
         check(call("preview_preset", raw, status=3)["status"] == "denied", "Draft permission revocation did not hold")
         print("Windows read-only CLI: opt-out, verified state, single-sample semantics, unchanged plan, revocation PASS")
 
