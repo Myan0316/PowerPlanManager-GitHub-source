@@ -364,10 +364,12 @@ function showHardware(data) {
     if (!available.length) return;
     const row = element("div", "", className);
     row.append(element("strong", title));
-    for (const [label, value, unit = "", decimals = 0, noteClass = ""] of available) {
+    for (const [label, value, unit = "", decimals = 0, noteClass = "", source] of available) {
       const text = typeof value === "number" ? value.toFixed(decimals) : value;
-      row.append(element("span", label + text + unit,
-        noteClass || (value === data.thermalNote ? "thermal-note" : "")));
+      const reading = element("span", label + text + unit,
+        noteClass || (value === data.thermalNote ? "thermal-note" : ""));
+      if (source) reading.append(element("small", " · " + source, "hardware-source"));
+      row.append(reading);
     }
     lines.push(row);
   }
@@ -385,11 +387,41 @@ function showHardware(data) {
   line("CPU", [["占用 ", cpu ?? (data.cold ? "正在采集" : missing), cpu == null ? "" : "%"],
     ["平均 ", value("cpu.total", "mean_frequency"), " GHz", 2],
     ["最高 ", value("cpu.total", "peak_frequency"), " GHz", 2], ["基准 ", data.base, " GHz", 2]]);
-  data.gpu.forEach((gpu, i) => line(gpu.name || "GPU " + i, [["占用 ", gpu.usage, "%"],
-    ["", gpu.clock, " MHz"], ["温度 ", gpu.temperature ?? missing, gpu.temperature == null ? "" : " ℃"],
-    ["", gpu.watts, " W", 1],
-    ["", gpu.note, "", 0, "hardware-note"]], "hardware-gpu"));
-  if (!data.gpu.length || data.gpuNote) line("GPU", [["", data.gpuNote || missing]]);
+  const nvidia = "nvidia.nvml", pdh = "windows.pdh_gpu_engine";
+  const gpuFields = [
+    ["usage", "占用 ", "%", "%", 0, 100, [
+      ["kernel_utilization", nvidia, "NVIDIA NVML（内核执行时段）"],
+      ["busiest_engine_utilization", pdh, "Windows PDH（最忙引擎）"],
+    ]],
+    ["clock", "频率 ", " MHz", "MHz", 0, 100000, [["graphics_clock", nvidia, "NVIDIA NVML"]]],
+    ["temperature", "温度 ", " ℃", "°C", 0, 150, [["temperature", nvidia, "NVIDIA NVML"]]],
+    ["watts", "功耗 ", " W", "W", 1, 10000, [["power", nvidia, "NVIDIA NVML"]]],
+  ];
+  const gpus = Array.isArray(data.gpu) ? data.gpu : [];
+  gpus.forEach((gpu, i) => {
+    if (!gpu || typeof gpu !== "object") return;
+    // The target is a slot in this sample only, not a stable hardware ID.
+    const group = snapshot.metrics.filter(row => row?.target === "gpu.observation." + (i + 1));
+    const legacy = gpu.sources === undefined && !group.length;
+    const readings = gpuFields.map(([key, label, displayUnit, unit, decimals, maximum, allowed]) => {
+      const raw = gpu[key];
+      if (raw == null) return [label, key === "temperature" ? missing : null];
+      const unverified = [label, "— · 无法核对读数"];
+      if (!Number.isFinite(raw) || raw < 0 || raw > maximum) return unverified;
+      if (legacy) return [label, raw, displayUnit, decimals, "", "来源未标明"];
+      const matching = group.filter(row => allowed.some(([kind]) => row.metric === kind));
+      const checked = matching.length === 1 ? matching[0] : null;
+      const provider = checked && allowed.find(([kind, source]) => checked.metric === kind && checked.source === source);
+      if (!provider || checked.status !== "available" || checked.observed_at_ms !== observed ||
+          checked.unit !== unit || checked.value !== raw ||
+          (gpu.sources !== undefined && checked.source !== gpu.sources?.[key])) return unverified;
+      return [label, checked.value, displayUnit, decimals, "", provider[2]];
+    });
+    const duplicate = gpu.possibleDuplicate === true || group.some(row => row.possible_duplicate === true);
+    const note = gpu.note || (duplicate ? "此批 GPU 读数可能重复" : null);
+    line(gpu.name || "GPU " + i, [...readings, ["", note, "", 0, "hardware-note"]], "hardware-gpu");
+  });
+  if (!gpus.length || data.gpuNote) line("GPU", [["", data.gpuNote || missing]]);
   const zone = value("system.thermal_zone", "temperature");
   const cpuTemperature = value("cpu.package", "temperature");
   line("系统热区", [["", zone, " ℃", 1], ["", zone == null ? data.thermalNote || missing : "Windows 系统热区"]]);

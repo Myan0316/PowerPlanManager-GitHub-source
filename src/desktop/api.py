@@ -513,6 +513,55 @@ class PlanApi:
         result = preview_rules(rules, plans, observed)
         return {**result, **scenario, "plan_names": {row["id"]: row["name"] for row in plans}}
 
+    def preview_saved_auto_rule_sequence(self, steps, expected_revision):
+        """Hypothetical multi-step preview; don't query processes or arm rules."""
+        from core.paths import data_directory
+        from core.rule_activation_review import _inventory
+        from core.rule_book import DraftRuleStore, draft_book_view
+        from core.rule_scenario import preview_sequence
+
+        if (type(expected_revision) is not str or len(expected_revision) != 64
+                or any(char not in "0123456789abcdef" for char in expected_revision)):
+            raise ValueError("缺少有效的草稿版本，请重新查看已存草稿。")
+
+        def blocked(reason):
+            return {"status": "blocked", "reason": reason, "hypothetical": True,
+                    "read_only": True, "steps": []}
+
+        if self._unknown_state:
+            return blocked("write_unconfirmed")
+        try:
+            store = DraftRuleStore(data_directory() / "auto-rule-drafts.json")
+            raw, book = store.read()
+        except (OSError, RuntimeError, ValueError):
+            return blocked("drafts_unverified")
+        if not book.rules:
+            return blocked("no_saved_drafts")
+        if draft_book_view(raw, book)["revision"] != expected_revision:
+            return blocked("drafts_changed")
+        try:
+            before = _inventory(power_plans.list_plans())
+            plans = power_plans.list_plans()
+            after = _inventory(plans)
+        except (OSError, RuntimeError, ValueError):
+            return blocked("inventory_unverified")
+        if before[1] is None or after[1] is None:
+            return blocked("inventory_unverified")
+        if before != after:
+            return blocked("snapshot_changed")
+        try:
+            current, _ = store.read()
+        except (OSError, RuntimeError, ValueError):
+            return blocked("drafts_unverified")
+        if self._unknown_state:
+            return blocked("write_unconfirmed")
+        if raw != current:
+            return blocked("drafts_changed")
+        labels, active = after
+        snapshot = tuple({"id": guid, "name": label, "active": guid == active}
+                         for guid, label in labels.items())
+        return preview_sequence(book, snapshot, steps)
+
     def review_saved_auto_rule_configuration(self, requested):
         """Review one saved priority snapshot locally; never enable or write."""
         from core.paths import data_directory

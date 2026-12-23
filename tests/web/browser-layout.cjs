@@ -21,11 +21,20 @@ fs.mkdirSync(out,{recursive:true});
         SettingId:guid(i+100),Name:'多行设置名称与很长的说明文字用于验证列表不重叠 '+i,
         AcValue:10,DcValue:20,Min:0,Max:100,Increment:1,Choices:[],ReadOnlyReason:i===17?'无法可靠读取范围':''}));
       const plans=[{id:guid(999),name:'测试计划',active:true,timeouts:{display:{ac:600,dc:300},sleep:{ac:1800,dc:900}}}];
+      const nvml='nvidia.nvml', pdh='windows.pdh_gpu_engine';
       const telemetry={cpu:0,mean:4.1,peak:5.2,base:3.9,power:'接通电源',gpu:[
-        {name:'NVIDIA GeForce 测试显卡 '+ 'LongAdapterName'.repeat(8),usage:0,clock:2100,temperature:50,watts:100},
-        {name:'NVIDIA GPU · NVIDIA 读数',temperature:45,note:'身份未关联，可能与 Windows 读数重复'},
-        {name:'GPU 1 · Windows 读数',usage:25,note:'身份未关联，可能与 NVIDIA 读数重复'}
+        {name:'NVIDIA GeForce 测试显卡 '+ 'LongAdapterName'.repeat(8),usage:0,clock:2100,temperature:50,watts:100,
+          sources:{usage:nvml,clock:nvml,temperature:nvml,watts:nvml}},
+        {name:'测试混合来源',usage:42,temperature:45,sources:{usage:pdh,temperature:nvml},possibleDuplicate:true,
+          note:'身份未关联，可能与 Windows 读数重复'},
+        {name:'GPU 1 · Windows 读数',usage:25,sources:{usage:pdh},possibleDuplicate:true}
       ]};
+      const gpuMetricNames={
+        usage:['%',{[nvml]:'kernel_utilization',[pdh]:'busiest_engine_utilization'}],
+        clock:['MHz',{[nvml]:'graphics_clock'}],
+        temperature:['°C',{[nvml]:'temperature'}],
+        watts:['W',{[nvml]:'power'}],
+      };
       const visibilityRecords={};
       const visibilityWrites=[];
       const hidden=new Set(settings.map(s=>s.GroupId+'/'+s.SettingId));
@@ -132,8 +141,34 @@ fs.mkdirSync(out,{recursive:true});
             {metric:'temperature',target:'system.thermal_zone',status:'available',value:55},
             {metric:'temperature',target:'cpu.package',status:'unavailable',value:null},
           ];
-          return {...structuredClone(telemetry),expiresAt:time+5000,
-            sensorSnapshot:{status:'available',observed_at_ms:time,metrics}};
+          const data=structuredClone(telemetry);
+          const mode=window.testState.gpuBridgeMode;
+          if (mode === 'legacy') {
+            for (const gpu of data.gpu) delete gpu.sources;
+          } else {
+            data.gpu.forEach((gpu, i)=> {
+              for (const [key, source] of Object.entries(gpu.sources)) {
+                const [unit, names]=gpuMetricNames[key];
+                metrics.push({metric:names[source],target:'gpu.observation.'+(i+1),unit,source,
+                  status:'available',value:gpu[key],observed_at_ms:time,possible_duplicate:gpu.possibleDuplicate===true});
+              }
+            });
+            if (mode === 'inconsistent') {
+              data.gpu[0].temperature=77; // Conflicts with the same-batch metric.
+              data.gpu[0].clock=99999;
+              const clock=metrics.find(row=>row.metric==='graphics_clock');
+              clock.value=99999;
+              clock.observed_at_ms=time-5000; // Stale member in an otherwise fresh sample.
+              data.gpu[0].watts=1e300;
+              metrics.find(row=>row.metric==='power').value=1e300;
+              data.gpu[0].sources.usage=pdh; // Cannot relabel an NVML use reading as PDH.
+              data.gpu[2].usage=100;
+              const pdhGauge=metrics.find(row=>row.target==='gpu.observation.3');
+              pdhGauge.value=100;
+              pdhGauge.source='unknown.provider';
+            }
+          }
+          return {...data,expiresAt:time+5000,sensorSnapshot:{status:'available',observed_at_ms:time,metrics}};
         },
         pause_hardware:async()=>{},
         preferences:async()=>({settings:structuredClone(preferences),login:{state:'off'},tray:true}),
@@ -199,16 +234,24 @@ fs.mkdirSync(out,{recursive:true});
     await page.locator('#show-monitor').click();
     await page.locator('#monitor-view').waitFor({state:'visible'});
     await page.locator('#monitor .hardware-gpu').first().waitFor({state:'visible'});
-    assert.equal(await page.locator('#monitor .hardware-gpu').count(),3);
+    const gpuRows=page.locator('#monitor .hardware-gpu');
+    assert.equal(await gpuRows.count(),3);
     assert.equal(await page.locator('#monitor .hardware-note').count(),2);
-    assert.match(await page.locator('#monitor .hardware-gpu').first().textContent(),/占用 0%/);
+    assert.deepEqual(await gpuRows.nth(0).locator('.hardware-source').allTextContents(),[
+      ' · NVIDIA NVML（内核执行时段）',' · NVIDIA NVML',' · NVIDIA NVML',' · NVIDIA NVML']);
+    assert.match(await gpuRows.nth(0).textContent(),/占用 0%.*频率 2100 MHz.*温度 50 ℃.*功耗 100\.0 W/);
+    assert.deepEqual(await gpuRows.nth(1).locator('.hardware-source').allTextContents(),[
+      ' · Windows PDH（最忙引擎）',' · NVIDIA NVML']);
+    assert.match(await gpuRows.nth(1).textContent(),/占用 42%.*温度 45 ℃.*可能.*重复/);
+    assert.match(await gpuRows.nth(2).textContent(),/占用 25%.*最忙引擎.*温度 —.*可能重复/);
+    assert.equal(await gpuRows.locator('button, [tabindex]').count(),0);
     const thermal=page.locator('#monitor > div').filter({hasText:'系统热区'});
     const packageTemp=page.locator('#monitor > div').filter({hasText:'CPU 封装温度'});
     assert.match(await thermal.textContent(),/55\.0/);
     assert.match(await packageTemp.textContent(),/暂无可信封装温度/);
     for(const dark of [false,true]){
       await page.evaluate(value=>document.documentElement.dataset.dark=String(value),dark);
-      for(const [width,height] of [[1000,700],[667,467],[420,460]]){
+      for(const [width,height] of [[1000,700],[667,467],[420,460],[364,361]]){
         await page.setViewportSize({width,height});
         const errors=await page.evaluate(()=>{
           const errors=[];
@@ -237,22 +280,40 @@ fs.mkdirSync(out,{recursive:true});
         report.scenarios.push({width,height,name,passed:true});
       }
     }
-    report.checks.push('GPU long names, separate-source notes and zero readings fit light/dark narrow layouts');
-    await page.evaluate(()=>{window.testState.expireMonitor=true;});
+    report.checks.push('GPU metrics label NVIDIA kernel time and Windows busiest engine separately alongside temperature, frequency and power; fit narrow and dark layouts');
+    await page.evaluate(()=>{window.testState.gpuBridgeMode='legacy';});
+    await gpuRows.first().getByText('· 来源未标明',{exact:true}).first().waitFor();
+    assert.match(await gpuRows.first().textContent(),/占用 0%.*温度 50 ℃/);
+    assert.doesNotMatch(await gpuRows.first().textContent(),/NVML|PDH/);
+    await page.evaluate(()=>{window.testState.gpuBridgeMode='inconsistent';});
+    await gpuRows.first().getByText('占用 — · 无法核对读数',{exact:true}).waitFor();
+    assert.equal(await gpuRows.first().locator('.hardware-source').count(),0);
+    assert.doesNotMatch(await gpuRows.first().textContent(),/温度 77|99999|1e\+300|功耗 100/);
+    assert.doesNotMatch(await gpuRows.nth(2).textContent(),/100%|unknown\.provider/);
+    assert.match(await gpuRows.nth(1).textContent(),/占用 42%.*最忙引擎.*温度 45 ℃/);
+    report.checks.push('old bridge readings are labelled without claiming a source; mismatched or stale individual readings are not presented as valid');
+    await page.evaluate(()=>{window.testState.gpuBridgeMode=null;window.testState.expireMonitor=true;});
     await page.getByText('上一批读数已隐藏，正在等待读取。',{exact:true}).waitFor();
     assert.equal(await thermal.count(),0);
     assert.equal(await packageTemp.count(),0);
+    assert.equal(await gpuRows.count(),0);
     await page.evaluate(()=>{window.testState.expireMonitor=false;});
     await packageTemp.waitFor();
+    const monitor=page.locator('#monitor');
+    await monitor.focus();
+    await page.keyboard.press('End');
+    await page.waitForFunction(()=>document.querySelector('#monitor').scrollTop>0);
     await page.evaluate(()=>{window.testState.monitorWaitForever=true;});
     await page.getByText('上一批读数已隐藏，正在等待读取。',{exact:true}).waitFor({timeout:7000});
     assert.equal(await thermal.count(),0);
+    assert.equal(await gpuRows.count(),0);
     await page.evaluate(()=>{window.testState.monitorWaitForever=false;});
-    report.checks.push('GUI distinguishes system thermal zone from unavailable CPU package and hides stale readings');
+    await page.keyboard.press('Escape');
+    await page.locator('#monitor-view').waitFor({state:'hidden'});
+    await page.waitForFunction(()=>document.activeElement.id==='show-monitor');
+    report.checks.push('GUI separates CPU package from system thermal zone, drops expired GPU rows and retains keyboard scrolling and return focus');
     await page.evaluate(()=>document.documentElement.dataset.dark='false');
     await page.setViewportSize({width:1000,height:700});
-    await page.locator('#back-monitor').click();
-    await page.locator('#monitor-view').waitFor({state:'hidden'});
     await page.getByRole('button',{name:'高级设置',exact:true}).click();
     const rows=page.locator('#setting-list .parameter-row');
     const loadEditor=()=>page.waitForFunction(()=>document.querySelector('#setting-count').textContent==='18 项' &&

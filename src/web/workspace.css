@@ -222,7 +222,8 @@ article { display: flex; flex-direction: column; min-height: 0; overflow: hidden
 #monitor > div + div { border-top: 1px solid var(--line); }
 #monitor strong { min-width: 88px; color: var(--ink); font-size: 16px; overflow-wrap: anywhere; }
 #monitor .hardware-gpu strong, #monitor .hardware-note { flex-basis: 100%; }
-#monitor .hardware-note, #monitor .thermal-note { color: var(--muted); }
+#monitor .hardware-note, #monitor .thermal-note, #monitor .hardware-source { color: var(--muted); }
+#monitor .hardware-source { font-size: .86em; }
 #monitor span { overflow-wrap: anywhere; }
 #panel-body textarea { display: block; margin-bottom: 10px; }
 footer { background: var(--surface); box-shadow: 0 -1px var(--line), 0 20px 0 20px var(--surface);
