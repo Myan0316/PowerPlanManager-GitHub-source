@@ -26,3 +26,23 @@
 | [PS-05 llama-inference，固定提交](https://github.com/bhat-sahab/llama-inference/blob/71369b0ffe33ad7ffe7d6afaadf5feb4a0d34e2d/knowledge-base/04-parameters.md#L70-L81) | 作者 i9-14900K 与 Windows ROCm 对照 8/24 线程为 38.6/37.4 tok/s；固定 8 线程再显式限制时未见明显收益。后文 Linux 结果不作为 Windows 证据；许可和完整原始对照未核。 |
 
 未见有对照耗时且硬件、系统齐全的 Windows 编译锁核记录，也无控制充分的 AI 和游戏并跑记录。BIOS 禁用 E 核与运行编译后基准不计入编译亲和性效果。后续以固定 CPU 受限的游戏回放和推理任务，交错比较 Windows 默认、只降后台优先级、按实际拓扑的 CPU Sets；固定电源、线程数、显存配置和温度，记录 P99 帧时间、首 token 时间、吞吐及读回。GPU 已饱和时，不能把吞吐或帧率差异归于锁核。
+
+## 样本去重与字段约定
+
+每个使用场景（如续航、竞技游戏、编译）先找至少一个可独立追溯到作者或原始发布的来源家族，找不到就留下缺口；不把目标数量当作已收集成果，也不设硬性配额。官方参数规范单列，不计入社区样本或效果证据。每条研究记录保留以下字段，未知标 `unknown`，不使用默认值补齐：
+
+- **出处与谱系**：原始作者/发布、固定链接和版本、已知衍生或镜像关系、许可与允许的使用范围。同一谱系的多个版本或镜像不算独立支持；相似名称只能作为待核线索。
+- **文件与配置身份**：分别保留文件名、来源提供的对象 ID 或摘要、以及（若有授权证据）规范化参数。字节是否相同与参数是否相同是不同问题；不同 blob 可能只改了描述或编码。只在配置范围、参数标识、单位及 AC/DC 都对齐时比较参数；部分重叠或值未知不得判为完整配置相同。
+- **上下文与结果**：系统构建号、CPU/拓扑、基础电源计划与电源模式、目标设置（GUID 或正式别名）、AC/DC、原始值/单位、是否实际读回、工作负载、对照与重复次数。区分参数描述、作者观察和本项目实测，不用前两者代替验收。
+
+**归档示例。** [IDIVASM 的固定仓库树](https://github.com/IDIVASM/POWERPLAN-WINDOWS-10-/tree/6c1235c02efec02893a8b3cfc905bb43f1a61a84) 是一个索引，列出 59 个 `.pow` 文件名，不是 59 个独立来源或 59 票。只读 Git 树元数据确认，下列五个条目的 blob ID 互不相同（仅列前缀，未读取文件内容）；名称看似来自两个家族，但原始谱系、参数是否重复、许可均未核实。这五条不加入前述九条文本观察。
+
+| 文件名标签 | Git blob ID 前缀 |
+|---|---|
+| APB-OS (2) | `762ad981f8a3` |
+| APB-OS (7) | `cd81a72e384c` |
+| ggOS v0.7.6 | `bae4b57e3b91` |
+| ggOS v0.8.13 | `8a99297252bf` |
+| ggOS v0.8.2 | `d9a27583db90` |
+
+**官方单位和层级参照（不计社区样本）。** 微软将 [`PerfEnergyPreference`](https://learn.microsoft.com/en-us/windows-hardware/customize/power-settings/options-for-perf-state-engine-perfenergypreference) 定义为 Windows 策略百分值 **0–100**；仅在支持 CPPC v2 且启用自主模式的适用情形，才按 `策略值 × 255 ÷ 100` 映射到 **0–255** 的寄存器范围。仅写“EPP”却未指明是哪一层的值，标记单位未知，不直接换算或比较。微软的[电源模式滑块说明](https://learn.microsoft.com/en-us/windows-hardware/customize/desktop/customize-power-slider)区分基础电源计划与覆盖部分设置的电源模式；[插电模式](https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-powergetuserconfiguredacpowermode)和[电池模式](https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-powergetuserconfigureddcpowermode)分别配置。因此记录每个值属于基础计划、模式覆盖还是实际读回，并分别标明 AC/DC；不能只凭计划名称推定有效 EPP。
