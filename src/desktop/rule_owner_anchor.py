@@ -100,6 +100,7 @@ class JournalEvidence:
 class AnchorReadPort(Protocol):
     def read_value(self) -> bytes | None:
         """Return None only if the key was confirmed absent, not the value."""
+        raise NotImplementedError
 
 
 class _InvalidAnchor(ValueError):

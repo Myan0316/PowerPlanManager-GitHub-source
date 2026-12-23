@@ -114,6 +114,12 @@ class ReadTests(unittest.TestCase):
             self.assertEqual(ownership.read_anchor(port).status, AnchorStatus.UNAVAILABLE)
             native.assert_called_once_with()
 
+    def test_unimplemented_injected_port_cannot_attest_absence(self):
+        class UnimplementedPort(ownership.AnchorReadPort):
+            pass
+
+        self.assertEqual(ownership.read_anchor(UnimplementedPort()).status, AnchorStatus.UNAVAILABLE)
+
     def test_portable_schema_rejects_duplicates_noncanonical_types_and_fields(self):
         for raw in (b"", b"x" * 513, b"\xff", b"{", b'{"version":2,"version":2}',
                     "not bytes", bytearray(record()), record(version=1), record(version=2.0),
