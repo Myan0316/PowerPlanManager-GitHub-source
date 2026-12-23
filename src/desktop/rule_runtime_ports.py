@@ -12,10 +12,11 @@ from ctypes import wintypes
 from threading import Lock, get_ident
 import time
 
-from core import power_plans, processes
+from core import power_plans, processes, system
 from core.rule_activation_review import _inventory
 from core.rule_driver import WriteRejectedBeforeEffect
 from core.rule_mode_change import LegacyRound, LiveEvidence
+from core.rule_write_journal import LocalJournalChoice, PlanObservation, RuleWriteJournal
 from desktop.autoswitch import activate_unprivileged
 from desktop.rule_mode_controller import RuleModeController, SessionSnapshot
 
@@ -101,11 +102,12 @@ class NativeRuleRuntimePorts:
     An unfinished intent must be found on restart before allowing any writer.
     """
     def __init__(self, *, lease, app_guard, legacy, read_candidate, read_interlock,
-                 begin, confirmed, unknown, clock=time.monotonic):
+                 begin, confirmed, unknown, clock=time.monotonic, submit=None):
         lease.bind()
         self._lease, self._app_guard, self._legacy = lease, app_guard, legacy
         self._candidate, self._interlock, self._clock = read_candidate, read_interlock, clock
         self._begin, self._confirmed, self._unknown = begin, confirmed, unknown
+        self._submit = submit or (lambda target, expected: activate_unprivileged(target, expected))
         self._operation_owner = None
         self._readback_target = None
         self._fault = False
@@ -200,6 +202,15 @@ class NativeRuleRuntimePorts:
         self._assert_guard()
         if not self._legacy.handoff_quiescent() or any(self._flags()):
             raise WriteRejectedBeforeEffect("The desktop writer is not safely exclusive.")
+        # Finish all verifiable inventory checks before creating an intent.
+        # After publication, any command-launch or read-back ambiguity can
+        # only be reconciled locally; never delete the marker to retry.
+        try:
+            _, (labels, current) = self._plans()
+        except (OSError, ValueError, RuntimeError) as error:
+            raise WriteRejectedBeforeEffect("Cannot verify latest plan inventory.") from error
+        if current != expected_active or target not in labels or current == target:
+            raise WriteRejectedBeforeEffect("Active or target plan changed before submission.")
         try:
             if self._begin(target, expected_active) is not None:
                 raise ValueError("Write intent was not acknowledged.")
@@ -209,9 +220,7 @@ class NativeRuleRuntimePorts:
             raise
         self._readback_target = target
         try:
-            # Same unprivileged Windows entry point as existing auto-switch;
-            # it independently validates inventory and expected active again.
-            activate_unprivileged(target, expected_active)
+            self._submit(target, expected_active)
         except BaseException:
             self._fail_unknown(target)
             raise
@@ -230,3 +239,120 @@ class NativeRuleRuntimePorts:
             if target is not None:
                 self._fail_unknown(target)
             raise
+
+
+
+def _submit_journaled(target, expected_active):
+    # The port checked the full inventory before publishing the intent. A
+    # durable flush can take time: compare active again immediately before
+    # the command. At this boundary never discard an already-persisted
+    # intent on failure. No fallback helper/UAC and no native Windows CAS.
+    if power_plans.get_active_plan_id() != expected_active:
+        raise ValueError("Active plan changed during journal publication.")
+    system.powercfg("/setactive", target)
+
+
+class JournaledRuleRuntime:
+    """Internal assembly owned by one desktop session, not a UI/API entry.
+
+    read_ever_armed/persist_ever_armed refer to independent durable provenance,
+    not inference from the journal's presence. The latter must durably record
+    True and return None before controller operations are allowed. All app
+    writers must share app_guard and honor startup_status before starting.
+    Recovery can prepare a fresh controller only, with explicit subsequent
+    selection/enable still required. It never rearms a failed controller.
+    """
+    def __init__(self, *, journal_path, lease, app_guard, legacy, read_candidate,
+                 read_interlock, read_ever_armed, persist_ever_armed, mark_unknown,
+                 clock=time.monotonic):
+        self._journal = RuleWriteJournal(journal_path)
+        self._ever_armed, self._persist_armed = read_ever_armed, persist_ever_armed
+        self._interlock = read_interlock
+        self._mark_unknown = mark_unknown
+        self._ready_revision = None
+        self._receipt = None
+        self._ports = NativeRuleRuntimePorts(
+            lease=lease, app_guard=app_guard, legacy=legacy, read_candidate=read_candidate,
+            read_interlock=self._flags, begin=self._begin, confirmed=self._confirm,
+            unknown=self._unknown, clock=clock, submit=_submit_journaled,
+        )
+        self.controller = self._ports.controller
+
+    def startup_status(self):
+        """Read-only status for a future startup interlock/diagnostic screen."""
+        return self._journal.startup(known_active=self._ever_armed())
+
+    def _flags(self):
+        pending, unknown = self._interlock()
+        if type(pending) is not bool or type(unknown) is not bool:
+            raise ValueError("Shared power recovery status is unavailable.")
+        history = self._ever_armed()
+        state = self._journal.startup(known_active=history)
+        ready = (history is True and self._ready_revision is not None and self._ready_revision == state.revision
+                 and state.record is not None and state.record.state in ("confirmed", "reconciled"))
+        return pending or not ready, unknown
+
+    def _observe(self):
+        self._ports._assert_guard()
+        rows, (names, active) = self._ports._plans()
+        generation = self._ports._inventory_generation
+        fingerprint = tuple(sorted(names.items())), active
+        if fingerprint != self._ports._fingerprint:
+            generation += 1
+            self._ports._fingerprint = fingerprint
+            self._ports._inventory_generation = generation
+        return PlanObservation.from_plans(rows, generation)
+
+    @contextmanager
+    def _prepare(self):
+        with self._ports._guard() as allowed:
+            if allowed is not True or self.controller.phase != "legacy" or self._receipt is not None:
+                raise RuntimeError("Journal preparation needs an unused, guarded desktop controller.")
+            pending, unknown = self._interlock()
+            if pending is not False or unknown is not False:
+                raise RuntimeError("Another desktop power operation needs reconciliation.")
+            yield
+
+    def review_reconciliation(self):
+        with self._prepare():
+            return self._journal.review_reconciliation(self._observe)
+
+    def prepare(self, *, choice=None, reviewed=None):
+        """Prepare this session from verified virgin or explicitly acknowledged evidence."""
+        with self._prepare():
+            self._ready_revision = None
+            history = self._ever_armed()
+            if type(history) is not bool:
+                raise ValueError("Independent journal provenance is unavailable.")
+            if choice is LocalJournalChoice.INITIALIZE_NEW:
+                self._journal.initialize(self._observe, known_active=history, choice=choice)
+            else:
+                self._journal.reconcile(reviewed, self._observe, choice=choice)
+            if not history and (self._persist_armed() is not None or self._ever_armed() is not True):
+                raise RuntimeError("Could not durably confirm the startup interlock.")
+            self._admit_ready("reconciled")
+            self._ports._legacy_revision = None
+
+    def _admit_ready(self, expected_state):
+        history = self._ever_armed()
+        state = self._journal.startup(known_active=history)
+        if history is not True or state.record is None or state.record.state != expected_state:
+            raise ValueError("Journal publication could not be verified.")
+        self._ready_revision = state.revision
+
+    def _begin(self, target, expected):
+        self._ports._assert_guard()
+        self._ready_revision = None
+        if self._receipt is not None:
+            raise RuntimeError("Prior submission has not been confirmed.")
+        self._receipt = self._journal.begin(target, expected)
+
+    def _confirm(self, observed):
+        self._ports._assert_guard()
+        self._journal.confirm(self._receipt, observed)
+        self._receipt = None
+        self._admit_ready("confirmed")
+
+    def _unknown(self, target):
+        self._ready_revision = None
+        self._mark_unknown(target)
