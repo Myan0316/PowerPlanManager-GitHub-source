@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from core.app_settings import validate_autoswitch
 from core.rule_activation_review import _inventory
-from core.rule_book import (DraftRuleStore, DraftScratchCleanupUnconfirmed, MigrationAppendError, RuleBook,
+from core.rule_book import (MAX_RULES, DraftRuleStore, DraftScratchCleanupUnconfirmed, MigrationAppendError, RuleBook,
                             draft_book_view, migrate_legacy, parse_book, to_object)
 from core.rule_draft_backup import ImportedBackup, InvalidBackup, MAX_BYTES, parse_backup, preview_migration, single_editor_draft
 from core.validation import resolve_guid
@@ -66,6 +66,8 @@ class LoadOffer:
     backup: ImportedBackup = field(repr=False)
     orders: frozenset[int]
     mapped_orders: frozenset[int]
+    batch_orders: frozenset[int]
+    batch_limit: int
     epoch: int
 
 
@@ -139,8 +141,14 @@ def preview_local_import(*, native_pick, visible_epoch, draft_source, read_inven
         inventory = None
     plan_ids = frozenset(guid for guid, _ in inventory[0]) if inventory is not None else None
     view = preview_migration(backup, local, plan_ids)
-    allowed, mapped = set(), set()
+    allowed, mapped, batch = set(), set(), set()
+    batch_limit = 0
+    if local is not None and (local_bytes is None or local.interval_seconds == backup.book.interval_seconds):
+        batch_limit = MAX_RULES - max((row.order for row in local.rules), default=0)
     for row in view["rows"]:
+        if (batch_limit >= 2 and not set(row["issues"]) - {"capacity_conflict"}
+                and single_editor_draft(backup, row["order"], plan_ids) is not None):
+            batch.add(row["order"])
         if row["state"] == "can_review_as_new":
             if single_editor_draft(backup, row["order"], plan_ids) is not None:
                 allowed.add(row["order"])
@@ -159,9 +167,15 @@ def preview_local_import(*, native_pick, visible_epoch, draft_source, read_inven
                 mapped.add(row["order"])
     if mapped:
         view["local_mapping_plans"] = [{"id": guid, "name": name} for guid, name in inventory[0]]
-    if allowed or mapped:
-        view["load_review_id"] = retain(LoadOffer(path, evidence, store.path, local_bytes, inventory, backup,
-                                                  frozenset(allowed), frozenset(mapped), epoch))
+    if len(batch) < 2:
+        batch.clear()
+    if batch:
+        view["batch"] = {"orders": sorted(batch), "limit": min(batch_limit, len(batch)),
+                         "interval_seconds": backup.book.interval_seconds}
+    if allowed or mapped or batch:
+        view["load_review_id"] = retain(LoadOffer(
+            path, evidence, store.path, local_bytes, inventory, backup, frozenset(allowed), frozenset(mapped),
+            frozenset(batch), batch_limit, epoch))
     return view
 
 
@@ -279,3 +293,65 @@ def append_editor_draft(offer, order, name, draft, *, visible_epoch, draft_sourc
         return {**blocked("draft_save_unconfirmed"), "read_only": False, "persisted": None}
     return {"status": "saved", "persisted": True, "activation_available": False,
             "book": draft_book_view(value, saved)}
+
+
+def append_backup_batch(offer, orders, *, visible_epoch, draft_source, read_inventory, inventory_allowed,
+                        native_confirm, fresh_time, publish_guard):
+    """Append exact selected filename-only snapshots, or publish nothing."""
+    if (type(orders) is not list or not 2 <= len(orders) <= offer.batch_limit
+            or any(type(order) is not int or order not in offer.batch_orders for order in orders)
+            or len(set(orders)) != len(orders)):
+        return blocked("backup_batch_not_loadable")
+    # The backup book is sorted by original priority. A bridge caller cannot
+    # use its selection order to change the previewed order.
+    chosen = set(orders)
+    selected = tuple(rule for rule in offer.backup.book.rules if rule.order in chosen)
+    interval = offer.backup.book.interval_seconds
+    store = DraftRuleStore(offer.local_path)
+
+    def recheck():
+        if visible_epoch() != offer.epoch:
+            raise MigrationAppendError("visible_local_window_required")
+        if not fresh_time():
+            raise MigrationAppendError("review_expired")
+        inventory = _current_inventory(read_inventory, inventory_allowed)
+        if inventory != offer.inventory:
+            raise MigrationAppendError("inventory_unverified" if inventory is None else "inventory_changed")
+        if not _same_backup(offer):
+            raise MigrationAppendError("backup_changed")
+        if draft_source() != offer.local_path:
+            raise MigrationAppendError("drafts_changed")
+
+    try:
+        recheck()
+        if store.read()[0] != offer.local_bytes:
+            return blocked("drafts_changed")
+        with publish_guard():
+            pass
+    except MigrationAppendError as error:
+        return blocked(error.args[0])
+    except (OSError, RuntimeError, ValueError):
+        return blocked("drafts_unverified")
+
+    order_text = "、".join(str(rule.order) for rule in selected)
+    try:
+        if native_confirm("批量另存停用规则草稿",
+                          f"按备份顺序（{order_text}）追加 {len(selected)} 条停用草稿？"
+                          f"检查间隔为 {interval} 秒，名称无冲突，不会覆盖、启用规则或更改电源计划。") is not True:
+            return {**blocked("selection_cancelled"), "status": "cancelled"}
+    except (OSError, RuntimeError, AttributeError, ValueError, IndexError):
+        return blocked("native_dialog_unavailable")
+
+    try:
+        recheck()
+        new_rules = tuple(replace(rule, id=str(uuid4())) for rule in selected)
+        store.append_migrations(new_rules, interval, expected=offer.local_bytes,
+                                original_ids=tuple(rule.id for rule in selected), recheck=recheck,
+                                publish_guard=publish_guard)
+    except MigrationAppendError as error:
+        return blocked(error.args[0])
+    except DraftScratchCleanupUnconfirmed:
+        return {**blocked("draft_scratch_cleanup_unconfirmed"), "read_only": False, "persisted": None}
+    except (OSError, RuntimeError, ValueError):
+        return {**blocked("draft_save_unconfirmed"), "read_only": False, "persisted": None}
+    return {"status": "saved", "persisted": True, "activation_available": False, "count": len(selected)}

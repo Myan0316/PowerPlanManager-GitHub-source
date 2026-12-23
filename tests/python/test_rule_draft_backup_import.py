@@ -1,5 +1,6 @@
 """Versioned import evidence, temporary files and the actual read-only route."""
 import ctypes
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -299,6 +300,90 @@ class DesktopBackupImportTests(unittest.TestCase):
         self.assertEqual(self.api.load_rule_draft_from_backup(token, 1)["reason"], "review_stale")
         self.assertEqual(self.inventory.call_count, 2)
         self.assertFalse(self.draft.exists())
+
+    def batch_fixture(self):
+        data = json.loads(self.payload)
+        first, path = data["drafts"]["rules"]
+        second = {**first, "id": "44444444-4444-4444-8444-444444444444", "name": "第二条",
+                  "order": 5, "target": A, "matches": [{"kind": "name", "value": "render.exe"}]}
+        data["drafts"]["rules"].append(second)
+        payload = json.dumps(data, ensure_ascii=False).encode()
+        self.file.write_bytes(payload)
+        local = parse_backup(self.payload).book
+        local = replace(local, rules=(replace(local.rules[1], order=7),))
+        raw, stored = DraftRuleStore(self.draft).save(local, expected=None)
+        return raw, stored, payload
+
+    def test_locally_confirmed_batch_appends_only_selected_exact_rules_atomically(self):
+        raw, local, payload = self.batch_fixture()
+        result = self.api.preview_rule_draft_backup_import()
+        self.assertEqual(result["batch"], {"orders": [1, 5], "limit": 2, "interval_seconds": 4})
+        self.assertNotIn("第二条", repr(result))
+        self.assertNotIn("render.exe", repr(result))
+        token = result["load_review_id"]
+
+        with patch.object(self.api, "_native_rule_session_confirmation", return_value=True) as confirm:
+            saved = self.api.save_rule_draft_backup_batch(token, [5, 1])
+            self.assertIn("（1、5）追加 2 条", confirm.call_args.args[1])
+            self.assertIn("4 秒", confirm.call_args.args[1])
+            confirm.assert_called_once()
+        self.assertEqual(saved, {"status": "saved", "persisted": True, "activation_available": False, "count": 2})
+        value, stored = DraftRuleStore(self.draft).read()
+        self.assertEqual(stored.rules[0], local.rules[0])
+        self.assertEqual([(row.order, row.name, row.matches[0].name, row.enabled) for row in stored.rules[1:]],
+                         [(8, "游戏草稿", "game.exe", False), (9, "第二条", "render.exe", False)])
+        prefix, ending = raw.rsplit(b"]", 1)
+        self.assertTrue(value.startswith(prefix) and value.endswith(b"]" + ending))
+        self.assertEqual(self.file.read_bytes(), payload)
+        self.assertEqual(self.api.save_rule_draft_backup_batch(token, [1, 5])["reason"], "review_stale")
+
+    def test_batch_has_no_partial_save_on_bad_selection_cancel_or_evidence_change(self):
+        raw, _, payload = self.batch_fixture()
+        clock = [0]
+        self.api._rule_backup._clock = lambda: clock[0]
+
+        def mutate():
+            self.file.write_bytes(payload + b" ")
+            return True
+
+        def expire():
+            clock[0] = 120
+            return True
+
+        for orders, confirmation, reason in (
+                ([1, 2], None, "backup_batch_not_loadable"),
+                ([1, 1], None, "backup_batch_not_loadable"),
+                ([1, 5], lambda: False, "selection_cancelled"),
+                ([1, 5], mutate, "backup_changed"),
+                ([1, 5], expire, "review_expired")):
+            with self.subTest(reason=reason):
+                self.file.write_bytes(payload)
+                clock[0] = 0
+                ticket = self.api.preview_rule_draft_backup_import()["load_review_id"]
+                with patch.object(self.api, "_native_rule_session_confirmation",
+                                  side_effect=lambda *_: confirmation()) as confirm:
+                    rejected = self.api.save_rule_draft_backup_batch(ticket, orders)
+                    self.assertEqual(confirm.call_count, int(confirmation is not None))
+                self.assertEqual(rejected["reason"], reason)
+                self.assertIs(rejected["persisted"], False)
+                self.assertEqual(self.draft.read_bytes(), raw)
+                self.assertEqual(self.api.save_rule_draft_backup_batch(ticket, [1, 5])["reason"], "review_stale")
+        self.file.write_bytes(payload)
+        ticket = self.api.preview_rule_draft_backup_import()["load_review_id"]
+        fsync = os.fsync
+
+        def hide_after_flush(fd):
+            fsync(fd)
+            self.api._display_changed(False)
+            self.api._display_changed(True)
+
+        with patch.object(self.api, "_native_rule_session_confirmation", return_value=True), \
+                patch.object(os, "fsync", side_effect=hide_after_flush):
+            rejected = self.api.save_rule_draft_backup_batch(ticket, [1, 5])
+        self.assertEqual(rejected["reason"], "visible_local_window_required")
+        self.assertIs(rejected["persisted"], False)
+        self.assertEqual(self.draft.read_bytes(), raw)
+        self.assertFalse(list(self.draft.parent.glob("*.tmp")))
 
     def test_any_import_evidence_change_blocks_load_without_overwriting(self):
         clock = [0]

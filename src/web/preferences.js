@@ -1138,6 +1138,12 @@ const preferences = (() => {
             unsupported_backup_version: "此规则草稿备份的版本不受支持。",
             backup_changed: "备份在读取时发生变化，请重新选择。",
             backup_rule_not_loadable: "该规则不能原样载入单条编辑器。",
+            backup_batch_not_loadable: "所选规则不满足原样批量另存条件。",
+            draft_id_conflict: "与已存草稿的标识重复。",
+            draft_name_conflict: "所选规则含同名冲突。",
+            interval_conflict: "所选规则与已存草稿的共用检查间隔不同。",
+            no_tail_rule_order: "已存草稿后的顺序编号不足，不会重排。",
+            drafts_too_large: "另存后将超出草稿文件大小限制。",
             mapping_unverified: "无法核对所选的替代计划，请重新预览。",
             review_stale: "备份核对已失效，请重新选择。",
             review_expired: "备份核对已过期，请重新选择。",
@@ -1175,6 +1181,60 @@ const preferences = (() => {
               output.append(element("p", "本版本不包含前台或供电条件，不会推测补齐。完整路径不会在此显示或检查。"));
               const rows = element("ol");
               rows.setAttribute("aria-label", "备份迁移结果");
+              const batch = result.batch;
+              const batchAvailable = typeof api.save_rule_draft_backup_batch === "function" &&
+                result.inventory_verified === true && result.local_drafts_verified === true &&
+                typeof result.load_review_id === "string" && Array.isArray(batch?.orders) &&
+                Number.isInteger(batch.limit) && batch.limit >= 2 && batch.limit <= batch.orders.length &&
+                [3, 4, 5].includes(batch.interval_seconds) && batch.orders.length <= 32 &&
+                new Set(batch.orders).size === batch.orders.length &&
+                batch.orders.every(order => Number.isInteger(order) && result.rows.some(row => row.order === order &&
+                  row.enabled === false && row.path_count === 0 && row.target_state === "verified" &&
+                  ["verified", "previous"].includes(row.restore_state) && Array.isArray(row.issues) &&
+                  row.issues.every(issue => issue === "capacity_conflict")));
+              const checked = new Set();
+              const batchSummary = element("p");
+              batchSummary.setAttribute("aria-live", "polite");
+              const batchSave = button("确认批量另存停用草稿", () => work(async () => {
+                if (request !== previewEpoch || !visible()) return "核对已失效，请重新选择备份。";
+                if (importedDraft || data.issue || planStatus !== "ready" || window.workspace.unknown()) {
+                  return "请先结束已载入草稿或核对本机计划。本次未另存。";
+                }
+                const orders = [...checked].sort((a, b) => a - b);
+                if (orders.length < 2 || orders.length > batch.limit) return "";
+                const stamp = ++previewEpoch;
+                output.replaceChildren();
+                let saved;
+                try { saved = await api.save_rule_draft_backup_batch(result.load_review_id, orders); }
+                catch { saved = null; }
+                if (!library.isConnected || !dialog().open) return "";
+                const current = stamp === previewEpoch && visible();
+                if (current && saved?.status === "cancelled" && saved.persisted === false) {
+                  return "已取消，没有批量另存。";
+                }
+                sequence?.beforeDraftEdit();
+                clearDraftResults();
+                drafts.replaceChildren();
+                requestAnimationFrame(() => { if (draftListVisible()) refreshDrafts.focus(); });
+                if (!current) {
+                  return "窗口状态已变化，请先查看已存草稿核对结果，不要直接重试。";
+                }
+                if (saved?.status === "saved" && saved.persisted === true && saved.activation_available === false &&
+                    saved.count === orders.length) {
+                  return `已另存 ${saved.count} 条停用草稿。运行中的规则、待用配置和电源计划未变；可查看已存草稿。`;
+                }
+                if (saved?.status === "blocked" && saved.persisted === false && importReasons[saved.reason]) {
+                  return importReasons[saved.reason] + " 没有批量另存，请重新预览。";
+                }
+                return "无法核对批量另存结果。请先查看已存草稿，不要直接重试。";
+              }));
+              function showBatch() {
+                const orders = [...checked].sort((a, b) => a - b);
+                batchSave.disabled = orders.length < 2 || orders.length > batch.limit;
+                batchSummary.textContent = `已选 ${orders.length} 条` +
+                  (orders.length ? `（备份顺序 ${orders.join("、")}）` : "") +
+                  `；检查间隔 ${batch.interval_seconds} 秒，只可选择无名称或间隔冲突的规则，最多 ${batch.limit} 条。`;
+              }
               const loadAvailable = typeof result.load_review_id === "string" &&
                 typeof api.save_loaded_rule_draft_from_backup === "function";
               const localOptions = result.local_mapping_plans;
@@ -1211,6 +1271,14 @@ const preferences = (() => {
                   element("p", `恢复计划：${reference[row.restore_state] || "待核"}${guid(row.restore_id)}`));
                 if (row.path_count) item.append(element("p", `${row.path_count} 个完整路径匹配待人工核对。`));
                 for (const code of row.issues || []) if (issueText[code]) item.append(element("p", issueText[code]));
+                if (batchAvailable && batch.orders.includes(row.order)) {
+                  const control = checkbox(item, "批量选择第 " + row.order + " 条");
+                  control.addEventListener("change", () => {
+                    if (control.checked) checked.add(row.order);
+                    else checked.delete(row.order);
+                    showBatch();
+                  });
+                }
                 if (row.editor_load_available === true && Number.isInteger(row.order) && loadAvailable &&
                     typeof api.load_rule_draft_from_backup === "function") {
                   item.append(button("载入第 " + row.order + " 条为停用草稿", () => work(() => loadOne(row))));
@@ -1257,11 +1325,15 @@ const preferences = (() => {
                 rows.append(item);
               }
               output.append(rows);
+              if (batchAvailable) {
+                showBatch();
+                output.append(batchSummary, batchSave);
+              }
             }
             return "";
           }));
           migration.append(element("h4", "导入备份前核对（只读）"),
-            element("p", "选择本机备份，检查能否作为新的停用草稿。预览不覆盖或保存；兼容的规则可单条载入，再独立另存。"), pick, output);
+            element("p", "选择本机备份，检查能否作为新的停用草稿。预览不覆盖或保存；可单条载入再另存，或勾选多条兼容规则并在本机确认批量另存。"), pick, output);
           backup.append(migration);
         }
         library.append(backup);

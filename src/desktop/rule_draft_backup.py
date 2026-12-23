@@ -308,19 +308,8 @@ class DraftBackupSession:
             self._editor_save = None
             _, offer, order, expiry, may_correct, mapped_payload = shown
 
-            def fresh_time():
-                return self._clock() < expiry
-
-            @contextmanager
-            def visible_publication():
-                with self._visible_guard(offer.epoch) as visible:
-                    if visible is not True:
-                        raise MigrationAppendError("visible_local_window_required")
-                    if inventory_allowed() is not True:
-                        raise MigrationAppendError("inventory_unverified")
-                    if not fresh_time():
-                        raise MigrationAppendError("review_expired")
-                    yield
+            fresh_time = lambda: self._clock() < expiry
+            visible_publication = lambda: self._import_publication(offer, fresh_time, inventory_allowed)
 
             with self._source_guard() as owned:
                 if owned is not True:
@@ -341,5 +330,41 @@ class DraftBackupSession:
                         return blocked(error.args[0])
                     return {**result, "retry_save_id": retry_id}
                 return result
+        finally:
+            self._lock.release()
+
+    @contextmanager
+    def _import_publication(self, offer, fresh_time, inventory_allowed):
+        from core.rule_book import MigrationAppendError
+
+        with self._visible_guard(offer.epoch) as visible:
+            if visible is not True:
+                raise MigrationAppendError("visible_local_window_required")
+            if inventory_allowed() is not True:
+                raise MigrationAppendError("inventory_unverified")
+            if not fresh_time():
+                raise MigrationAppendError("review_expired")
+            yield
+
+    def save_import_batch(self, token, orders, *, native_confirm, read_inventory, inventory_allowed):
+        from desktop.rule_draft_backup_import import append_backup_batch, blocked
+
+        if not self._lock.acquire(blocking=False):
+            return blocked("backup_busy")
+        try:
+            shown = self._import_review
+            if type(token) is not str or shown is None or token != shown[0]:
+                return blocked("review_stale")
+            self._import_review = None
+            _, offer, expiry = shown
+            fresh_time = lambda: self._clock() < expiry
+            with self._source_guard() as owned:
+                if owned is not True:
+                    return blocked("backup_busy")
+                return append_backup_batch(
+                    offer, orders, visible_epoch=self._visibility, draft_source=self._source,
+                    read_inventory=read_inventory, inventory_allowed=inventory_allowed, native_confirm=native_confirm,
+                    fresh_time=fresh_time,
+                    publish_guard=lambda: self._import_publication(offer, fresh_time, inventory_allowed))
         finally:
             self._lock.release()

@@ -234,7 +234,7 @@ def _write_reviewed_value(path, value, expected, *, publish_guard=nullcontext, r
                 raise DraftScratchCleanupUnconfirmed("草稿暂存清理状态无法核对。") from error
 
 
-def _append_existing_bytes(raw, record):
+def _append_existing_bytes(raw, records):
     """Insert at the root rules array end, retaining every original byte."""
     text = raw.decode("utf-8")
     decoder = json.JSONDecoder(object_pairs_hook=_unique)
@@ -249,7 +249,8 @@ def _append_existing_bytes(raw, record):
         key, cursor = decoder.raw_decode(text, skip(cursor))
         value, end = decoder.raw_decode(text, skip(skip(cursor) + 1))
         if key == "rules":
-            addition = ("," if value else "") + "\n" + json.dumps(record, ensure_ascii=False)
+            addition = ("," if value else "") + "\n" + ",\n".join(
+                json.dumps(record, ensure_ascii=False) for record in records)
             return (text[:end - 1] + addition + text[end - 1:]).encode("utf-8")
         cursor = skip(end) + 1
     raise MigrationAppendError("drafts_unverified")
@@ -303,9 +304,19 @@ class DraftRuleStore:
             return value, book
 
     def append_migration(self, rule, interval, *, expected, original_id, recheck, publish_guard):
-        """Append one new disabled row; never compact or reserialize old rows."""
-        if type(rule) is not Rule or rule.enabled or any(match.path is not None for match in rule.matches):
+        return self.append_migrations((rule,), interval, expected=expected, original_ids=(original_id,),
+                                      recheck=recheck, publish_guard=publish_guard)
+
+    def append_migrations(self, rules, interval, *, expected, original_ids, recheck, publish_guard):
+        """Append all reviewed disabled rows in one publication, preserving the old bytes."""
+        if (not rules or len(rules) != len(original_ids)
+                or any(type(rule) is not Rule or rule.enabled or any(match.path is not None for match in rule.matches)
+                       for rule in rules)):
             raise MigrationAppendError("backup_rule_not_loadable")
+        incoming_ids = {rule.id for rule in rules} | set(original_ids)
+        if len(incoming_ids) != 2 * len(rules):
+            raise MigrationAppendError("draft_id_conflict")
+        names = {rule.name.casefold() for rule in rules}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with _writer_lock(self.path.with_name(f".{self.path.name}.lock")):
             current, book = _read(self.path)
@@ -313,12 +324,12 @@ class DraftRuleStore:
                 raise MigrationAppendError("drafts_changed")
             if current is not None and book.interval_seconds != interval:
                 raise MigrationAppendError("interval_conflict")
-            if any(previous.id in (rule.id, original_id) for previous in book.rules):
+            if any(previous.id in incoming_ids for previous in book.rules):
                 raise MigrationAppendError("draft_id_conflict")
             order = max((previous.order for previous in book.rules), default=0) + 1
-            if order > MAX_RULES:
+            if order + len(rules) - 1 > MAX_RULES:
                 raise MigrationAppendError("no_tail_rule_order")
-            if any(previous.name.casefold() == rule.name.casefold() for previous in book.rules):
+            if len(names) != len(rules) or any(previous.name.casefold() in names for previous in book.rules):
                 # Correctable only if all evidence remains fresh and no
                 # publication or scratch creation has been attempted.
                 recheck()
@@ -326,11 +337,11 @@ class DraftRuleStore:
                     raise MigrationAppendError("drafts_changed")
                 with publish_guard():
                     raise MigrationAppendError("draft_name_conflict")
-            tail = replace(rule, order=order)
-            candidate = RuleBook(interval, (*book.rules, tail))
-            row = to_object(RuleBook(interval, (tail,)))["rules"][0]
+            tail = tuple(replace(rule, order=order + offset) for offset, rule in enumerate(rules))
+            candidate = RuleBook(interval, (*book.rules, *tail))
+            rows = to_object(RuleBook(interval, tail))["rules"]
             value = ((json.dumps(to_object(candidate), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-                     if current is None else _append_existing_bytes(current, row))
+                     if current is None else _append_existing_bytes(current, rows))
             if len(value) > MAX_BYTES:
                 raise MigrationAppendError("drafts_too_large")
             if parse_book(json.loads(value.decode("utf-8"), object_pairs_hook=_unique)) != candidate:

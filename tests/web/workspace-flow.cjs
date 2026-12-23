@@ -2705,8 +2705,48 @@ function geometry(scale) {
       assert.deepEqual(await backupPage.evaluate(()=>fixture.ruleDrafts.at(-1).restore_plan),localRestore);
       assert.deepEqual(await backupPage.evaluate(()=>fixture.settings.AutoSwitch),oldState);
       assert.deepEqual(await backupPage.evaluate(()=>fixture.writes),[]);
+      await backupPage.evaluate(() => {
+        const api=pywebview.api;
+        fixture.batchSaves=[];
+        const compatible=order=>({order,state:"can_review_as_new",enabled:false,path_count:0,issues:[],
+          target_state:"verified",target_id:fixture.plans[0].id,restore_state:"previous"});
+        api.preview_rule_draft_backup_import=async ()=>({status:"preview_ready",read_only:true,persisted:false,
+          scope:"complete",can_review_count:2,needs_review_count:1,load_review_id:"mock-selected-batch",
+          inventory_verified:true,local_drafts_verified:true,
+          batch:{orders:[1,5],limit:2,interval_seconds:4},
+          rows:[compatible(1),{...compatible(2),path_count:1,state:"needs_review",issues:["paths_unverified"]},compatible(5)]});
+        api.save_rule_draft_backup_batch=async (token,orders)=>{
+          fixture.batchSaves.push([token,orders]);
+          if(fixture.batchSaves.length===1) return {status:"cancelled",persisted:false};
+          if(fixture.batchSaves.length===2) throw Error("lost private path");
+          return {status:"saved",persisted:true,activation_available:false,count:2};
+        };
+      });
+      const batchSave = migration.getByRole("button",{name:"确认批量另存停用草稿",exact:true});
+      const firstBatch = migration.getByRole("checkbox",{name:"批量选择第 1 条",exact:true});
+      const lastBatch = migration.getByRole("checkbox",{name:"批量选择第 5 条",exact:true});
+      await draftName.fill("保留尚未另存的规则名称");
+      for (const status of [/已取消，没有批量另存/, /无法核对批量另存结果.*不要直接重试/, /已另存 2 条停用草稿/]) {
+        await pick.click();
+        assert.equal(await firstBatch.isChecked(),false);
+        assert.equal(await lastBatch.isChecked(),false);
+        assert.equal(await migration.getByRole("checkbox",{name:"批量选择第 2 条",exact:true}).count(),0);
+        assert.equal(await batchSave.isDisabled(),true);
+        await lastBatch.check();
+        assert.equal(await batchSave.isDisabled(),true);
+        await firstBatch.check();
+        await migration.getByText(/已选 2 条（备份顺序 1、5）；检查间隔 4 秒/).waitFor();
+        await batchSave.click();
+        await settings.locator("#settings-note").getByText(status).waitFor();
+        assert.equal(await batchSave.count(),0);
+        assert.equal(await draftName.inputValue(),"保留尚未另存的规则名称");
+      }
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.batchSaves),
+        Array.from({length:3},()=>["mock-selected-batch",[1,5]]));
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.settings.AutoSwitch),oldState);
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.writes),[]);
       await backupPage.close();
-      report.checks.push("independent rule backup, explicit local mapping and disabled copy with separate save without touching live rules");
+      report.checks.push("independent rule backup, explicit local mapping, stopped copy and explicitly selected batch without touching live rules");
     }
 
     for (const scale of [1,1.25,1.5,2]) {

@@ -1037,6 +1037,12 @@ class PlanApi:
         return self._rule_backup.save_import(save_id, name, draft, read_inventory=power_plans.list_plans,
                                             inventory_allowed=lambda: self._unknown_state is False)
 
+    def save_rule_draft_backup_batch(self, review_id, orders):
+        """Confirm and atomically append the selected exact stopped backup rows."""
+        return self._rule_backup.save_import_batch(
+            review_id, orders, native_confirm=self._native_rule_session_confirmation,
+            read_inventory=power_plans.list_plans, inventory_allowed=lambda: self._unknown_state is False)
+
     def move_auto_rule_draft(self, rule_id, direction, expected_revision):
         """Persist one adjacent priority change only for the displayed snapshot."""
         from core.rule_book import DraftRuleStore, draft_book_view, move_draft
