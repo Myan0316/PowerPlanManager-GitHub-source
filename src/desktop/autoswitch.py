@@ -567,6 +567,7 @@ class AutoSwitcher:
                 break
 
     def stop(self, timeout=20.0):
+        """Signal stop and return True only when no worker remains."""
         with self._write_lock:
             self._stop.set()
         with self._lock:
@@ -578,6 +579,7 @@ class AutoSwitcher:
             # start() cannot clear the stop event and launch a second worker.
             if self._thread is thread and (thread is None or not thread.is_alive()):
                 self._thread = None
+            return self._thread is None
 
 
 __all__ = ["AutoSwitcher", "AutoSwitchDenied", "AutoSwitchUnconfirmed",

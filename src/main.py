@@ -49,14 +49,24 @@ def main(argv=None):
     # these milestones separately from the WebView navigation timeline.
     timings = {"preflight": round((perf_counter() - started) * 1000, 1)}
     try:
+        lease_flag = "--session-writer-lease"
+        leased = lease_flag in arguments
+        launch_arguments = [argument for argument in arguments if argument != lease_flag]
+        if leased and (arguments.count(lease_flag) != 1 or launch_arguments not in ([], ["--login"])):
+            raise ValueError("写入租约测试模式只能单独使用或与 --login 一同使用。")
         from desktop.instance import Instance
-        with Instance(login=arguments == ["--login"]) as instance:
+        with Instance(login=launch_arguments == ["--login"]) as instance:
+            if leased and not instance.primary:
+                raise RuntimeError("此配置已有运行实例，无法接管它的写入租约。请先退出该实例再重试。")
             if instance.primary:
                 from desktop.startup import webview2_version
                 webview2_version()
                 timings["runtime"] = round((perf_counter() - started) * 1000, 1)
                 from desktop.window import run
-                run(instance=instance, started=started, timings=timings)
+                # The opt-in must not silently change ordinary launches, login
+                # registrations, helper invocations, or the read-only smoke window.
+                options = {"require_writer_lease": True} if leased else {}
+                run(instance=instance, started=started, timings=timings, **options)
         return 0
     except Exception as error:
         from desktop.startup import show_startup_error

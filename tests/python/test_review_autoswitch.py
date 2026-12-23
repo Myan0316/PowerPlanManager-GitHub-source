@@ -372,7 +372,7 @@ class StopOrderingTests(unittest.TestCase):
         worker.start()
         try:
             self.assertTrue(entered.wait(3))
-            switch.stop(timeout=0)
+            self.assertFalse(switch.stop(timeout=0))
             self.assertIs(worker, switch._thread)
             switch.start()
             self.assertIs(worker, switch._thread)
@@ -382,7 +382,7 @@ class StopOrderingTests(unittest.TestCase):
             worker.join(3)
         self.assertFalse(worker.is_alive())
         write.assert_not_called()
-        switch.stop()
+        self.assertTrue(switch.stop())
         self.assertIsNone(switch._thread)
 
 

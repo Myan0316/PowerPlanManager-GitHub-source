@@ -112,7 +112,7 @@ class PlanApi:
     def _configure(self):
         config = self._settings["AutoSwitch"]
         self._switcher.configure(config)
-        if config["Enabled"] and self._ready and self._allow_background:
+        if config["Enabled"] and self._ready and self._allow_background and not self._closing:
             self._switcher.resume()
             self._switcher.start()
         elif not config["Enabled"]:
@@ -123,11 +123,12 @@ class PlanApi:
         # also serialises shutdown with an already-running operation.
         with self._lock:
             self._closing = True
-        self._switcher.stop()
+        drained = self._switcher.stop()
         self._end_grant()
         with self._monitor_lock:
             self._monitor_paused = True
             self._close_monitor()
+        return drained
 
     def _close_monitor(self):
         if self._monitor is not None:
