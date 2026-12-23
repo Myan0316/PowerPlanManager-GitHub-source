@@ -210,7 +210,7 @@ function differences(left, right) {
     const dcUnknown = a?.DcValue === null || b?.DcValue === null;
     const acDiff = only || !acUnknown && a.AcValue !== b.AcValue;
     const dcDiff = only || !dcUnknown && a.DcValue !== b.DcValue;
-    return {setting, a, b, ac: acDiff || acUnknown, dc: dcDiff || dcUnknown,
+    return {setting, a, b, only, ac: acDiff || acUnknown, dc: dcDiff || dcUnknown,
       diff: acDiff || dcDiff, unknown: acUnknown || dcUnknown};
   });
 }
