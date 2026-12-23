@@ -1,11 +1,12 @@
 """Versioned rule drafts. Loading/migrating this document never enables automation."""
 
 from dataclasses import dataclass, replace
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import stat
 import unicodedata
 from uuid import uuid4
 
@@ -152,22 +153,106 @@ def _read(path):
     return value, parsed
 
 
+def _claim_lock(lock):
+    try:
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        raise ValueError("规则草稿正在保存，请刷新后重试。") from error
+
+
 @contextmanager
 def _writer_lock(path):
     # Cooperating app instances use one stable lock file. The OS releases
     # the lock if its owner exits; do not unlink and recreate the lock file.
     with path.open("a+b") as lock:
-        try:
-            lock.seek(0)
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as error:
-            raise ValueError("规则草稿正在保存，请刷新后重试。") from error
+        _claim_lock(lock)
         yield
+
+
+class MigrationAppendError(ValueError):
+    """A known rejection before publication of an independent imported rule."""
+
+
+class DraftScratchCleanupUnconfirmed(OSError):
+    """Scratch ownership or cleanup could not be confirmed."""
+
+
+def _write_reviewed_value(path, value, expected, *, publish_guard=nullcontext, recheck=None, stale_error=None):
+    tmp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    parent_id = path.parent.stat(follow_symlinks=False)
+    if (not stat.S_ISDIR(parent_id.st_mode) or parent_id.st_ino == 0
+            or getattr(parent_id, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise OSError("无法核对草稿文件夹。")
+    owned = None
+    # Leave a competing entry untouched if exclusive creation fails.
+    stream = tmp.open("xb")
+    replaced = False
+
+    def same_scratch():
+        parent = path.parent.stat(follow_symlinks=False)
+        found = tmp.stat(follow_symlinks=False)
+        return (owned is not None and owned.st_ino != 0
+                and stat.S_ISDIR(parent.st_mode) and stat.S_ISREG(found.st_mode)
+                and not any(getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                            for entry in (parent, found))
+                and os.path.samestat(parent_id, parent) and os.path.samestat(owned, found))
+
+    try:
+        with stream:
+            owned = os.fstat(stream.fileno())
+            stream.write(value)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if recheck is not None:
+            recheck()
+        if _read(path)[0] != expected:
+            raise (stale_error or ValueError("规则草稿已被修改，请重新读取后再保存。"))
+        with publish_guard():
+            if not same_scratch():
+                raise DraftScratchCleanupUnconfirmed("草稿暂存状态无法核对。")
+            if expected is None:
+                # Never replace a newly created file outside the cooperative lock.
+                os.link(tmp, path)
+            else:
+                os.replace(tmp, path)
+                # The replace consumed our scratch name; never remove a new
+                # file created at the same name after that publication.
+                replaced = True
+    finally:
+        if not replaced:
+            try:
+                if not same_scratch():
+                    raise OSError("scratch no longer verifies")
+                tmp.unlink()
+            except OSError as error:
+                raise DraftScratchCleanupUnconfirmed("草稿暂存清理状态无法核对。") from error
+
+
+def _append_existing_bytes(raw, record):
+    """Insert at the root rules array end, retaining every original byte."""
+    text = raw.decode("utf-8")
+    decoder = json.JSONDecoder(object_pairs_hook=_unique)
+
+    def skip(index):
+        while index < len(text) and text[index] in " \t\r\n":
+            index += 1
+        return index
+
+    cursor = skip(0) + 1  # The caller already parsed and validated this book.
+    for _ in _BOOK_FIELDS:
+        key, cursor = decoder.raw_decode(text, skip(cursor))
+        value, end = decoder.raw_decode(text, skip(skip(cursor) + 1))
+        if key == "rules":
+            addition = ("," if value else "") + "\n" + json.dumps(record, ensure_ascii=False)
+            return (text[:end - 1] + addition + text[end - 1:]).encode("utf-8")
+        cursor = skip(end) + 1
+    raise MigrationAppendError("drafts_unverified")
 
 
 class DraftRuleStore:
@@ -178,6 +263,27 @@ class DraftRuleStore:
 
     def read(self):
         return _read(self.path)
+
+    @contextmanager
+    def review_guard(self):
+        """Exclude cooperating saves when a lock exists, without creating one."""
+        path = self.path.with_name(f".{self.path.name}.lock")
+        try:
+            handle = path.open("r+b")
+        except FileNotFoundError:
+            yield
+            # A first cooperating writer could have created the lock during
+            # this read. Do not claim a stable revision in that case.
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise MigrationAppendError("drafts_changed")
+        else:
+            with handle:
+                _claim_lock(handle)
+                yield
 
     def save(self, book, *, expected):
         book = parse_book(to_object(book))
@@ -193,20 +299,42 @@ class DraftRuleStore:
                 raise ValueError("规则草稿已被修改，请重新读取后再保存。")
             if current == value:
                 return current, book
-            tmp = self.path.with_name(f".{self.path.name}.{uuid4().hex}.tmp")
-            try:
-                with tmp.open("xb") as stream:
-                    stream.write(value)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                if _read(self.path)[0] != expected:
-                    raise ValueError("规则草稿已被修改，请重新读取后再保存。")
-                if expected is None:
-                    # Never overwrite the file if another writer creates it
-                    # between our absent-file check and the final publish.
-                    os.link(tmp, self.path)
-                else:
-                    os.replace(tmp, self.path)
-            finally:
-                tmp.unlink(missing_ok=True)
+            _write_reviewed_value(self.path, value, expected)
             return value, book
+
+    def append_migration(self, rule, interval, *, expected, original_id, recheck, publish_guard):
+        """Append one new disabled row; never compact or reserialize old rows."""
+        if type(rule) is not Rule or rule.enabled or any(match.path is not None for match in rule.matches):
+            raise MigrationAppendError("backup_rule_not_loadable")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with _writer_lock(self.path.with_name(f".{self.path.name}.lock")):
+            current, book = _read(self.path)
+            if current != expected:
+                raise MigrationAppendError("drafts_changed")
+            if current is not None and book.interval_seconds != interval:
+                raise MigrationAppendError("interval_conflict")
+            if any(previous.id in (rule.id, original_id) for previous in book.rules):
+                raise MigrationAppendError("draft_id_conflict")
+            order = max((previous.order for previous in book.rules), default=0) + 1
+            if order > MAX_RULES:
+                raise MigrationAppendError("no_tail_rule_order")
+            if any(previous.name.casefold() == rule.name.casefold() for previous in book.rules):
+                # Correctable only if all evidence remains fresh and no
+                # publication or scratch creation has been attempted.
+                recheck()
+                if _read(self.path)[0] != expected:
+                    raise MigrationAppendError("drafts_changed")
+                with publish_guard():
+                    raise MigrationAppendError("draft_name_conflict")
+            tail = replace(rule, order=order)
+            candidate = RuleBook(interval, (*book.rules, tail))
+            row = to_object(RuleBook(interval, (tail,)))["rules"][0]
+            value = ((json.dumps(to_object(candidate), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                     if current is None else _append_existing_bytes(current, row))
+            if len(value) > MAX_BYTES:
+                raise MigrationAppendError("drafts_too_large")
+            if parse_book(json.loads(value.decode("utf-8"), object_pairs_hook=_unique)) != candidate:
+                raise MigrationAppendError("drafts_unverified")
+            _write_reviewed_value(self.path, value, expected, publish_guard=publish_guard, recheck=recheck,
+                                  stale_error=MigrationAppendError("drafts_changed"))
+            return value, candidate

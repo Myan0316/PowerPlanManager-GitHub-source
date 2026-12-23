@@ -87,7 +87,9 @@ class DesktopBackupImportTests(unittest.TestCase):
         self.tmp = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": str(self.tmp / "profile")}))
         self.file = self.tmp / "user.selected.backup.json"
-        self.payload = prepare_backup(book(), "complete").payload
+        allowed = json.loads(prepare_backup(book(), "complete").payload)
+        allowed["drafts"]["rules"][0]["name"] = "游戏草稿"
+        self.payload = json.dumps(allowed, ensure_ascii=False).encode("utf-8")
         self.file.write_bytes(self.payload)
         self.picker = Mock(return_value=[str(self.file)])
         self.confirm = Mock()
@@ -198,3 +200,288 @@ class DesktopBackupImportTests(unittest.TestCase):
         self.assertFalse(second["local_drafts_verified"])
         self.assertIn("local_drafts_unverified", second["rows"][0]["issues"])
         self.assertEqual(self.draft.read_bytes(), raw + b"\n")
+
+    def offer(self):
+        result = self.api.preview_rule_draft_backup_import()
+        self.assertEqual(result["status"], "preview_ready", result)
+        self.assertEqual([row["order"] for row in result["rows"] if row.get("editor_load_available")], [1])
+        self.assertNotIn("游戏草稿", repr(result))
+        self.assertNotIn("game.exe", repr(result))
+        return result["load_review_id"]
+
+    def test_explicit_selection_releases_only_one_exact_disabled_editor_payload(self):
+        token = self.offer()
+        loaded = self.api.load_rule_draft_from_backup(token, 1)
+        self.assertRegex(loaded.pop("save_id"), r"^[0-9a-f]{32}$")
+        self.assertEqual(loaded, {"status": "draft_ready", "read_only": True, "persisted": False,
+                         "activation_available": False, "draft_name": "游戏草稿", "draft": {
+                         "Enabled": False, "Processes": ["game.exe"], "TargetPlan": B, "Restore": "previous",
+                         "RestorePlan": None, "CooldownSeconds": 8, "IntervalSeconds": 4}})
+        self.assertEqual(self.inventory.call_count, 4)
+        self.assertFalse(self.draft.exists())
+        self.assertEqual(self.file.read_bytes(), self.payload)
+        self.assertEqual(self.api.load_rule_draft_from_backup(token, 1)["reason"], "review_stale")
+        self.assertEqual(self.inventory.call_count, 4)
+
+    def test_full_path_or_wrong_row_can_never_use_a_good_ticket(self):
+        token = self.offer()
+        self.assertEqual(self.api.load_rule_draft_from_backup(token, 2)["reason"], "backup_rule_not_loadable")
+        self.assertEqual(self.api.load_rule_draft_from_backup(token, 1)["reason"], "review_stale")
+        self.assertEqual(self.inventory.call_count, 2)
+        self.assertFalse(self.draft.exists())
+
+    def test_any_import_evidence_change_blocks_load_without_overwriting(self):
+        clock = [0]
+        self.api._rule_backup._clock = lambda: clock[0]
+
+        def hide_and_open():
+            self.api._display_changed(False)
+            self.api._display_changed(True)
+
+        for reason, change in (("backup_changed", lambda: self.file.write_bytes(self.payload + b" ")),
+                               ("inventory_changed", lambda: self.inventory.configure_mock(return_value=[
+                                   {**row,"active": not row["active"]} for row in self.plans])),
+                               ("drafts_changed", lambda: DraftRuleStore(self.draft).save(book(), expected=None)),
+                               ("visible_local_window_required", hide_and_open),
+                               ("review_expired", lambda: clock.__setitem__(0, 120))):
+            with self.subTest(reason=reason):
+                self.file.write_bytes(self.payload)
+                self.inventory.return_value = self.plans
+                self.draft.unlink(missing_ok=True)
+                clock[0] = 0
+                token = self.offer()
+                change()
+                before = self.draft.read_bytes() if self.draft.exists() else None
+                result = self.api.load_rule_draft_from_backup(token, 1)
+                self.assertEqual((result["status"], result["reason"]), ("blocked", reason))
+                self.assertNotIn("draft", result)
+                self.assertFalse(result["persisted"])
+                self.assertEqual(self.draft.read_bytes() if self.draft.exists() else None, before)
+                self.assertEqual(self.api.load_rule_draft_from_backup(token, 1)["reason"], "review_stale")
+
+    def test_initial_id_conflict_private_title_and_unrepresentable_hidden_fallback_are_read_only(self):
+        for condition in ("id", "title", "fallback"):
+            with self.subTest(condition=condition):
+                self.draft.unlink(missing_ok=True)
+                source = json.loads(self.payload)
+                if condition == "id":
+                    DraftRuleStore(self.draft).save(book(), expected=None)
+                elif condition == "title":
+                    source["drafts"]["rules"][0]["name"] = r"C:\Private\old name"
+                else:
+                    source["drafts"]["rules"][0]["restore_plan"] = C
+                self.file.write_bytes(json.dumps(source).encode())
+                view = self.api.preview_rule_draft_backup_import()
+                self.assertEqual(view["can_review_count"], 0)
+                self.assertNotIn("load_review_id", view)
+                self.assertIn("local_id_conflict" if condition == "id" else "editor_cannot_preserve",
+                              view["rows"][0]["issues"])
+
+    def test_cooperating_writer_after_last_backup_read_cannot_yield_a_load_receipt(self):
+        token = self.offer()
+        original = self.importer._read_selected
+
+        def change_after_read(path):
+            evidence = original(path)
+            # A distinct store instance uses the same file lock protocol;
+            # it is not a writer protected only by the PlanApi instance.
+            DraftRuleStore(self.draft).save(book(), expected=None)
+            return evidence
+
+        with patch.object(self.importer, "_read_selected", side_effect=change_after_read):
+            result = self.api.load_rule_draft_from_backup(token, 1)
+        self.assertEqual(result["reason"], "drafts_changed")
+        self.assertNotIn("draft", result)
+        self.assertNotIn("save_id", result)
+        self.assertEqual(DraftRuleStore(self.draft).read()[1], book())
+
+    def _existing_at(self, order):
+        row = {"id": "CAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA", "name": "旧草稿原样保留", "enabled": False,
+               "order": order, "matches": [{"kind": "name", "value": "Old.EXE"}], "target": B,
+               "restore": "previous", "restore_plan": None, "cooldown": 7}
+        raw = (json.dumps({"rules": [row], "version": 1, "interval_seconds": 4},
+                          ensure_ascii=False, indent=4) + "\n").encode()
+        self.draft.parent.mkdir(parents=True, exist_ok=True)
+        self.draft.write_bytes(raw)
+        return raw
+
+    def _save_loaded(self, loaded):
+        return self.api.save_loaded_rule_draft_from_backup(loaded["save_id"], loaded["draft_name"], loaded["draft"])
+
+    def test_explicit_migration_append_uses_only_queue_tail_and_preserves_existing_bytes(self):
+        old_raw = self._existing_at(31)
+        loaded = self.api.load_rule_draft_from_backup(self.offer(), 1)
+        self.assertEqual(loaded["status"], "draft_ready")
+        self.assertEqual(self.draft.read_bytes(), old_raw)
+        saved = self._save_loaded(loaded)
+        self.assertEqual((saved["status"], saved["persisted"], saved["activation_available"]), ("saved", True, False))
+        after = self.draft.read_bytes()
+        array_end = old_raw.rfind(b"]")
+        self.assertTrue(after.startswith(old_raw[:array_end]))
+        self.assertTrue(after.endswith(old_raw[array_end:]))
+        before_row, = json.loads(old_raw)["rules"]
+        old_again, new = json.loads(after)["rules"]
+        self.assertEqual(old_again, before_row)
+        self.assertEqual((new["order"], new["enabled"], new["matches"], new["target"]),
+                         (32, False, [{"kind": "name", "value": "game.exe"}], B))
+        self.assertNotEqual(new["id"].casefold(), before_row["id"].casefold())
+        self.assertEqual(self._save_loaded(loaded)["reason"], "review_stale")
+
+    def test_order_32_does_not_compact_or_publish_during_explicit_migration_save(self):
+        original = self._existing_at(32)
+        loaded = self.api.load_rule_draft_from_backup(self.offer(), 1)
+        with patch.object(os, "replace", wraps=os.replace) as replace_file:
+            result = self._save_loaded(loaded)
+        self.assertEqual((result["status"], result["reason"], result["persisted"]), ("blocked", "no_tail_rule_order", False))
+        replace_file.assert_not_called()
+        self.assertEqual(self.draft.read_bytes(), original)
+
+    def test_name_conflict_can_be_corrected_manually_once_in_same_editor(self):
+        original = self._existing_at(31)
+        loaded = self.api.load_rule_draft_from_backup(self.offer(), 1)
+        conflicting = {**loaded, "draft_name": "旧草稿原样保留"}
+        with patch.object(os, "replace", wraps=os.replace) as replace_file:
+            rejected = self._save_loaded(conflicting)
+            self.assertEqual((rejected["reason"], rejected["persisted"]), ("draft_name_conflict", False))
+            retry = rejected["retry_save_id"]
+            self.assertNotEqual(retry, loaded["save_id"])
+            self.assertEqual(self._save_loaded(loaded)["reason"], "review_stale")
+            replace_file.assert_not_called()
+            self.assertEqual(self.draft.read_bytes(), original)
+            self.assertEqual(self._save_loaded({**loaded, "save_id": retry})["status"], "saved")
+            self.assertEqual(self._save_loaded({**loaded, "save_id": retry})["reason"], "review_stale")
+            replace_file.assert_called_once()
+        old, added = json.loads(self.draft.read_bytes())["rules"]
+        self.assertEqual(old, json.loads(original)["rules"][0])
+        self.assertEqual((added["name"], added["order"], added["enabled"]), (loaded["draft_name"], 32, False))
+
+    def test_correctable_conflict_cannot_renew_or_extend_the_save_window(self):
+        clock = [0]
+        self.api._rule_backup._clock = lambda: clock[0]
+        original = self._existing_at(31)
+        for expiry in (False, True):
+            with self.subTest(expiry=expiry):
+                clock[0] = 0
+                loaded = self.api.load_rule_draft_from_backup(self.offer(), 1)
+                conflict = {**loaded, "draft_name": "旧草稿原样保留"}
+                clock[0] = 119
+                first = self._save_loaded(conflict)
+                clock[0] = 120 if expiry else 119
+                second = self._save_loaded({**conflict, "save_id": first["retry_save_id"]})
+                self.assertEqual(second["reason"], "review_expired" if expiry else "draft_name_conflict")
+                self.assertNotIn("retry_save_id", second)
+                self.assertEqual(self.draft.read_bytes(), original)
+
+    def test_evidence_change_during_final_conflict_check_never_issues_retry(self):
+        clock = [0]
+        self.api._rule_backup._clock = lambda: clock[0]
+        original_read = self.importer._read_selected
+        for reason in ("visible_local_window_required", "review_expired", "drafts_changed", "backup_changed"):
+            with self.subTest(reason=reason):
+                self.file.write_bytes(self.payload)
+                original = self._existing_at(31)
+                clock[0] = 0
+                loaded = self.api.load_rule_draft_from_backup(self.offer(), 1)
+                count = 0
+
+                def change(path):
+                    nonlocal count
+                    count += 1
+                    if count == 2:
+                        if reason == "visible_local_window_required":
+                            self.api._display_changed(False)
+                            self.api._display_changed(True)
+                        elif reason == "review_expired":
+                            clock[0] = 120
+                        elif reason == "drafts_changed":
+                            self.draft.write_bytes(original + b"\n")
+                        else:
+                            self.file.write_bytes(self.payload + b" ")
+                    return original_read(path)
+
+                with patch.object(self.importer, "_read_selected", side_effect=change), patch.object(os, "replace") as replace_file:
+                    reply = self._save_loaded({**loaded, "draft_name": "旧草稿原样保留"})
+                self.assertEqual(reply["reason"], reason)
+                self.assertNotIn("retry_save_id", reply)
+                self.assertEqual(self._save_loaded(loaded)["reason"], "review_stale")
+                replace_file.assert_not_called()
+                self.assertEqual(self.draft.read_bytes(), original + (b"\n" if reason == "drafts_changed" else b""))
+
+    def test_exclusive_scratch_name_collision_keeps_both_original_files_intact(self):
+        original = self._existing_at(31)
+        loaded = self.api.load_rule_draft_from_backup(self.offer(), 1)
+        scratch = self.draft.with_name(f".{self.draft.name}.reserved.tmp")
+        scratch.write_bytes(b"other application's exact bytes\x00\xff")
+        with patch("core.rule_book.uuid4", return_value=SimpleNamespace(hex="reserved")), patch.object(os, "replace") as replace_file:
+            result = self._save_loaded(loaded)
+        self.assertEqual(result["reason"], "draft_save_unconfirmed")
+        self.assertNotIn("retry_save_id", result)
+        self.assertEqual(self._save_loaded(loaded)["reason"], "review_stale")
+        replace_file.assert_not_called()
+        self.assertEqual(self.draft.read_bytes(), original)
+        self.assertEqual(scratch.read_bytes(), b"other application's exact bytes\x00\xff")
+
+    def test_changed_scratch_identity_is_neither_published_nor_deleted(self):
+        original = self._existing_at(31)
+        loaded = self.api.load_rule_draft_from_backup(self.offer(), 1)
+        original_read = self.importer._read_selected
+        scratch = self.draft.with_name(f".{self.draft.name}.reserved.tmp")
+        renamed = scratch.with_suffix(".moved")
+
+        def change(path):
+            if scratch.exists():
+                scratch.rename(renamed)
+                scratch.write_bytes(b"replacement scratch stays untouched\x00")
+            return original_read(path)
+
+        with (patch("core.rule_book.uuid4", return_value=SimpleNamespace(hex="reserved")),
+              patch.object(self.importer, "_read_selected", side_effect=change), patch.object(os, "replace") as replace_file):
+            result = self._save_loaded(loaded)
+        self.assertEqual(result["reason"], "draft_scratch_cleanup_unconfirmed")
+        self.assertNotIn("retry_save_id", result)
+        self.assertEqual(self._save_loaded(loaded)["reason"], "review_stale")
+        replace_file.assert_not_called()
+        self.assertEqual(self.draft.read_bytes(), original)
+        self.assertEqual(scratch.read_bytes(), b"replacement scratch stays untouched\x00")
+        self.assertTrue(renamed.is_file())
+
+    def test_ambiguous_os_result_never_claims_no_save_or_allows_another(self):
+        original = self._existing_at(31)
+        loaded = self.api.load_rule_draft_from_backup(self.offer(), 1)
+        real_replace = os.replace
+
+        def uncertain(source, destination):
+            real_replace(source, destination)
+            raise OSError("test: publication outcome not acknowledged")
+
+        with patch.object(os, "replace", side_effect=uncertain) as write:
+            result = self._save_loaded(loaded)
+            self.assertEqual(self._save_loaded(loaded)["reason"], "review_stale")
+        write.assert_called_once()
+        self.assertEqual(result["reason"], "draft_scratch_cleanup_unconfirmed")
+        self.assertIsNone(result["persisted"])
+        self.assertNotIn("retry_save_id", result)
+        old, added = json.loads(self.draft.read_bytes())["rules"]
+        self.assertEqual(old, json.loads(original)["rules"][0])
+        self.assertEqual((added["name"], added["enabled"]), (loaded["draft_name"], False))
+
+    def test_late_external_draft_or_plan_change_does_not_publish_during_explicit_save(self):
+        original_fsync = os.fsync
+        for reason in ("drafts_changed", "inventory_changed"):
+            with self.subTest(reason=reason):
+                old_raw = self._existing_at(31)
+                self.inventory.return_value = self.plans
+                loaded = self.api.load_rule_draft_from_backup(self.offer(), 1)
+
+                def change(descriptor):
+                    original_fsync(descriptor)
+                    if reason == "drafts_changed":
+                        self.draft.write_bytes(old_raw + b"\n")
+                    else:
+                        self.inventory.return_value = self.plans[:1]
+
+                with patch.object(os, "fsync", side_effect=change), patch.object(os, "replace", wraps=os.replace) as replace_file:
+                    result = self._save_loaded(loaded)
+                replace_file.assert_not_called()
+                self.assertEqual(result["reason"], reason)
+                self.assertEqual(self.draft.read_bytes(), old_raw + (b"\n" if reason == "drafts_changed" else b""))

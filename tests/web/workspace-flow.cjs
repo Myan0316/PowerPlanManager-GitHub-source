@@ -2255,6 +2255,10 @@ function geometry(scale) {
         fixture.backupOutcome="cancelled";
         fixture.backupImports=[];
         fixture.backupImportOutcome="cancelled";
+        fixture.backupLoads=[];
+        fixture.backupDraftSaves=[];
+        fixture.settings.AutoSwitch.Processes=["local-only.exe"];
+        fixture.settings.AutoSwitch.TargetPlan=fixture.plans[0].id;
         const api=pywebview.api;
         api.preview_rule_draft_backup=async scope=>{
           fixture.backupCalls.push(scope);
@@ -2282,10 +2286,36 @@ function geometry(scale) {
             response.can_review_count=2;
             response.rows.push({order:3,state:"can_review_as_new",target_state:"verified",restore_state:"previous"});
           }
+          if(fixture.offerBackupLoad){
+            response.load_review_id="mock-backup-editor";
+            response.rows[0].editor_load_available=true;
+          }
           if(fixture.delayBackupImport) {
             await new Promise(resolve=>{fixture.releaseBackupImport=resolve;});
           }
           return response;
+        };
+        api.load_rule_draft_from_backup=async (...args)=>{
+          fixture.backupLoads.push(args);
+          if(fixture.delayBackupLoad) await new Promise(resolve=>{fixture.releaseBackupLoad=resolve;});
+          return {status:"draft_ready",read_only:true,persisted:false,activation_available:false,
+            draft_name:"备份中的规则",save_id:"0123456789abcdef0123456789abcdef",
+            draft:{Enabled:false,Processes:["game.exe"],TargetPlan:fixture.plans[1].id,Restore:"plan",
+              RestorePlan:fixture.plans[0].id,CooldownSeconds:11,IntervalSeconds:4}};
+        };
+        api.save_loaded_rule_draft_from_backup=async (saveId,name,draft)=>{
+          fixture.backupDraftSaves.push([saveId,name,structuredClone(draft)]);
+          if (fixture.rejectBackupSave) return {status:"blocked",reason:"no_tail_rule_order",persisted:false};
+          if (name==="这里已同名") {
+            if(fixture.delayBackupSave) await new Promise(resolve=>{fixture.releaseBackupSave=resolve;});
+            return {status:"blocked",reason:"draft_name_conflict",read_only:true,persisted:false,activation_available:false,
+              retry_save_id:"abcdef0123456789abcdef0123456789"};
+          }
+          fixture.ruleDrafts.push({id:"00000000-0000-4000-8000-000000000203",order:1,name,enabled:false,
+            target:draft.TargetPlan,restore:draft.Restore,restore_plan:draft.RestorePlan,cooldown:draft.CooldownSeconds,
+            matches:draft.Processes.map(value=>({kind:"name",value}))});
+          return {status:"saved",persisted:true,activation_available:false,
+            book:{interval_seconds:4,rules:structuredClone(fixture.ruleDrafts),revision:"mock-import-save"}};
         };
       });
       await begin();
@@ -2377,9 +2407,105 @@ function geometry(scale) {
       await pick.click();
       await migration.getByText(/备份的版本不受支持/).waitFor();
       assert.deepEqual(await backupPage.evaluate(()=>fixture.backupImports),Array.from({length:7},()=>[]));
+      await backupPage.evaluate(()=>{ fixture.backupImportOutcome="valid";fixture.offerBackupLoad=true; });
+      const load = migration.getByRole("button",{name:"载入第 1 条为停用草稿",exact:true});
+      const draftName = settings.getByLabel("独立草稿名称",{exact:true});
+      const enabled = settings.locator("#rule-enabled");
+      const liveSave = settings.locator("#rule-save");
+      const oldState=await backupPage.evaluate(()=>structuredClone(fixture.settings.AutoSwitch));
+      await pick.click();
+      await load.waitFor();
+      await draftName.fill("我临时填写的名称");
+      await load.click();
+      await settings.locator("#settings-note").getByText(/原内容未改变/).waitFor();
+      assert.equal(await draftName.inputValue(),"我临时填写的名称");
+      await draftName.fill("");
+      await enabled.check();
+      await load.click();
+      await settings.locator("#settings-note").getByText(/原内容未改变/).waitFor();
+      assert.equal(await enabled.isChecked(),true);
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.backupLoads),[]);
+      await enabled.uncheck();
+      const localOnly=settings.getByRole("checkbox",{name:"local-only.exe",exact:true});
+      await localOnly.check();
+      await load.click();
+      await settings.locator("#settings-note").getByText(/原内容未改变/).waitFor();
+      assert.equal(await localOnly.isChecked(),true,"a selected existing app is an untouched edit context");
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.backupLoads),[]);
+      await localOnly.uncheck();
+      await backupPage.evaluate(()=>{fixture.delayBackupLoad=true;});
+      await load.click();
+      await backupPage.waitForFunction(()=>typeof fixture.releaseBackupLoad==="function");
+      await changeVisibility("desktop");
+      await backupPage.evaluate(()=>{fixture.delayBackupLoad=false;fixture.releaseBackupLoad();});
+      await backupPage.waitForFunction(()=>el("settings").getAttribute("aria-busy")!=="true");
+      assert.equal(await draftName.inputValue(),"");
+      assert.equal(await settings.getByRole("button",{name:"放弃已载入草稿",exact:true}).count(),0);
+
+      await pick.click();
+      await load.click();
+      await settings.getByText(/只能另存为新草稿/).waitFor();
+      assert.equal(await draftName.inputValue(),"备份中的规则");
+      assert.equal(await enabled.isDisabled(),true);
+      assert.equal(await enabled.isChecked(),false);
+      assert.equal(await liveSave.isDisabled(),true);
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.ruleDrafts),[]);
+      await settings.getByRole("button",{name:"放弃已载入草稿",exact:true}).click();
+      assert.equal(await draftName.inputValue(),"");
+      assert.equal(await enabled.isEnabled(),true);
+      assert.equal(await settings.locator("#rule-target-plan").inputValue(),oldState.TargetPlan || "");
+
+      await pick.click();
+      await load.click();
+      await settings.getByText(/只能另存为新草稿/).waitFor();
+      await backupPage.evaluate(()=>{fixture.rejectBackupSave=true;});
+      await settings.getByRole("button",{name:"另存为独立草稿",exact:true}).click();
+      await settings.locator("#settings-note").getByText(/不能追加/).waitFor();
+      assert.equal(await draftName.inputValue(),"备份中的规则");
+      assert.equal(await liveSave.isDisabled(),true);
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.ruleDrafts),[]);
+      await settings.getByRole("button",{name:"放弃已载入草稿",exact:true}).click();
+      await pick.click();
+      await load.click();
+      await settings.getByText(/只能另存为新草稿/).waitFor();
+      const saveImport=settings.getByRole("button",{name:"另存为独立草稿",exact:true});
+      await backupPage.evaluate(()=>{fixture.rejectBackupSave=false;fixture.delayBackupSave=true;});
+      await draftName.fill("这里已同名");
+      await saveImport.click();
+      await backupPage.waitForFunction(()=>typeof fixture.releaseBackupSave==="function");
+      await changeVisibility("desktop");
+      await backupPage.evaluate(()=>{fixture.delayBackupSave=false;fixture.releaseBackupSave();});
+      await settings.locator("#settings-note").getByText(/窗口状态已变化，请先核对已存草稿/).waitFor();
+      assert.equal(await draftName.inputValue(),"这里已同名");
+      await draftName.fill("旧回执不应恢复权限");
+      await saveImport.click();
+      await settings.locator("#settings-note").getByText(/此次另存核对已结束/).waitFor();
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.ruleDrafts),[]);
+      await settings.getByRole("button",{name:"放弃已载入草稿",exact:true}).click();
+      await pick.click();
+      await load.click();
+      await settings.getByText(/只能另存为新草稿/).waitFor();
+      await draftName.fill("这里已同名");
+      await saveImport.click();
+      await settings.locator("#settings-note").getByText(/可再试一次/).waitFor();
+      assert.equal(await draftName.inputValue(),"这里已同名");
+      assert.equal(await liveSave.isDisabled(),true);
+      assert.deepEqual(await backupPage.evaluate(()=>[fixture.ruleDrafts.length,fixture.backupDraftSaves.length]),[0,3]);
+      await draftName.fill("改名后的备份草稿");
+      await saveImport.click();
+      await settings.getByRole("list",{name:"已保存的独立规则草稿"}).getByText(/改名后的备份草稿/).waitFor();
+      const stored=await backupPage.evaluate(()=>structuredClone(fixture.ruleDrafts));
+      assert.equal(stored.length,1);
+      assert.equal(stored[0].enabled,false);
+      assert.deepEqual(stored[0].matches,[{kind:"name",value:"game.exe"}]);
+      assert.equal(stored[0].cooldown,11);
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.settings.AutoSwitch),oldState);
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.backupLoads),Array.from({length:5},()=>["mock-backup-editor",1]));
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.backupDraftSaves.map(([token,,draft])=>[token,draft.Enabled])),
+        [...Array.from({length:3},()=>["0123456789abcdef0123456789abcdef",false]),["abcdef0123456789abcdef0123456789",false]]);
       assert.deepEqual(await backupPage.evaluate(()=>fixture.writes),[]);
       await backupPage.close();
-      report.checks.push("independent rule backup uses native save and read-only migration preview, keeps path details private, and never writes rules");
+      report.checks.push("independent rule backup previews privately, loads one disabled draft, and requires explicit independent save without touching live rules");
     }
 
     for (const scale of [1,1.25,1.5,2]) {

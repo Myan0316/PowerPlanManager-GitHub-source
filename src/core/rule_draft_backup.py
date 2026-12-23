@@ -3,7 +3,8 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 import json
 
-from core.rule_book import MAX_RULES, RuleBook, _unique, parse_book, to_object
+from core.app_settings import validate_autoswitch
+from core.rule_book import MAX_RULES, RuleBook, _unique, migrate_legacy, parse_book, to_object
 
 
 FORMAT = "PowerPlanManager.RuleDraftBackup"
@@ -145,3 +146,24 @@ def preview_migration(backup, local_book, verified_plan_ids):
             "needs_review_count": len(rows) - ready, "inventory_verified": verified_plan_ids is not None,
             "local_drafts_verified": known_local, "interval_conflict": interval_conflict,
             "capacity_conflict": capacity_conflict, "rows": rows}
+
+
+def single_editor_draft(backup, order, verified_plan_ids):
+    """Project only a semantically exact, disabled copy into the legacy editor."""
+    rule = next((rule for rule in backup.book.rules if rule.order == order), None)
+    if (rule is None or rule.enabled or not rule.matches or any(match.path is not None for match in rule.matches)
+            or any(char in rule.name for char in "\\/:") or verified_plan_ids is None
+            or rule.target not in verified_plan_ids
+            or (rule.restore_plan is not None and rule.restore_plan not in verified_plan_ids)):
+        return None
+    candidate = {"Enabled": False, "Processes": [match.name for match in rule.matches],
+                 "TargetPlan": rule.target, "Restore": rule.restore, "RestorePlan": rule.restore_plan,
+                 "CooldownSeconds": rule.cooldown, "IntervalSeconds": backup.book.interval_seconds}
+    try:
+        config = validate_autoswitch(candidate)
+        projected = migrate_legacy(config, rule.id).rules[0]
+    except (TypeError, ValueError):
+        return None
+    if config != candidate or projected != replace(rule, name=projected.name, order=projected.order):
+        return None
+    return {"draft_name": rule.name, "draft": config}

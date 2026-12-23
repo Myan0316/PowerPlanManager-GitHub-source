@@ -1,11 +1,15 @@
 """Read one explicitly picked backup; never open referenced paths or write data."""
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import stat
+from uuid import uuid4
 
+from core.app_settings import validate_autoswitch
 from core.rule_activation_review import _inventory
-from core.rule_book import DraftRuleStore
-from core.rule_draft_backup import InvalidBackup, MAX_BYTES, parse_backup, preview_migration
+from core.rule_book import (DraftRuleStore, DraftScratchCleanupUnconfirmed, MigrationAppendError, RuleBook,
+                            draft_book_view, migrate_legacy, parse_book, to_object)
+from core.rule_draft_backup import ImportedBackup, InvalidBackup, MAX_BYTES, parse_backup, preview_migration, single_editor_draft
 from desktop.rule_draft_backup import _local_disk
 
 
@@ -51,10 +55,43 @@ def _read_selected(path):
     return raw, before, (parent.st_dev, parent.st_ino)
 
 
-def preview_local_import(*, native_pick, visible_epoch, draft_source, read_inventory, inventory_allowed):
-    def blocked(reason):
-        return {"status": "blocked", "reason": reason, "read_only": True, "persisted": False,
-                "activation_available": False}
+@dataclass(frozen=True)
+class LoadOffer:
+    path: Path = field(repr=False)
+    evidence: tuple = field(repr=False)
+    local_path: Path = field(repr=False)
+    local_bytes: bytes | None = field(repr=False)
+    inventory: tuple = field(repr=False)
+    backup: ImportedBackup = field(repr=False)
+    orders: frozenset[int]
+    epoch: int
+
+
+def blocked(reason):
+    return {"status": "blocked", "reason": reason, "read_only": True, "persisted": False,
+            "activation_available": False}
+
+
+def _same_backup(offer):
+    try:
+        return _read_selected(offer.path) == offer.evidence
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _current_inventory(read_inventory, inventory_allowed):
+    if inventory_allowed() is not True:
+        return None
+    try:
+        first, last = _inventory(read_inventory()), _inventory(read_inventory())
+        if first == last and last[0] is not None and inventory_allowed() is True:
+            return tuple(sorted(last[0].items())), last[1]
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def preview_local_import(*, native_pick, visible_epoch, draft_source, read_inventory, inventory_allowed, retain):
 
     epoch = visible_epoch()
     if epoch is None:
@@ -82,14 +119,7 @@ def preview_local_import(*, native_pick, visible_epoch, draft_source, read_inven
         local_bytes, local = store.read()
     except (OSError, RuntimeError, ValueError):
         store, local = None, None
-    plan_ids = None
-    if inventory_allowed() is True:
-        try:
-            first, last = _inventory(read_inventory()), _inventory(read_inventory())
-            if first == last and last[0] is not None and inventory_allowed() is True:
-                plan_ids = frozenset(last[0])
-        except (OSError, RuntimeError, ValueError):
-            pass
+    inventory = _current_inventory(read_inventory, inventory_allowed)
     if store is not None:
         try:
             if draft_source() != store.path or store.read()[0] != local_bytes:
@@ -104,5 +134,109 @@ def preview_local_import(*, native_pick, visible_epoch, draft_source, read_inven
     if visible_epoch() != epoch:
         return blocked("visible_local_window_required")
     if inventory_allowed() is not True:
-        plan_ids = None
-    return preview_migration(backup, local, plan_ids)
+        inventory = None
+    plan_ids = frozenset(guid for guid, _ in inventory[0]) if inventory is not None else None
+    view = preview_migration(backup, local, plan_ids)
+    allowed = set()
+    for row in view["rows"]:
+        if row["state"] == "can_review_as_new":
+            if single_editor_draft(backup, row["order"], plan_ids) is not None:
+                allowed.add(row["order"])
+                row["editor_load_available"] = True
+            else:
+                row["state"] = "needs_review"
+                row["issues"].append("editor_cannot_preserve")
+                view["can_review_count"] -= 1
+                view["needs_review_count"] += 1
+    if allowed:
+        view["load_review_id"] = retain(LoadOffer(path, evidence, store.path, local_bytes, inventory, backup,
+                                                  frozenset(allowed), epoch))
+    return view
+
+
+def load_editor_draft(offer, order, *, visible_epoch, draft_source, read_inventory, inventory_allowed, fresh_time):
+    if type(order) is not int or order not in offer.orders:
+        return blocked("backup_rule_not_loadable")
+    if visible_epoch() != offer.epoch:
+        return blocked("visible_local_window_required")
+    if not fresh_time():
+        return blocked("review_expired")
+    inventory = _current_inventory(read_inventory, inventory_allowed)
+    if inventory != offer.inventory:
+        return blocked("inventory_unverified" if inventory is None else "inventory_changed")
+    if not _same_backup(offer):
+        return blocked("backup_changed")
+    store = DraftRuleStore(offer.local_path)
+    try:
+        with store.review_guard():
+            if draft_source() != store.path or store.read()[0] != offer.local_bytes:
+                return blocked("drafts_changed")
+            if visible_epoch() != offer.epoch:
+                return blocked("visible_local_window_required")
+            if inventory_allowed() is not True:
+                return blocked("inventory_unverified")
+            if not fresh_time():
+                return blocked("review_expired")
+            payload = single_editor_draft(offer.backup, order, frozenset(guid for guid, _ in inventory[0]))
+            if payload is None:
+                return blocked("backup_rule_not_loadable")
+            return {"status": "draft_ready", "read_only": True, "persisted": False,
+                    "activation_available": False, **payload}
+    except MigrationAppendError as error:
+        return blocked(error.args[0])
+    except (OSError, RuntimeError, ValueError):
+        return blocked("drafts_unverified")
+
+
+def append_editor_draft(offer, order, name, draft, *, visible_epoch, draft_source, read_inventory,
+                        inventory_allowed, fresh_time, publish_guard):
+    if visible_epoch() != offer.epoch:
+        return blocked("visible_local_window_required")
+    if not fresh_time():
+        return blocked("review_expired")
+    if type(name) is not str or not name.strip() or type(draft) is not dict or draft.get("Enabled") is not False:
+        return blocked("backup_rule_not_loadable")
+    try:
+        candidate = validate_autoswitch(draft)
+        if not candidate["Processes"] or not candidate["TargetPlan"]:
+            return blocked("backup_rule_not_loadable")
+        if candidate["Restore"] == "plan" and not candidate["RestorePlan"]:
+            return blocked("backup_rule_not_loadable")
+        new_rule = replace(migrate_legacy(candidate, str(uuid4())).rules[0], name=name.strip())
+        # Validate the user-edited title before the append operation.
+        parse_book(to_object(RuleBook(candidate["IntervalSeconds"], (new_rule,))))
+    except (TypeError, ValueError):
+        return blocked("backup_rule_not_loadable")
+    inventory = _current_inventory(read_inventory, inventory_allowed)
+    if inventory is None:
+        return blocked("inventory_unverified")
+    if inventory != offer.inventory:
+        return blocked("inventory_changed")
+    ids = dict(inventory[0])
+    if new_rule.target not in ids or new_rule.restore_plan is not None and new_rule.restore_plan not in ids:
+        return blocked("inventory_changed")
+
+    def recheck():
+        current = _current_inventory(read_inventory, inventory_allowed)
+        if current != inventory:
+            raise MigrationAppendError("inventory_unverified" if current is None else "inventory_changed")
+        if not _same_backup(offer):
+            raise MigrationAppendError("backup_changed")
+
+    try:
+        if not _same_backup(offer):
+            return blocked("backup_changed")
+        if draft_source() != offer.local_path:
+            return blocked("drafts_changed")
+        store = DraftRuleStore(offer.local_path)
+        original_id = next(rule.id for rule in offer.backup.book.rules if rule.order == order)
+        value, saved = store.append_migration(new_rule, candidate["IntervalSeconds"], expected=offer.local_bytes,
+                                              original_id=original_id, recheck=recheck, publish_guard=publish_guard)
+    except MigrationAppendError as error:
+        return blocked(error.args[0])
+    except DraftScratchCleanupUnconfirmed:
+        return {**blocked("draft_scratch_cleanup_unconfirmed"), "read_only": False, "persisted": None}
+    except (OSError, RuntimeError, ValueError):
+        return {**blocked("draft_save_unconfirmed"), "read_only": False, "persisted": None}
+    return {"status": "saved", "persisted": True, "activation_available": False,
+            "book": draft_book_view(value, saved)}

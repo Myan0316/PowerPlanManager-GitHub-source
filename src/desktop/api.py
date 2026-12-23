@@ -914,6 +914,16 @@ class PlanApi:
                 webview.FileDialog.OPEN, allow_multiple=False, file_types=("独立规则草稿备份 (*.json)",)),
             read_inventory=power_plans.list_plans, inventory_allowed=lambda: self._unknown_state is False)
 
+    def load_rule_draft_from_backup(self, review_id, order):
+        """Read one confirmed compatible candidate for in-memory editing only."""
+        return self._rule_backup.load_import(review_id, order, read_inventory=power_plans.list_plans,
+                                            inventory_allowed=lambda: self._unknown_state is False)
+
+    def save_loaded_rule_draft_from_backup(self, save_id, name, draft):
+        """Explicitly append the isolated editor draft without changing existing rows."""
+        return self._rule_backup.save_import(save_id, name, draft, read_inventory=power_plans.list_plans,
+                                            inventory_allowed=lambda: self._unknown_state is False)
+
     def move_auto_rule_draft(self, rule_id, direction, expected_revision):
         """Persist one adjacent priority change only for the displayed snapshot."""
         from core.rule_book import DraftRuleStore, draft_book_view, move_draft

@@ -552,7 +552,12 @@ const preferences = (() => {
     let original = data.settings.AutoSwitch;
     let names = [...original.Processes];
     let selectedNames = new Set();
+    let importedDraft;
     const root = element("div", "", "rule-form");
+    const importLane = element("section");
+    importLane.hidden = true;
+    importLane.setAttribute("aria-label", "从备份载入的独立草稿");
+    root.append(importLane);
     const enabled = toggle(original.Enabled);
     enabled.id = "rule-enabled";
     row("启用自动切换", enabled);
@@ -748,7 +753,7 @@ const preferences = (() => {
     const restore = selector(grid, "全部退出后", [["previous", "恢复上一个计划"], ["plan", "切换至指定计划"]], original.Restore);
     const fallback = selector(grid, "恢复到", options(), original.RestorePlan);
     fallback.id = "rule-fallback";
-    const create = button("从预设创建副本", () => presetPanel(id => {
+    const create = button("从预设创建副本", () => !importedDraft && presetPanel(id => {
       for (const input of [target, fallback]) {
         const chosen = input === target ? id : input.value;
         input.replaceChildren(...options().map(([key, name]) => option(key, name)));
@@ -788,6 +793,59 @@ const preferences = (() => {
       const runtime = element("section");
       runtime.setAttribute("aria-live", "polite");
       let backupReview;
+      function applyEditorConfig(config) {
+        enabled.checked = config.Enabled;
+        target.value = config.TargetPlan || "";
+        restore.value = config.Restore;
+        fallback.value = config.RestorePlan || "";
+        cooldown.value = config.CooldownSeconds;
+        interval.value = config.IntervalSeconds;
+        updateNames([...config.Processes]);
+      }
+      function finishImportedDraft() {
+        const previous = importedDraft;
+        importedDraft = undefined;
+        enabled.disabled = false;
+        importLane.replaceChildren();
+        importLane.hidden = true;
+        draftName.value = "";
+        selectedNames = previous.selectedNames;
+        applyEditorConfig(previous.config);
+      }
+      function pristineForImport() {
+        return !importedDraft && !dirty && draftName.value === "" && !slot.hasChildNodes() && !selectedNames.size;
+      }
+      function eligibleEditorDraft(result) {
+        const draft = result?.draft;
+        const label = result?.draft_name;
+        const samePlan = (id, select) => typeof id === "string" &&
+          /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) &&
+          plans.some(p => p.id === id) && [...select.options].some(o => o.value === id);
+        return result?.status === "draft_ready" && result.read_only === true && result.persisted === false &&
+          result.activation_available === false && typeof result.save_id === "string" && /^[0-9a-f]{32}$/.test(result.save_id) &&
+          typeof label === "string" && label.length > 0 &&
+          [...label].length <= 64 && !/[\\/:\u0000-\u001f\u007f]/.test(label) && draft?.Enabled === false &&
+          Array.isArray(draft.Processes) && draft.Processes.length > 0 && draft.Processes.length <= 64 &&
+          new Set(draft.Processes).size === draft.Processes.length && draft.Processes.every(name =>
+            typeof name === "string" && name.length <= 128 && !/[\\/:\u0000-\u001f\u007f]/.test(name) && /\.exe$/i.test(name)) &&
+          samePlan(draft.TargetPlan, target) && ["previous", "plan"].includes(draft.Restore) &&
+          (draft.Restore === "previous" && draft.RestorePlan === null || samePlan(draft.RestorePlan, fallback)) &&
+          Number.isInteger(draft.CooldownSeconds) && draft.CooldownSeconds >= 3 && draft.CooldownSeconds <= 120 &&
+          [3, 4, 5].includes(draft.IntervalSeconds);
+      }
+      function beginImportedDraft(result) {
+        importedDraft = {config:current(), selectedNames:new Set(selectedNames), saveId:result.save_id, mayCorrect:true};
+        selectedNames.clear();
+        enabled.disabled = true;
+        draftName.value = result.draft_name;
+        importLane.hidden = false;
+        importLane.replaceChildren(element("p", "已载入一条未保存、停用的独立草稿，只能另存为新草稿。正在生效的规则未变。"),
+          button("放弃已载入草稿", () => {
+            finishImportedDraft();
+            note("已放弃未保存的备份草稿，原规则编辑器已恢复。");
+          }));
+        applyEditorConfig(result.draft);
+      }
       function renderDrafts(book, movedId, direction) {
         sequence?.observeDrafts(book);
         simulation.replaceChildren();
@@ -801,6 +859,7 @@ const preferences = (() => {
           const targetName = plans.find(plan => plan.id === rule.target)?.name || "目标待核对";
           const item = element("li", "优先级 " + rule.order + " · " + rule.name + " · " + targetName + " · " + rule.matches.length + " 个匹配项");
           const load = button("载入编辑", () => {
+            if (importedDraft) return note("请先另存或放弃已载入的备份草稿。当前编辑未改变。");
             if (dirty && !confirm("用这份草稿替换尚未保存的编辑内容？当前运行的规则不会改变。")) return;
             enabled.checked = false;
             target.value = rule.target || "";
@@ -845,8 +904,51 @@ const preferences = (() => {
       }
       library.append(button("另存为独立草稿", () => work(async () => {
         sequence?.beforeDraftEdit();
-        renderDrafts(await api.save_auto_rule_draft(draftName.value, current()));
-        draftName.value = "";
+        if (importedDraft) {
+          const editor = importedDraft;
+          const sending = editor.saveId;
+          if (!sending) return "此次另存核对已结束。请先查看已存草稿；当前编辑内容保留。";
+          if (document.hidden || window.desktopVisible === false) return "请在可见窗口手动另存。当前编辑内容保留。";
+          const pane = ruleMigrationPane;
+          const stamp = pane?.stamp();
+          editor.saveId = undefined;
+          let result;
+          try { result = await api.save_loaded_rule_draft_from_backup(sending, draftName.value, current()); }
+          catch { result = null; }
+          if (importedDraft !== editor || !root.isConnected || !dialog().open) return "";
+          if (pane !== ruleMigrationPane || stamp !== pane?.stamp() || document.hidden || window.desktopVisible === false) {
+            return "窗口状态已变化，请先核对已存草稿。当前编辑内容保留。";
+          }
+          const retryId = result?.retry_save_id;
+          if (editor.mayCorrect && result?.status === "blocked" && result.reason === "draft_name_conflict" &&
+              result.read_only === true && result.persisted === false && result.activation_available === false &&
+              typeof retryId === "string" && /^[0-9a-f]{32}$/.test(retryId) && retryId !== sending) {
+            editor.saveId = retryId;
+            editor.mayCorrect = false;
+            return "已有同名草稿，未另存。请改名后手动点「另存为独立草稿」，可再试一次。当前编辑内容保留。";
+          }
+          if (result?.status !== "saved" || result.persisted !== true || result.activation_available !== false ||
+              !Array.isArray(result.book?.rules)) {
+            const reasons = {
+              no_tail_rule_order:"已有草稿占用了最后一个顺序编号，不能追加；没有重排原有草稿。",
+              drafts_changed:"原有独立草稿已变化，未另存或改动原有草稿。",
+              draft_id_conflict:"发现原标识冲突，未另存。", draft_name_conflict:"已有同名草稿，未另存。",
+              interval_conflict:"检查间隔不同，未另存或修改原有草稿。",
+              inventory_unverified:"无法再次核对本机计划，未另存。", inventory_changed:"本机计划已变化，未另存。",
+              visible_local_window_required:"本机窗口状态已变化，未另存。",
+              backup_changed:"所选备份已经变化，未另存。",
+              review_stale:"此次备份核对已失效，未另存。",
+              review_expired:"此次备份核对已过期，未另存。",
+              draft_scratch_cleanup_unconfirmed:"无法确认暂存清理或另存结果。请先核对已存草稿，不要自动重试。",
+            };
+            return (reasons[result?.reason] || "未收到可核对的另存结果，没有自动重试。请核对已存草稿。") + " 当前编辑内容保留。";
+          }
+          renderDrafts(result.book);
+          finishImportedDraft();
+        } else {
+          renderDrafts(await api.save_auto_rule_draft(draftName.value, current()));
+          draftName.value = "";
+        }
         return "已另存为停用草稿，当前规则未改变。";
       })), button("查看已存草稿", () => work(async () => {
         const book = await api.list_auto_rule_drafts();
@@ -929,7 +1031,7 @@ const preferences = (() => {
           for (const details of [library, backup]) lifecycle.observe(details, {
             attributes:true, attributeFilter:["open"], attributeOldValue:true,
           });
-          ruleMigrationPane = {invalidate, dispose() {
+          ruleMigrationPane = {invalidate, stamp:() => previewEpoch, dispose() {
             disposed = true;
             invalidate();
             lifecycle.disconnect();
@@ -944,6 +1046,13 @@ const preferences = (() => {
             invalid_backup: "文件不是受支持的独立规则草稿备份，或者内容无法核对。",
             unsupported_backup_version: "此规则草稿备份的版本不受支持。",
             backup_changed: "备份在读取时发生变化，请重新选择。",
+            backup_rule_not_loadable: "该规则不能原样载入单条编辑器。",
+            review_stale: "备份核对已失效，请重新选择。",
+            review_expired: "备份核对已过期，请重新选择。",
+            inventory_changed: "本机计划清单已变化，请重新预览。",
+            inventory_unverified: "无法核对完整的本机计划或写入状态，请重新预览。",
+            drafts_changed: "本机独立草稿已变化，请重新预览。",
+            drafts_unverified: "无法核对本机独立草稿，请重新预览。",
           };
           const issueText = {
             no_application: "缺少匹配应用。", paths_unverified: "完整路径未核对，不会降级为同名匹配。",
@@ -951,6 +1060,7 @@ const preferences = (() => {
             local_name_conflict: "与已保存草稿同名。", backup_name_conflict: "备份内部含同名草稿。",
             interval_conflict: "与已有草稿共用的检查间隔不同。",
             capacity_conflict: "与已有草稿合计可能超过数量上限。",
+            editor_cannot_preserve: "当前单条编辑器不能安全保留这条草稿，只提供核对。",
           };
           const reference = {verified:"已核对 GUID",missing:"GUID 在本机不存在",unverified:"本机计划清单未核对",
             not_set:"未指定",previous:"仍为本轮之前的计划，未猜测具体计划"};
@@ -980,6 +1090,25 @@ const preferences = (() => {
                   element("p", `恢复计划：${reference[row.restore_state] || "待核"}${guid(row.restore_id)}`));
                 if (row.path_count) item.append(element("p", `${row.path_count} 个完整路径匹配待人工核对。`));
                 for (const code of row.issues || []) if (issueText[code]) item.append(element("p", issueText[code]));
+                if (row.editor_load_available === true && Number.isInteger(row.order) &&
+                    typeof result.load_review_id === "string" && typeof api.load_rule_draft_from_backup === "function" &&
+                    typeof api.save_loaded_rule_draft_from_backup === "function") {
+                  item.append(button(`载入第 ${row.order} 条为停用草稿`, () => work(async () => {
+                    if (request !== previewEpoch || !visible()) return "核对已失效，请重新选择备份。";
+                    if (!pristineForImport()) return "正在编辑或已有未保存内容，请先完成或放弃原编辑；原内容未改变。";
+                    if (data.issue || planStatus !== "ready" || window.workspace.unknown()) return "本机设置或计划尚未核对，原编辑未改变。";
+                    const stamp = ++previewEpoch;
+                    output.replaceChildren();
+                    let loaded;
+                    try { loaded = await api.load_rule_draft_from_backup(result.load_review_id, row.order); }
+                    catch { loaded = null; }
+                    if (stamp !== previewEpoch || !visible()) return "";
+                    if (!pristineForImport() || data.issue || planStatus !== "ready" || window.workspace.unknown()) return "原编辑或计划状态已变化，未载入。";
+                    if (!eligibleEditorDraft(loaded)) return (importReasons[loaded?.reason] || "无法原样载入该条备份草稿。") + " 原编辑未改变。";
+                    beginImportedDraft(loaded);
+                    return "已载入一条停用草稿。要保存请点「另存为独立草稿」。";
+                  })));
+                }
                 rows.append(item);
               }
               output.append(rows);
@@ -987,7 +1116,7 @@ const preferences = (() => {
             return "";
           }));
           migration.append(element("h4", "导入备份前核对（只读）"),
-            element("p", "选择本机备份，检查能否作为新的停用草稿。不会载入编辑器、覆盖或保存。"), pick, output);
+            element("p", "选择本机备份，检查能否作为新的停用草稿。预览不覆盖或保存；兼容的规则可单条载入，再独立另存。"), pick, output);
           backup.append(migration);
         }
         library.append(backup);
@@ -1209,11 +1338,12 @@ const preferences = (() => {
     } else appendRuleRecovery(root);
     body().append(root);
     function current() {
-      return {Enabled: enabled.checked, Processes: names, TargetPlan: target.value || null,
+      return {Enabled: importedDraft ? false : enabled.checked, Processes: names, TargetPlan: target.value || null,
         Restore: restore.value, RestorePlan: fallback.value || null, CooldownSeconds: Number(cooldown.value),
         IntervalSeconds: Number(interval.value)};
     }
     const save = button("保存规则", () => work(async () => {
+      if (importedDraft) return "备份草稿只能另存为独立停用草稿，不能覆盖运行中的规则。";
       const config = current();
       const reply = await window.workspace.decision(config.Enabled ? "替换自动切换规则" : "关闭自动切换");
       if (reply.choice === "cancel") return "已取消，旧规则仍然有效。";
@@ -1243,9 +1373,9 @@ const preferences = (() => {
         "”，全部退出 " + (cooldown.value || "—") + " 秒后" +
         (fixed ? "切换到“" + (plan(fallback) || "待选择") + "”" : "恢复上一个计划") + "。" + fault;
       const changed = Object.keys(config).some(k => JSON.stringify(config[k]) !== JSON.stringify(original[k]));
-      mark(changed);
-      create.disabled = planStatus !== "ready" || window.workspace.unknown();
-      save.disabled = !!data.issue || !changed || invalid || (enabled.checked && (!!fault || create.disabled));
+      mark(!!importedDraft || changed);
+      create.disabled = !!importedDraft || planStatus !== "ready" || window.workspace.unknown();
+      save.disabled = !!importedDraft || !!data.issue || !changed || invalid || (enabled.checked && (!!fault || create.disabled));
     }
     enabled.onchange = describe;
     grid.onchange = extra.oninput = extra.onchange = describe;

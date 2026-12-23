@@ -122,6 +122,8 @@ class DraftBackupSession:
         self._clock = clock
         self._lock = Lock()
         self._receipt = None
+        self._import_review = None
+        self._editor_save = None
 
     @staticmethod
     def _blocked(reason):
@@ -239,8 +241,89 @@ class DraftBackupSession:
         if not self._lock.acquire(blocking=False):
             return self._blocked("backup_busy")
         try:
+            self._import_review = None
+
+            def retain(offer):
+                token = uuid4().hex
+                self._import_review = (token, offer, self._clock() + 120)
+                return token
+
             return preview_local_import(native_pick=native_pick, visible_epoch=self._visibility,
                                         draft_source=self._source, read_inventory=read_inventory,
-                                        inventory_allowed=inventory_allowed)
+                                        inventory_allowed=inventory_allowed, retain=retain)
+        finally:
+            self._lock.release()
+
+    def load_import(self, token, order, *, read_inventory, inventory_allowed):
+        from desktop.rule_draft_backup_import import blocked, load_editor_draft
+
+        if not self._lock.acquire(blocking=False):
+            return blocked("backup_busy")
+        try:
+            shown = self._import_review
+            if type(token) is not str or shown is None or token != shown[0]:
+                return blocked("review_stale")
+            self._import_review = None
+            _, offer, expiry = shown
+            with self._source_guard() as owned:
+                if owned is not True:
+                    return blocked("backup_busy")
+                loaded = load_editor_draft(offer, order, visible_epoch=self._visibility,
+                                           draft_source=self._source, read_inventory=read_inventory,
+                                           inventory_allowed=inventory_allowed, fresh_time=lambda: self._clock() < expiry)
+                if loaded["status"] == "draft_ready":
+                    save_id = uuid4().hex
+                    self._editor_save = (save_id, offer, order, self._clock() + 120, True)
+                    return {**loaded, "save_id": save_id}
+                return loaded
+        finally:
+            self._lock.release()
+
+    def save_import(self, token, name, draft, *, read_inventory, inventory_allowed):
+        from core.rule_book import MigrationAppendError
+        from desktop.rule_draft_backup_import import append_editor_draft, blocked
+
+        if not self._lock.acquire(blocking=False):
+            return blocked("backup_busy")
+        try:
+            shown = self._editor_save
+            if type(token) is not str or shown is None or token != shown[0]:
+                return blocked("review_stale")
+            self._editor_save = None
+            _, offer, order, expiry, may_correct = shown
+
+            def fresh_time():
+                return self._clock() < expiry
+
+            @contextmanager
+            def visible_publication():
+                with self._visible_guard(offer.epoch) as visible:
+                    if visible is not True:
+                        raise MigrationAppendError("visible_local_window_required")
+                    if inventory_allowed() is not True:
+                        raise MigrationAppendError("inventory_unverified")
+                    if not fresh_time():
+                        raise MigrationAppendError("review_expired")
+                    yield
+
+            with self._source_guard() as owned:
+                if owned is not True:
+                    return blocked("backup_busy")
+                result = append_editor_draft(offer, order, name, draft, visible_epoch=self._visibility,
+                                             draft_source=self._source, read_inventory=read_inventory,
+                                             inventory_allowed=inventory_allowed, fresh_time=fresh_time,
+                                             publish_guard=visible_publication)
+                if may_correct and result["status"] == "blocked" and result["reason"] == "draft_name_conflict":
+                    # That specific result verifies unchanged evidence and
+                    # zero publication under the writer lock. The replacement
+                    # is one use, for manual correction, with the same deadline.
+                    try:
+                        with visible_publication():
+                            retry_id = uuid4().hex
+                            self._editor_save = (retry_id, offer, order, expiry, False)
+                    except MigrationAppendError as error:
+                        return blocked(error.args[0])
+                    return {**result, "retry_save_id": retry_id}
+                return result
         finally:
             self._lock.release()
