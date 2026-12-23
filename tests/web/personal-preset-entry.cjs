@@ -10,7 +10,7 @@ function desktop() {
   const group_id = "7516b95a-f776-4464-8c53-06167f40cc99";
   const setting_id = "3c0bc021-c8a8-4e07-a973-6b14cbcB2b7e".toLowerCase();
   const state = window.testPersonal = {reads: [], saves: [], loads: [], operations: [], lists: 0,
-    key: "a".repeat(64), originalBase,
+    key: "a".repeat(64), keepKey: "b".repeat(64), originalBase, deletes: [],
     draft: {schema_version: 1, plan_id: originalBase, supply: "dc", changes: [{group_id, setting_id, value: 30, unit: "s"}]}};
   Object.defineProperty(navigator, "clipboard", {get() { throw Error("must not use clipboard"); }});
   window.pywebview = {api: {
@@ -42,9 +42,18 @@ function desktop() {
     list_personal_presets_locally: async () => {
       state.lists++;
       const saved = state.saves[1];
-      return {status: "ready", items: saved ? [{id: state.key, name: saved.name,
-        plan_id: saved.draft.plan_id, supply: saved.draft.supply, count: 1}] : []};
+      const items = saved && !state.removed ? [{id: state.key, name: saved.name,
+        plan_id: saved.draft.plan_id, supply: saved.draft.supply, count: 1}] : [];
+      if (state.deletionEnabled) {
+        if (items.length) items[0].delete_ticket = String(state.lists).padStart(32, "0");
+        items.push({id: state.keepKey, name: "不可删除的条目",
+          plan_id: originalBase, supply: "dc", count: 1});
+      }
+      return {status: "ready", items};
     },
+    delete_personal_preset_locally: ticket => new Promise(resolve => state.deletes.push({
+      ticket, answer: (status, applied = false) => { if (applied) state.removed = true; resolve({status}); },
+    })),
     load_personal_preset_locally: id => new Promise(resolve => state.loads.push({
       id, answer: () => resolve({status: "draft_only", draft: state.saves[1].draft})
     })),
@@ -246,9 +255,76 @@ function desktop() {
     await panel.getByText("已取消，未保存个人预设。", {exact: true}).waitFor();
     assert.equal((await calls()).saves, newer + 1, "no extra check or save was dispatched");
 
+    // Deletion sits with saved items, not with the open draft or plan actions.
+    await page.evaluate(() => { testPersonal.deletionEnabled = true; });
+    await library.click();
+    const remove = panel.getByRole("button", {name: "删除所选预设"});
+    const removeWait = panel.getByText("请在本机确认是否删除这份个人预设。", {exact: true});
+    const removeUnknown = panel.getByText("暂时无法确认删除结果。请重新查看个人预设列表，不要重复删除。", {exact: true});
+    const removed = panel.getByText("个人预设已删除，没有更改电源计划。", {exact: true});
+    const deletionState = () => page.evaluate(() => ({deletes: testPersonal.deletes.length, lists: testPersonal.lists}));
+    const startDelete = async () => {
+      const {deletes, lists} = await deletionState();
+      await list.click();
+      await choose.selectOption(key);
+      await remove.click();
+      await removeWait.waitFor();
+      assert.equal(await remove.isDisabled(), true);
+      assert.equal(await choose.isDisabled(), true);
+      assert.equal(await list.isDisabled(), true);
+      assert.deepEqual(await deletionState(), {deletes: deletes + 1, lists: lists + 1});
+      assert.equal(await page.evaluate(i => testPersonal.deletes[i].ticket, deletes),
+        String(lists + 1).padStart(32, "0"));
+      return deletes;
+    };
+    const answerDelete = (idx, status, applied = false) => page.evaluate(([i, result, effect]) =>
+      testPersonal.deletes[i].answer(result, effect), [idx, status, applied]);
+
+    let deleting = await startDelete();
+    await answerDelete(deleting, "cancelled");
+    await panel.getByText("已取消，未删除个人预设。请重新查看列表。", {exact: true}).waitFor();
+    assert.equal(await choose.count(), 0);
+    assert.equal(await input.inputValue(), userInput);
+
+    for (const beforeShow of [true, false]) {
+      deleting = await startDelete();
+      await desktopVisible(false);
+      if (beforeShow) await answerDelete(deleting, "deleted");
+      await desktopVisible(true);
+      if (!beforeShow) await answerDelete(deleting, "deleted");
+      await removeUnknown.waitFor();
+      assert.equal(await removed.count(), 0, "old delete receipt must not be shown");
+      assert.equal(await removeWait.count(), 0);
+      assert.equal(await input.inputValue(), userInput);
+      assert.equal((await deletionState()).deletes, deleting + 1, "no implicit retry");
+    }
+
+    deleting = await startDelete();
+    await library.evaluate(summary => { summary.parentElement.open = false; summary.parentElement.open = true; });
+    await answerDelete(deleting, "deleted");
+    await removeUnknown.waitFor();
+    assert.equal(await removeWait.count(), 0);
+    assert.equal(await removed.count(), 0);
+
+    deleting = await startDelete();
+    await answerDelete(deleting, "outcome_unknown");
+    await removeUnknown.waitFor();
+    assert.equal(await remove.count(), 0);
+    assert.equal((await deletionState()).deletes, deleting + 1);
+
+    deleting = await startDelete();
+    const listBeforeResult = (await deletionState()).lists;
+    await answerDelete(deleting, "deleted", true);
+    await removed.waitFor();
+    await choose.getByRole("option", {name: /不可删除的条目/}).waitFor({state: "attached"});
+    assert.equal((await deletionState()).lists, listBeforeResult + 1);
+    assert.equal(await choose.locator("option[value='" + key + "']").count(), 0);
+    assert.equal(await remove.count(), 0, "no deletion control for an unverified item");
+    assert.equal(await input.inputValue(), userInput, "deleting a saved copy never changes the open editor");
+
     assert.deepEqual(errors, []);
     assert.deepEqual(network, []);
     assert.ok((await page.evaluate(() => testPersonal.operations)).every(([operation]) => operation === "appearance"));
-    console.log("Personal preset: confirmed local save, explicit list, stale-safe draft-only load, and fresh preview passed.");
+    console.log("Personal preset: confirmed local save, explicit list, stale-safe draft-only load, fresh preview and stale-safe single deletion passed.");
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

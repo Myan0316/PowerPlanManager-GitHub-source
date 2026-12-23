@@ -1,5 +1,7 @@
 """Current user's optional, ordinary login entry. No executable supplied by JS."""
+from ctypes import ArgumentError
 from hashlib import sha256
+import os
 from pathlib import Path
 import re
 import sys
@@ -10,6 +12,7 @@ from core.version import PRODUCT_NAME
 RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
 NAME = PRODUCT_NAME + ".Login"
 EXE = PRODUCT_NAME + ".exe"
+_STARTUP_APPS_PAGE = "ms-settings:startupapps"
 COMMAND = re.compile(r'"([A-Za-z]:\\(?:[^"<>|?*:\\\x00-\x1f]+\\)*' + re.escape(EXE) + r')" --login', re.I)
 
 
@@ -60,6 +63,39 @@ def status():
                 "oldPath": COMMAND.fullmatch(value[0])[1], "newPath": str(sys.executable)}
     return {"state": "on", "token": _token(value),
             "message": "已注册当前路径。Windows 启动应用设置或组策略仍可能限制运行。"}
+
+
+def _interactive_ordinary():
+    from desktop import local_initial_affinity_token as admission
+    from desktop import rule_profile_win_interactive as interactive
+    from desktop import rule_profile_win_token as token
+
+    try:
+        caller = admission._observe_ordinary(token._windows_apis())
+        if caller is None:
+            return False
+        read = interactive.read_interactive_session()
+        session = read._observation
+        return (read.status is interactive.InteractiveReadStatus.OBSERVED and session is not None
+                and session.process_session == caller.session and session.active_session
+                and session.visible_station and session.input_desktop)
+    except (ArgumentError, AttributeError, OSError, token._Rejected):
+        return False
+
+
+def open_windows_startup_apps(*, allowed):
+    """Ask Windows to open its fixed settings page; no change or status claim."""
+    try:
+        if sys.platform != "win32" or allowed() is not True:
+            return {"status": "unavailable"}
+        # Never dispatch a protocol handler from a high/unknown or background
+        # process. Do not substitute a different path or an elevation verb.
+        if not _interactive_ordinary() or allowed() is not True:
+            return {"status": "unavailable"}
+        os.startfile(_STARTUP_APPS_PAGE, "open")
+    except (AttributeError, OSError, ValueError):
+        return {"status": "unavailable"}
+    return {"status": "requested"}
 
 
 def change(action, token):

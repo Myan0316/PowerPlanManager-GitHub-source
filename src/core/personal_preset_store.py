@@ -1,4 +1,4 @@
-"""Bounded, append-only storage of local, inactive power-setting drafts."""
+"""Bounded storage of local, inactive power-setting drafts; never overwrite."""
 
 from contextlib import contextmanager, nullcontext
 from hashlib import sha256
@@ -110,20 +110,18 @@ class PersonalPresetStore:
                 raise PersonalPresetError("store_unavailable")
         return True
 
-    def _read(self, key):
-        path = self.directory / (key + ".json")
-        before = path.lstat()
-        if not _ordinary(before, stat.S_ISREG) or not 0 < before.st_size <= MAX_FILE_BYTES:
+    @staticmethod
+    def _read_open(key, stream):
+        opened = os.fstat(stream.fileno())
+        if not _ordinary(opened, stat.S_ISREG) or not 0 < opened.st_size <= MAX_FILE_BYTES:
             raise ValueError("invalid preset file")
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-        flags |= getattr(os, "O_NONBLOCK", 0)
-        with os.fdopen(os.open(path, flags), "rb") as stream:
-            opened = os.fstat(stream.fileno())
-            if not _ordinary(opened, stat.S_ISREG) or not os.path.samestat(before, opened):
-                raise ValueError("preset replaced during read")
-            raw = stream.read(MAX_FILE_BYTES + 1)
-        if not 0 < len(raw) <= MAX_FILE_BYTES:
-            raise ValueError("invalid preset size")
+        raw = stream.read(MAX_FILE_BYTES + 1)
+        after = os.fstat(stream.fileno())
+        before_stamp = (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)
+        after_stamp = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+        if (before_stamp != after_stamp or opened.st_nlink != after.st_nlink or
+                len(raw) != opened.st_size):
+            raise ValueError("preset changed during read")
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_constant)
         if (type(data) is not dict or set(data) != {"version", "name", "draft"} or
                 type(data["version"]) is not int or data["version"] != 1):
@@ -132,7 +130,21 @@ class PersonalPresetStore:
         if name != data["name"] or _key(name) != key:
             raise ValueError("invalid stored preset name")
         plan, side, changes = parse_draft(json.dumps(data["draft"], allow_nan=False))
-        return {"id": key, "name": name, "draft": _draft(plan, side, changes.items())}
+        version = (*before_stamp, sha256(raw).digest()) if opened.st_ino and opened.st_nlink == 1 else None
+        return {"id": key, "name": name, "draft": _draft(plan, side, changes.items())}, version
+
+    def _record(self, key):
+        path = self.directory / (key + ".json")
+        before = path.lstat()
+        if not _ordinary(before, stat.S_ISREG) or not 0 < before.st_size <= MAX_FILE_BYTES:
+            raise ValueError("invalid preset file")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        flags |= getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not os.path.samestat(before, opened):
+                raise ValueError("preset replaced during read")
+            return self._read_open(key, stream)
 
     def _keys(self):
         keys = []
@@ -147,14 +159,16 @@ class PersonalPresetStore:
                             raise PersonalPresetError("store_unavailable")
         return keys
 
-    def list(self):
+    def list(self, *, versions=None):
         result, unreadable = [], 0
         for key in self._keys():
             try:
-                record = self._read(key)
+                record, version = self._record(key)
             except (ValueError, OSError, RecursionError):
                 unreadable += 1
                 continue
+            if versions is not None and version is not None:
+                versions[key] = version
             draft = record["draft"]
             result.append({"id": key, "name": record["name"], "plan_id": draft["plan_id"],
                            "supply": draft["supply"], "count": len(draft["changes"])})
@@ -166,13 +180,13 @@ class PersonalPresetStore:
             raise PersonalPresetError("unavailable")
         if not self._folder():
             raise PersonalPresetError("unavailable")
-        return self._read(key)
+        return self._record(key)[0]
 
     @contextmanager
-    def _writer(self):
+    def _writer(self, *, create=True):
         # Bound the count across cooperating application instances. Leave the
         # stable lock file in place; the OS drops its lock on process exit.
-        if not self._folder(create=True):
+        if not self._folder(create=create):
             raise PersonalPresetError("store_unavailable")
         lock_path = self.directory / ".personal-presets.lock"
         try:
@@ -181,7 +195,9 @@ class PersonalPresetStore:
             before = None
         if before is not None and not _ordinary(before, stat.S_ISREG):
             raise PersonalPresetError("store_unavailable")
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        if create:
+            flags |= os.O_CREAT
         with os.fdopen(os.open(lock_path, flags, 0o600), "r+b") as lock:
             opened = os.fstat(lock.fileno())
             if (not _ordinary(opened, stat.S_ISREG) or
@@ -198,6 +214,54 @@ class PersonalPresetStore:
             except OSError:
                 raise PersonalPresetError("busy") from None
             yield
+
+    def selected(self, key, expected):
+        """Return the exact chosen record for native confirmation, not authorization."""
+        if type(key) is not str or not ID.fullmatch(key) or expected is None:
+            raise PersonalPresetError("changed")
+        try:
+            if not self._folder():
+                raise PersonalPresetError("changed")
+            record, version = self._record(key)
+        except (OSError, ValueError, RecursionError):
+            raise PersonalPresetError("changed") from None
+        if version != expected:
+            raise PersonalPresetError("changed")
+        return record
+
+    def delete(self, key, expected, *, open_locked, publication):
+        """Open, re-read and delete only this version through a trusted native handle."""
+        if type(key) is not str or not ID.fullmatch(key) or expected is None:
+            raise PersonalPresetError("changed")
+        path = self.directory / (key + ".json")
+        attempted = False
+        try:
+            with self._writer(create=False):
+                # Read and mark on one handle, never pathname unlink.
+                with open_locked(path) as (stream, mark_deleted):
+                    try:
+                        _, version = self._read_open(key, stream)
+                    except (OSError, ValueError, RecursionError):
+                        raise PersonalPresetError("changed") from None
+                    if version != expected:
+                        raise PersonalPresetError("changed")
+                    with publication():
+                        attempted = True
+                        mark_deleted()
+                    # Confirm the handle closed and its path is absent while the
+                    # native opener still pins the target directory chain.
+                    stream.close()
+                    try:
+                        path.lstat()
+                    except FileNotFoundError:
+                        return {"status": "deleted"}
+                    raise PersonalPresetError("outcome_unknown")
+        except (OSError, RuntimeError, ValueError, RecursionError, AttributeError, TypeError) as error:
+            if attempted:
+                raise PersonalPresetError("outcome_unknown") from None
+            if isinstance(error, FileNotFoundError):
+                raise PersonalPresetError("changed") from None
+            raise
 
     def save(self, name, draft, *, publication=nullcontext):
         name = preset_name(name)

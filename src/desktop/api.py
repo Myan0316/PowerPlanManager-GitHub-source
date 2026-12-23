@@ -206,7 +206,7 @@ class PlanApi:
 
     def preferences(self):
         return {"settings": self._settings, "version": VERSION, "issue": self._config_issue,
-                "login": login.status(), "tray": bool(self._tray and self._tray.available),
+                "login": self.read_login_registration_locally(), "tray": bool(self._tray and self._tray.available),
                 "startup": self._startup.copy(), "lastBatch": self._last_batch}
 
     def _ensure_config(self):
@@ -220,6 +220,23 @@ class PlanApi:
             self._settings = app_settings.save_settings(app_settings.defaults())
             self._config_issue = ""
             return self.preferences()
+
+    def read_login_registration_locally(self):
+        """Read our current-user registry entry, not Windows' effective switch."""
+        epoch = self._visible_desktop_epoch()
+        if epoch is None:
+            return {"state": "unknown", "message": "当前窗口不可用，未读取登录登记。"}
+        observed = login.status()
+        if self._visible_desktop_epoch() != epoch:
+            return {"state": "unknown", "message": "窗口状态已变化，本次登记核对无效。"}
+        return observed
+
+    def open_windows_startup_apps_locally(self):
+        """Explicit local Settings action with no URI, path or verb input."""
+        epoch = self._visible_desktop_epoch()
+        if epoch is None:
+            return {"status": "unavailable"}
+        return login.open_windows_startup_apps(allowed=lambda: self._visible_desktop_epoch() == epoch)
 
     def change_login(self, action, token):
         with self._exclusive():
@@ -372,14 +389,84 @@ class PlanApi:
 
     def list_personal_presets_locally(self):
         from core.personal_preset_store import PersonalPresetStore
+        from desktop.personal_preset_delete_win import trusted_directory
 
         epoch = self._ordinary_personal_preset_epoch()
         if epoch is None:
             return {"status": "unavailable"}
+        pending = (epoch, None, {})
         try:
-            result = PersonalPresetStore().list()
-            return result if self._visible_desktop_epoch() == epoch else {"status": "unavailable"}
+            with self._personal_preset_publication(epoch):
+                self._personal_preset_delete_snapshot = pending
+
+            store = PersonalPresetStore()
+            directory = trusted_directory(store.directory)
+            versions = {}
+            result = store.list() if directory is None else store.list(versions=versions)
+            tickets = {}
+            for row in result["items"] if versions else ():
+                if row["id"] in versions:
+                    ticket = uuid.uuid4().hex
+                    tickets[ticket] = row["id"], versions[row["id"]]
+                    row["delete_ticket"] = ticket
+            with self._desktop_visibility_lock:
+                if (self._closing or not self._desktop_visible or self._desktop_visibility_epoch != epoch or
+                        self._personal_preset_delete_snapshot is not pending):
+                    return {"status": "unavailable"}
+                self._personal_preset_delete_snapshot = (epoch, directory, tickets)
+            return result
         except (OSError, RuntimeError, ValueError):
+            return {"status": "unavailable"}
+
+    def delete_personal_preset_locally(self, ticket):
+        from core.personal_preset_store import PersonalPresetError, PersonalPresetStore
+        from desktop.personal_preset_delete_win import open_locked, trusted_directory
+
+        epoch = self._ordinary_personal_preset_epoch()
+        if epoch is None or type(ticket) is not str or len(ticket) != 32:
+            return {"status": "unavailable"}
+        try:
+            with self._exclusive():
+                with self._personal_preset_publication(epoch):
+                    snapshot = getattr(self, "_personal_preset_delete_snapshot", None)
+                    if snapshot is None or snapshot[0] != epoch or ticket not in snapshot[2]:
+                        return {"status": "changed"}
+                    key, version = snapshot[2].pop(ticket)
+                directory = snapshot[1]
+                if trusted_directory(PersonalPresetStore().directory) != directory or not webview.windows:
+                    return {"status": "unavailable"}
+                store = PersonalPresetStore(directory)
+
+                @contextmanager
+                def current():
+                    with self._personal_preset_publication(epoch):
+                        if self._personal_preset_delete_snapshot is not snapshot:
+                            raise PersonalPresetError("changed")
+                        yield
+
+                row = store.selected(key, version)
+                draft = row["draft"]
+                side = "接通电源" if draft["supply"] == "ac" else "使用电池"
+                with current():
+                    pass
+                confirmed = webview.windows[0].create_confirmation_dialog("删除个人预设", (
+                    f'删除「{row["name"]}」？\n原基底 GUID：{draft["plan_id"]}'
+                    f'\n{side} · {len(draft["changes"])} 项'
+                    "\n\n删除后无法从个人预设列表恢复。只删除本机草案，不更改 Windows 电源计划。"
+                ))
+                with current():
+                    pass
+                if confirmed is not True:
+                    return {"status": "cancelled"}
+                if (self._ordinary_personal_preset_epoch() != epoch or
+                        trusted_directory(PersonalPresetStore().directory) != directory):
+                    return {"status": "unavailable"}
+                return store.delete(key, version, open_locked=open_locked, publication=current)
+        except PersonalPresetError as error:
+            return {"status": str(error)}
+        except OperationBusy:
+            return {"status": "busy"}
+        except (OSError, RuntimeError, ValueError, RecursionError, AttributeError, TypeError):
             return {"status": "unavailable"}
 
     def load_personal_preset_locally(self, preset_id):

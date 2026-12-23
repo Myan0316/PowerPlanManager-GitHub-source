@@ -139,6 +139,7 @@ const preferences = (() => {
   function close() {
     if (!mayLeave()) return;
     disposeRuleSession();
+    invalidateGeneralRegistration = undefined;
     dialog().close();
     body().replaceChildren();
     actions().replaceChildren();
@@ -186,13 +187,38 @@ const preferences = (() => {
     });
   }
 
+  let loginVisibilityEpoch = 0, loginEvidenceEpoch = null, invalidateGeneralRegistration;
+  const loginReadExpired = "窗口状态已变化，本次登记结果未核实，请刷新。";
+  const unknownLogin = () => ({state:"unknown", message:loginReadExpired});
+  const loginVisible = () => window.desktopVisible !== false && !document.hidden && document.hasFocus();
+  const currentLoginVisibility = epoch => epoch === loginVisibilityEpoch && loginVisible();
+  const invalidateLoginVisibility = () => {
+    loginVisibilityEpoch++;
+    loginEvidenceEpoch = null;
+    invalidateGeneralRegistration?.();
+  };
+
+  function scopeLoginInPreferences(payload, epoch) {
+    // Only the registry observation carries a scoped review token. A late
+    // bulk settings reply can still render its unrelated preference fields.
+    loginEvidenceEpoch = payload && currentLoginVisibility(epoch) ? epoch : null;
+    return payload && loginEvidenceEpoch === null ? {...payload, login:unknownLogin()} : payload;
+  }
+  document.addEventListener("visibilitychange", invalidateLoginVisibility);
+  for (const event of ["ppm-desktop-visibility", "blur", "focus"]) {
+    window.addEventListener(event, invalidateLoginVisibility);
+  }
+
   function general() {
-    const {settings, login, tray, issue} = data;
+    const {settings, tray, issue} = data;
+    let login = currentLoginVisibility(loginEvidenceEpoch) ? data.login : unknownLogin();
+    data.login = login;
     if (issue) {
       body().append(element("p", issue, "notice"), button("备份原文件并重置", () => {
         if (!confirm("备份后重置常规设置、权限偏好和自动切换规则？外观和电源计划将保留。")) return;
         work(async () => {
-          data = await api.reset_preferences();
+          const epoch = loginVisibilityEpoch;
+          data = scopeLoginInPreferences(await api.reset_preferences(), epoch);
           el("auto-message").textContent = "";
           body().replaceChildren();
           general();
@@ -200,36 +226,127 @@ const preferences = (() => {
         });
       }));
     }
-    const registered = login.state === "on";
-    const moved = login.state === "moved";
-    const startup = toggle(registered || moved);
-    startup.disabled = !!issue || !["on", "off", "moved"].includes(login.state);
-    const status = row("Windows 登录时启动", startup, login.message);
-    function change(action) {
+    const startup = toggle(false);
+    const status = row("登记为 Windows 登录启动", startup);
+    const registration = element("p", "", "preference-note");
+    registration.id = "login-registration-evidence";
+    const description = element("p", "", "preference-note");
+    status.append(registration, description);
+    const stateLabels = new Map([
+      ["on", "已登记当前副本"], ["off", "未登记本程序"], ["moved", "已登记其他副本"],
+      ["foreign", "存在不匹配的同名条目，未改动"], ["blocked", "系统拒绝读取"],
+      ["unknown", "无法核实"], ["unavailable", "当前副本不支持登记"],
+    ]);
+    const controls = element("div", "", "actions app-actions");
+    const sameGeneralView = () => startup.isConnected && dialog().open && tab === "general";
+    const present = () => sameGeneralView() && loginVisible();
+    const current = epoch => sameGeneralView() && currentLoginVisibility(epoch);
+    const repair = button("修复登记路径", () => {
+      if (present() && login?.state === "moved" && typeof login.oldPath === "string" &&
+          typeof login.newPath === "string" &&
+          confirm("更新登录启动路径？\n\n原路径　" + login.oldPath + "\n新路径　" + login.newPath)) change("repair");
+    });
+    const refresh = button("刷新登录登记", () => {
+      if (!present()) return;
+      const epoch = loginVisibilityEpoch;
       work(async () => {
+        if (!await resample(epoch)) return sameGeneralView() ? loginReadExpired : "";
+        return ["on", "off", "moved", "foreign"].includes(login?.state)
+          ? "已重新核对登记；Windows 开关请在系统设置中查看。"
+          : "仍未能核实登录登记。Windows 开关请在系统设置中查看。";
+      });
+    });
+    const openSystem = button("在 Windows 中核对", event => {
+      if (event?.isTrusted !== true || !present() ||
+          typeof api.open_windows_startup_apps_locally !== "function") return;
+      const epoch = loginVisibilityEpoch;
+      work(async () => {
+        if (!current(epoch)) return "";
+        let outcome;
         try {
-          await api.change_login(action, login.token);
-          return action === "disable" ? "已移除本程序的登录启动项。" : "已核对 Windows 登录启动项。";
-        } finally {
-          startup.checked = registered || moved;
-          data = await api.preferences();
-          body().replaceChildren();
-          general();
+          outcome = await api.open_windows_startup_apps_locally();
+        } catch {
+          // No shell fallback, arbitrary URL, or automatic retry.
+        }
+        if (!current(epoch)) return "";
+        return outcome?.status === "requested"
+          ? "已请求打开 Windows 设置。请查看「应用 → 启动」，未更改任何开关。"
+          : "未能确认已打开。请手动进入 Windows 设置 → 应用 → 启动核对。";
+      });
+    });
+    openSystem.hidden = typeof api.open_windows_startup_apps_locally !== "function";
+    controls.append(refresh, openSystem, repair);
+    body().append(controls, element("p",
+      "登记不等于 Windows 已允许启动。请在 Windows 设置 → 应用 → 启动中查找电源计划管理器（PowerPlanManager），核对实际开关。",
+      "muted"));
+
+    const hide = toggle(settings.StartInTray);
+    row("登录后收入托盘", hide, "仅登录启动时生效。手动打开会显示已有窗口。");
+    saveField(hide, "StartInTray");
+
+    function paintLogin() {
+      const state = login?.state;
+      const registered = state === "on", moved = state === "moved";
+      const editable = !issue && typeof login?.token === "string" && login.token.length > 0;
+      startup.checked = registered || moved;
+      startup.disabled = !editable || !["on", "off", "moved"].includes(state);
+      repair.hidden = !moved;
+      repair.disabled = !editable || typeof login?.oldPath !== "string" || typeof login?.newPath !== "string";
+      registration.textContent = "登记状态：" + (stateLabels.get(state) ?? stateLabels.get("unknown")) + "。";
+      description.textContent = typeof login?.message === "string" ? login.message : "";
+      hide.disabled = !!issue || !registered || !tray;
+    }
+    function adoptLogin(next, epoch = loginVisibilityEpoch) {
+      if (!sameGeneralView()) return;
+      loginEvidenceEpoch = currentLoginVisibility(epoch) ? epoch : null;
+      data.login = login = stateLabels.has(next?.state)
+        ? next : {state:"unknown", message:"未获得可核对的登记结果。"};
+      paintLogin();
+    }
+    function expireLoginReceipt() {
+      adoptLogin(unknownLogin(), null);
+      return sameGeneralView() ? loginReadExpired : "";
+    }
+    async function resample(epoch) {
+      if (!current(epoch)) { expireLoginReceipt(); return false; }
+      let next;
+      try {
+        next = typeof api.read_login_registration_locally === "function"
+          ? await api.read_login_registration_locally() : (await api.preferences())?.login;
+      } catch {
+        // A read error contains no trustworthy registration evidence.
+      }
+      if (!current(epoch)) { expireLoginReceipt(); return false; }
+      adoptLogin(next, epoch);
+      return true;
+    }
+    function change(action) {
+      if (!present() || startup.disabled) return;
+      const epoch = loginVisibilityEpoch;
+      work(async () => {
+        if (!current(epoch)) return expireLoginReceipt();
+        try {
+          const next = await api.change_login(action, login.token);
+          if (!current(epoch)) return expireLoginReceipt();
+          if (stateLabels.has(next?.state)) adoptLogin(next, epoch);
+          else if (!await resample(epoch)) return sameGeneralView() ? loginReadExpired : "";
+          if (login?.state !== (action === "disable" ? "off" : "on")) {
+            return "未核实登记变更，请刷新登录登记后查看。";
+          }
+          return action === "disable" ? "已移除本程序的登录启动登记。" : "已核对登录启动登记。";
+        } catch (error) {
+          if (!await resample(epoch)) return sameGeneralView() ? loginReadExpired : "";
+          throw error;
         }
       });
     }
-    startup.onchange = () => change(startup.checked ? "enable" : "disable");
-    if (moved) {
-      const repair = button("修复路径", () => {
-        if (confirm("更新登录启动路径？\n\n原路径　" + login.oldPath + "\n新路径　" + login.newPath)) change("repair");
-      });
-      repair.disabled = !!issue;
-      status.append(repair);
-    }
-    const hide = toggle(settings.StartInTray);
-    hide.disabled = !!issue || !registered || !tray;
-    row("登录后收入托盘", hide, "仅登录启动时生效。手动打开会显示已有窗口。");
-    saveField(hide, "StartInTray");
+    startup.onchange = () => {
+      const enable = startup.checked;
+      paintLogin();
+      change(enable ? "enable" : "disable");
+    };
+    invalidateGeneralRegistration = () => adoptLogin(unknownLogin(), null);
+    paintLogin();
     const close = select([["exit", "退出程序"], ["tray", "收入托盘"]], settings.CloseAction);
     close.disabled = !!issue;
     close.options[1].disabled = !tray;
@@ -368,6 +485,7 @@ const preferences = (() => {
   function navigate(next, force = false) {
     if (!force && (tab === next || !mayLeave())) return;
     disposeRuleSession();
+    invalidateGeneralRegistration = undefined;
     tab = next;
     dialog().dataset.detail = String(!!tab);
     el("settings-title").textContent = narrow.matches && tab ? titles[tab] : "设置";
@@ -395,7 +513,10 @@ const preferences = (() => {
     syncMonitor();
     const requested = initial || (narrow.matches ? "" : "general");
     data = null;
-    await work(async () => { data = await api.preferences(); });
+    await work(async () => {
+      const epoch = loginVisibilityEpoch;
+      data = scopeLoginInPreferences(await api.preferences(), epoch);
+    });
     if (data && dialog().open) navigate(requested, true);
   }
 
