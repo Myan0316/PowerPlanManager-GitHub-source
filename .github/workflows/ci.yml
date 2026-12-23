@@ -7,6 +7,66 @@ permissions:
   contents: read
   actions: read
 jobs:
+  system-volume-existing-directory-fixture:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Verify an isolated complete app-data directory on the synthetic host
+        timeout-minutes: 2
+        shell: pwsh
+        working-directory: tests/python
+        env:
+          PPM_CI_RULE_SYSTEM_EXISTING_FIXTURE: '1'
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') {
+            throw 'Existing-directory fixture requires a GitHub-hosted Windows x64 runner; blocked.'
+          }
+          $verify = @'
+          import contextlib
+          import io
+          import sys
+          import unittest
+
+          name = 'test_rule_profile_win_system_existing_fixture.WindowsExistingSystemDirectoryFixtureTests.test_isolated_complete_directory_and_actual_host_profile_separately'
+          marker = 'PPM_NATIVE_RULE_SYSTEM_DIRECTORY_FIXTURE_PASS'
+          wanted = {f'{marker} scope=isolated_empty_fixture status=observed_directory cleanup=confirmed real_app_data={status}\n'
+                    for status in ('observed_directory', 'parent_only')}
+          loader = unittest.TestLoader()
+          prepare_out, prepare_errors = io.StringIO(), io.StringIO()
+          try:
+              with contextlib.redirect_stdout(prepare_out), contextlib.redirect_stderr(prepare_errors):
+                  suite = loader.loadTestsFromName(name)
+                  tests = list(suite)
+                  exact = len(tests) == 1 and isinstance(tests[0], unittest.TestCase) and tests[0].id() == name
+          except (Exception, SystemExit):
+              raise SystemExit('The exact native existing-directory fixture test could not be loaded cleanly; not verified.') from None
+          if loader.errors or prepare_out.getvalue() or prepare_errors.getvalue() or not exact:
+              raise SystemExit('The exact native existing-directory fixture test could not be loaded cleanly; not verified.')
+          observed, test_errors, diagnostics = io.StringIO(), io.StringIO(), io.StringIO()
+          runner = unittest.TextTestRunner(stream=diagnostics, verbosity=2)
+          try:
+              with contextlib.redirect_stdout(observed), contextlib.redirect_stderr(test_errors):
+                  result = runner.run(suite)
+          except (Exception, SystemExit):
+              raise SystemExit('The native existing-directory fixture test could not finish; not verified.') from None
+          # Preserve real unittest diagnostics, but do not forward a trace or
+          # description containing a string that could masquerade as evidence.
+          if marker in diagnostics.getvalue():
+              raise SystemExit('The native test diagnostics contained evidence-like output; not verified.')
+          sys.stderr.write(diagnostics.getvalue())
+          if result.testsRun != 1 or result.skipped or result.expectedFailures or not result.wasSuccessful():
+              raise SystemExit('The native fixture was blocked or did not pass. RUNNER_TEMP must be on the same system volume and owned by the executing user; no alternate path is tried.')
+          if observed.getvalue() not in wanted or test_errors.getvalue():
+              raise SystemExit('The native test did not emit a single exact expected evidence line; not verified.')
+          sys.stdout.write(observed.getvalue())
+          '@
+          python -B -X utf8 -c $verify
+          exit $LASTEXITCODE
   owned-hard-affinity-inheritance-acceptance:
     runs-on: windows-latest
     timeout-minutes: 5
