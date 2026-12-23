@@ -1,9 +1,11 @@
 import ctypes
+from ctypes import wintypes
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 import support
+from core import processes
 from desktop.app_priority_inspector import PriorityInspector, _Windows
 
 
@@ -15,11 +17,22 @@ class AppPriorityTests(unittest.TestCase):
         self.win.priority.return_value = 0x4000
         self.scan = Mock(return_value=[(10, 11, 1, "same.exe", "First"), (20, 21, 2, "same.exe", "Second")])
         self.clock = Mock(return_value=20)
-        self.port = PriorityInspector(native=lambda: self.win, enumerate_windows=self.scan, clock=self.clock)
+        self.timers = []
+
+        def make_timer(delay, callback, args):
+            timer = Mock()
+            timer.fire = lambda: callback(*args)
+            self.timers.append(timer)
+            self.assertEqual(delay, 60)
+            return timer
+
+        self.make_timer = Mock(side_effect=make_timer)
+        self.port = PriorityInspector(native=lambda: self.win, enumerate_windows=self.scan, clock=self.clock,
+                                      make_timer=self.make_timer)
 
     def test_visible_same_name_instances_keep_separate_read_only_handles(self):
         result = self.port.refresh()
-        self.scan.assert_called_once_with(limit=32)
+        self.scan.assert_called_once_with(limit=32, strict=True)
         self.assertEqual([call.args for call in self.win.open.call_args_list],
                          [(0x101000, False, 1), (0x101000, False, 2)])
         self.assertEqual([row["title"] for row in result["choices"]], ["First", "Second"])
@@ -68,6 +81,64 @@ class AppPriorityTests(unittest.TestCase):
         self.assertEqual((len(result["choices"]), self.win.open.call_count), (32, 32))
         self.port.close(result["view"])
         self.assertEqual(self.win.close.call_count, 32)
+
+    def test_timer_releases_without_observe_and_stale_callback_cannot_release_newer_view(self):
+        old = self.port.refresh()["view"]
+        newer = self.port.refresh()["view"]
+        self.timers[0].cancel.assert_called_once_with()
+        self.timers[1].start.assert_called_once_with()
+        self.timers[0].fire()
+        self.port.close(old)
+        self.assertEqual(self.win.close.call_count, 2)
+        self.clock.return_value = 80
+        self.timers[1].fire()
+        self.assertEqual(self.win.close.call_count, 4)
+        self.win.priority.assert_not_called()
+        self.assertEqual(self.port.observe(newer, 0), {"status": "unavailable"})
+        self.port.close()  # shutdown must be idempotent
+        self.assertEqual(self.win.close.call_count, 4)
+
+    def test_timer_creation_start_loss_and_lifecycle_race_refuse_and_close(self):
+        for failure in ("factory", "start", "hidden"):
+            with self.subTest(failure=failure):
+                self.setUp()
+                allow = Mock(side_effect=[True, failure != "hidden"])
+                if failure == "factory":
+                    self.make_timer.side_effect = OSError("no timer")
+                elif failure == "start":
+                    self.make_timer.side_effect = None
+                    self.make_timer.return_value.start.side_effect = RuntimeError("no thread")
+                self.assertEqual(self.port.refresh(allowed=allow), {"status": "unavailable"})
+                self.assertEqual(self.win.close.call_count, 2)
+                self.port.close()
+                self.assertEqual(self.win.close.call_count, 2)
+
+    def test_strict_enum_failure_is_not_a_successful_empty_list(self):
+        api = {"user32": Mock(), "dwmapi": None, "get_long": Mock(return_value=0), "enum_proc": lambda fn: fn}
+        user = api["user32"]
+        user.EnumWindows.return_value = 0
+        with patch.object(processes, "_load", return_value=api), patch.object(processes, "_snapshot", return_value={}):
+            with self.assertRaises(OSError):
+                processes._desktop_windows(strict=True, limit=32)
+            self.assertEqual(processes.desktop_apps(), [])  # unchanged legacy behavior
+            user.EnumWindows.return_value = 1
+            self.assertEqual(processes._desktop_windows(strict=True, limit=32), [])
+
+    def test_intentional_native_stop_at_limit_is_not_a_failure(self):
+        user = Mock()
+        user.GetWindow.return_value = 0
+        user.GetWindowTextLengthW.return_value = 4
+        user.GetWindowTextW.side_effect = lambda _, buffer, ___: setattr(buffer, "value", "view")
+
+        def owner(_, output):
+            ctypes.cast(output, ctypes.POINTER(wintypes.DWORD)).contents.value = 123
+            return 456
+
+        user.GetWindowThreadProcessId.side_effect = owner
+        user.EnumWindows.side_effect = lambda callback, _: callback(7, 0)
+        api = {"user32": user, "dwmapi": None, "get_long": lambda *_: 0, "enum_proc": lambda fn: fn}
+        with patch.object(processes, "_load", return_value=api), patch.object(processes, "_snapshot", return_value={123: "app.exe"}):
+            self.assertEqual(processes._desktop_windows(strict=True, limit=1), [(7, 456, 123, "app.exe", "view")])
 
     def test_native_bindings_are_limited_to_queries(self):
         names = []

@@ -4,7 +4,7 @@ import ctypes
 from ctypes import wintypes
 from itertools import islice
 import ntpath
-from threading import Lock
+from threading import Lock, Timer
 from time import monotonic
 from uuid import uuid4
 
@@ -63,17 +63,23 @@ class _Windows:
 class PriorityInspector:
     """Keeps bounded handles for a short local view, never reopens on selection."""
 
-    def __init__(self, *, native=_Windows, enumerate_windows=processes._desktop_windows, clock=monotonic):
+    def __init__(self, *, native=_Windows, enumerate_windows=processes._desktop_windows, clock=monotonic,
+                 make_timer=Timer):
         self._native = native
         self._enumerate = enumerate_windows
         self._clock = clock
+        self._make_timer = make_timer
         self._lock = Lock()
         self._view = None
+        self._timer = None
         self._rows = []
 
     def _clear(self):
         rows, self._rows = self._rows, []
         self._view = None
+        timer, self._timer = self._timer, None
+        if timer is not None:
+            timer.cancel()
         for api, handle, _, _ in rows:
             if handle:
                 api.close(handle)
@@ -83,13 +89,15 @@ class PriorityInspector:
             if view is None or (type(view) is str and self._view and view == self._view[0]):
                 self._clear()
 
-    def refresh(self):
+    def refresh(self, *, allowed=lambda: True):
         with self._lock:
+            if not allowed():
+                return dict(_UNKNOWN)
             self._clear()
             try:
                 api = self._native()
                 choices = []
-                for row in islice(self._enumerate(limit=LIMIT), LIMIT):
+                for row in islice(self._enumerate(limit=LIMIT, strict=True), LIMIT):
                     _, _, pid, name, title = row
                     handle = api.open(_QUERY_AND_WAIT, False, pid)
                     try:
@@ -105,9 +113,16 @@ class PriorityInspector:
                             api.close(handle)
                         raise
                 view = uuid4().hex
+                if not allowed():
+                    self._clear()
+                    return dict(_UNKNOWN)
                 self._view = (view, self._clock() + 60)
+                timer = self._make_timer(60, self.close, args=(view,))
+                self._timer = timer
+                timer.daemon = True
+                timer.start()
                 return {"status": "ready", "view": view, "choices": choices, "limit": LIMIT}
-            except (OSError, AttributeError, ValueError):
+            except Exception:
                 self._clear()
                 return dict(_UNKNOWN)
 

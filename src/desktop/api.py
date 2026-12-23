@@ -237,14 +237,8 @@ class PlanApi:
         return preview_cpu_coordinates(shown, selected, read=self.get_cpu_topology)
 
     def list_priority_apps(self):
-        if self._closing or not self._desktop_visible or self._workspace != "pro":
-            return {"status": "unavailable"}
-        result = self._priority_inspector.refresh()
-        if self._closing or not self._desktop_visible or self._workspace != "pro":
-            if result.get("view"):
-                self._priority_inspector.close(result["view"])
-            return {"status": "unavailable"}
-        return result
+        return self._priority_inspector.refresh(
+            allowed=lambda: not self._closing and self._desktop_visible and self._workspace == "pro")
 
     def read_app_priority(self, view, index):
         if self._closing or not self._desktop_visible or self._workspace != "pro":

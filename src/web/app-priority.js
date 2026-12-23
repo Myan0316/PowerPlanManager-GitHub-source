@@ -6,8 +6,8 @@
   const labels = new Map([["idle", "空闲"], ["below_normal", "低于正常"], ["normal", "正常"],
                           ["above_normal", "高于正常"], ["high", "高"], ["realtime", "实时"]]);
   const bridge = () => window.pywebview?.api;
-  const local = () => panel.open && document.documentElement.dataset.mode === "pro";
-  let generation = 0, currentView;
+  const local = () => panel.open && document.documentElement.dataset.mode === "pro" && window.desktopVisible !== false;
+  let generation = 0, currentView, scanning;
 
   function release(view) {
     if (typeof view === "string") bridge()?.close_priority_view?.(view)?.catch(() => {});
@@ -31,9 +31,17 @@
     }
     const request = generation;
     reload.disabled = true;
-    status.textContent = "正在扫描可见窗口…";
+    status.textContent = scanning ? "等待上次扫描结束。若一直未完成，请完全退出应用后重开。" : "正在扫描可见窗口…";
+    // Serialize host admissions, not just paints. Starting B before A has
+    // replied would let a delayed A replace B's native view after reopen.
+    const work = Promise.resolve(scanning).catch(() => {}).then(() => {
+      if (request !== generation || !local()) return null;
+      status.textContent = "正在扫描可见窗口…";
+      return bridge().list_priority_apps();
+    });
+    scanning = work;
     try {
-      const reply = await bridge().list_priority_apps();
+      const reply = await work;
       if (request !== generation || !local()) { release(reply?.view); return; }
       if (reply?.status !== "ready" || typeof reply.view !== "string" || !Array.isArray(reply.choices)) {
         release(reply?.view);
@@ -45,16 +53,17 @@
       for (const item of reply.choices) {
         if (!Number.isSafeInteger(item?.index) || item.index < 0 || typeof item.name !== "string" ||
             typeof item.title !== "string") continue;
-        const option = new Option(`${item.title} (${item.name})${item.readable === true ? "" : " · 无法读取"}`, item.index);
+        const option = new Option(`${list.options.length}. ${item.title} (${item.name})${item.readable === true ? "" : " · 无法读取"}`, item.index);
         option.disabled = item.readable !== true;
         list.append(option);
       }
       list.disabled = list.options.length < 2;
-      status.textContent = list.disabled ? "没有可列出的应用窗口。" : "选择窗口后，再点击读取。";
+      status.textContent = list.disabled ? "没有可列出的应用窗口。" : "选择窗口后，再点击读取。编号仅用于区分本次扫描结果。";
       if (reply.choices.length === reply.limit) status.textContent += "仅列出首批窗口。";
     } catch {
       if (request === generation && local()) status.textContent = "暂时无法扫描可见窗口。";
     } finally {
+      if (scanning === work) scanning = undefined;
       if (request === generation && local()) reload.disabled = false;
     }
   }
@@ -96,4 +105,10 @@
     reset();
     if (document.documentElement.dataset.mode === "pro") el("more-tools").focus();
   });
+  function closeIfUnavailable() {
+    if (panel.open && !local()) { panel.close(); reset(); }
+  }
+  window.addEventListener("ppm-desktop-visibility", closeIfUnavailable);
+  new MutationObserver(closeIfUnavailable).observe(document.documentElement,
+    {attributes: true, attributeFilter: ["data-mode"]});
 })();

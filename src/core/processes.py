@@ -136,15 +136,18 @@ def _is_cloaked(dwmapi, hwnd):
     return result == 0 and value.value != 0
 
 
-def _desktop_windows(*, limit=None):
+def _desktop_windows(*, limit=None, strict=False):
     api = _load()
     user32, dwmapi, get_long = api["user32"], api["dwmapi"], api["get_long"]
     pids = _snapshot()
     own = pids.get(os.getpid()) or os.path.basename(sys.executable).lower()
     excluded = SHELL_PROCESSES | {own}
     found = []
+    limit_stop = False
+    callback_failed = False
 
     def visit(hwnd, _lparam):
+        nonlocal limit_stop, callback_failed
         try:
             if not user32.IsWindowVisible(hwnd) or user32.GetWindow(hwnd, GW_OWNER):
                 return True
@@ -172,13 +175,18 @@ def _desktop_windows(*, limit=None):
                 return True
             found.append((hwnd, thread, pid.value, name, title))
             if limit is not None and len(found) >= limit:
+                limit_stop = True
                 return False
         except Exception:  # never let a callback exception escape into Win32
-            pass
+            if strict:
+                callback_failed = True
+                return False
         return True
 
     callback = api["enum_proc"](visit)
-    user32.EnumWindows(callback, 0)
+    completed = user32.EnumWindows(callback, 0)
+    if strict and (callback_failed or (not completed and not limit_stop)):
+        raise OSError("visible window enumeration did not complete")
     return found
 
 

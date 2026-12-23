@@ -504,6 +504,7 @@ window.desktopEvent = async event => {
   if (event.type === "visibility") {
     const wasHidden = window.desktopVisible === false;
     window.desktopVisible = event.visible;
+    window.dispatchEvent?.(new Event("ppm-desktop-visibility"));
     syncMonitor();
     if (!event.visible) {
       monitorStart = monitorSession = null;

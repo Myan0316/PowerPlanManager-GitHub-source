@@ -233,7 +233,7 @@ function fixture() {
       const audit = window.priorityAudit = {lists:0, reads:[], closes:[], pending:[]};
       window.pywebview.api.list_priority_apps = async () => ({status:"ready", view:`view${++audit.lists}`, limit:32,
         choices:[{index:0, name:"same.exe", title:"窗口 A", readable:true},
-                 {index:1, name:"same.exe", title:"窗口 B", readable:true},
+                 {index:1, name:"same.exe", title:"窗口 A", readable:true},
                  {index:2, name:"protected.exe", title:"受保护窗口", readable:false}]});
       window.pywebview.api.read_app_priority = (...args) => new Promise(resolve => {
         audit.reads.push(args);
@@ -251,6 +251,8 @@ function fixture() {
     await priorityEntry.focus();
     await page.keyboard.press("Enter");
     await priorityStatus.getByText("选择窗口后，再点击读取。").waitFor();
+    assert.deepEqual((await priorityList.getByRole("option").allTextContents()).slice(1, 3),
+                     ["1. 窗口 A (same.exe)", "2. 窗口 A (same.exe)"]);
     assert.ok(await priorityList.getByRole("option", {name:/受保护窗口/}).isDisabled());
     await priorityList.selectOption("0");
     assert.equal(await page.evaluate(() => priorityAudit.reads.length), 0);
@@ -282,6 +284,39 @@ function fixture() {
     await priorityPanel.waitFor({state:"hidden"});
     await page.waitForFunction(() => priorityAudit.closes.length === 2);
     assert.deepEqual(await page.evaluate(() => priorityAudit.closes), ["view1", "view2"]);
+    // A is issued but held before entering the host. Reopen B first in the
+    // renderer; B must not enter the host while A is still outstanding.
+    await page.evaluate(() => {
+      const audit = window.priorityAudit;
+      const listApps = window.pywebview.api.list_priority_apps;
+      audit.attempts = 0;
+      window.pywebview.api.list_priority_apps = () => {
+        audit.attempts++;
+        if (audit.attempts === 1) return new Promise(resolve => { audit.enterA = () => listApps().then(resolve); });
+        return listApps();
+      };
+      document.getElementById("tools-menu").showModal();
+      document.getElementById("show-app-priority").click();
+    });
+    await page.waitForFunction(() => priorityAudit.attempts === 1);
+    await page.evaluate(() => {
+      document.getElementById("app-priority-dialog").close();
+      document.getElementById("tools-menu").showModal();
+      document.getElementById("show-app-priority").click();
+    });
+    await priorityStatus.getByText(/等待上次扫描结束/).waitFor();
+    await page.clock.fastForward(61_000);
+    assert.deepEqual(await page.evaluate(() => [priorityAudit.attempts, priorityAudit.lists]), [1, 2]);
+    await page.evaluate(() => priorityAudit.enterA());
+    await priorityStatus.getByText("选择窗口后，再点击读取。").waitFor();
+    await priorityList.selectOption("0");
+    await priorityRead.click();
+    assert.deepEqual(await page.evaluate(() => priorityAudit.reads.at(-1)), ["view4", 0]);
+    await page.evaluate(() => priorityAudit.pending[4]({status:"available", priority:"normal"}));
+    await priorityStatus.getByText("当前进程优先级：正常。").waitFor();
+    await page.evaluate(() => window.desktopEvent({type:"visibility", visible:false}));
+    await priorityPanel.waitFor({state:"hidden"});
+    await page.waitForFunction(() => priorityAudit.closes.includes("view4"));
     assert.deepEqual(await page.evaluate(() => window.fixture.operations.map(item => item[0])), ["appearance"]);
     assert.deepEqual(errors, []);
     console.log("Read-only CPU topology UI: keyboard, narrow layout, multi-group, unknown labels, reload and stale/failure checks passed.");
