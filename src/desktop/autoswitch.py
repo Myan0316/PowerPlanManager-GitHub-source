@@ -116,6 +116,8 @@ class AutoSwitcher:
         self._issue = ""
         self._round = 0
         self._manual_generation = 0
+        self._configuration_generation = 0
+        self._handed_off = False
         self._reset_round()
 
     # ------------------------------------------------------------------ state
@@ -185,6 +187,8 @@ class AutoSwitcher:
         config = app_settings.validate_autoswitch(auto_settings)
         with self._lock:
             was_enabled = self._config["Enabled"]
+            if config != self._config:
+                self._configuration_generation += 1
             self._config = config
             self._issue = ""
             engaged = self._engaged
@@ -518,10 +522,36 @@ class AutoSwitcher:
                     "previous": set_plan if restore_plan else None, "switched": switched,
                     "message": "触发进程已全部退出，已恢复电源计划。"})
 
+    def handoff_evidence(self):
+        """Internal snapshot captured under the shared desktop operation guard."""
+        with self._lock:
+            return (self._configuration_generation, self._round, self._engaged,
+                    self._set_plan, self._restore_target(), self._overridden)
+
+    def fence_idle_handoff(self, timeout=0.25):
+        """Permanently disarm this idle legacy writer; never restore or restart.
+
+        Caller must hold the shared operation guard. Timeout/uncertain exit
+        leaves the fence closed, but does not establish successful quiescence.
+        """
+        with self._write_lock, self._lock:
+            if self._engaged:
+                raise RuntimeError("An engaged legacy round requires an explicit decision.")
+            self._handed_off = True
+            self._stop.set()
+        self.stop(timeout=timeout)
+        if not self.handoff_quiescent():
+            raise RuntimeError("Legacy worker exit could not be confirmed.")
+
+    def handoff_quiescent(self):
+        with self._lock:
+            return (self._handed_off and self._stop.is_set() and not self._engaged
+                    and self._thread is None)
+
     # ---------------------------------------------------------------- thread
     def start(self):
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
+            if self._handed_off or (self._thread is not None and self._thread.is_alive()):
                 return
             self._stop.clear()
             self._thread = threading.Thread(
