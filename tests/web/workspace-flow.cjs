@@ -1451,9 +1451,9 @@ function geometry(scale) {
     assert.deepEqual(await read("writes"),beforeTrial);
     assert.deepEqual(await read("rules"),[]);
     dismissNext.add(p);
-    await settingsDialog.getByRole("button",{name:"载入编辑 晚间游戏"}).click();
+    await settingsDialog.getByRole("button",{name:"载入为副本 晚间游戏"}).click();
     assert.equal(await settingsDialog.getByRole("textbox",{name:"独立草稿名称"}).inputValue(),"");
-    await settingsDialog.getByRole("button",{name:"载入编辑 晚间游戏"}).click();
+    await settingsDialog.getByRole("button",{name:"载入为副本 晚间游戏"}).click();
     await settingsDialog.getByText("已载入为未启用的编辑草稿，当前规则未改变。",{exact:true}).waitFor();
     assert.equal(await p.locator("#rule-enabled").isChecked(),false);
     assert.deepEqual(await read("rules"),[]);
@@ -2434,9 +2434,11 @@ function geometry(scale) {
           if(result==="cancelled") return {status:"cancelled"};
           if(result==="invalid") return {status:"blocked",reason:"unsupported_backup_version"};
           const response={status:"preview_ready",read_only:true,persisted:false,scope:"redacted",can_review_count:1,needs_review_count:1,
-            rows:[{order:1,state:"can_review_as_new",target_state:"verified",restore_state:"previous",target_id:fixture.plans[0].id},
+            rows:[{order:1,state:"can_review_as_new",target_state:"verified",restore_state:"previous",target_id:fixture.plans[0].id,
+                   path_count:0,local_label:{name:"规则 1",filenames:["game.exe"]}},
                   {order:2,state:"needs_review",target_state:"missing",restore_state:"unverified",path_count:1,
-                   target_id:fixture.plans[2].id,issues:["paths_unverified","local_name_conflict"],privatePath:"C:\\private\\ignored.exe"}]};
+                   target_id:fixture.plans[2].id,issues:["paths_unverified","local_name_conflict"],
+                   local_label:{name:"不显示的路径草稿",filenames:["ignored.exe"]},privatePath:"C:\\private\\ignored.exe"}]};
           if(result==="fresh") {
             response.can_review_count=2;
             response.rows.push({order:3,state:"can_review_as_new",target_state:"verified",restore_state:"previous"});
@@ -2517,7 +2519,9 @@ function geometry(scale) {
       await migration.getByText(/排除的完整路径规则无法恢复/).waitFor();
       await migration.getByText(/GUID 在本机不存在/).waitFor();
       await migration.getByText(/完整路径未核对/).waitFor();
-      assert.equal(await migration.getByText(/ignored.exe/).count(),0);
+      await migration.getByText("备份中的匿名名称：规则 1",{exact:true}).waitFor();
+      await migration.getByText("匹配文件名：game.exe",{exact:true}).waitFor();
+      assert.equal(await migration.getByText(/ignored.exe|不显示的路径草稿/).count(),0);
       assert.deepEqual(await migration.getByRole("button").allTextContents(),["从备份预览迁移"]);
       const anyMigration = migration.getByText(/可作为新草稿核对/);
       const changeVisibility = kind => backupPage.evaluate(async trigger=>{
@@ -2669,7 +2673,8 @@ function geometry(scale) {
           inventory_verified:true,local_drafts_verified:true,load_review_id:"mock-mapping",
           local_mapping_plans:fixture.plans.map(({id,name})=>({id,name})),
           rows:[{order:1,state:"needs_review",target_state:"missing",restore_state:"missing",path_count:0,
-            target_id:target,restore_id:restore,editor_mapping_available:true,issues:["target_missing","restore_missing"]}],
+            target_id:target,restore_id:restore,editor_mapping_available:true,issues:["target_missing","restore_missing"],
+            local_label:{name:"规则 1",filenames:["game.exe"]}}],
         });
         api.load_mapped_rule_draft_from_backup=async (...args)=>{
           fixture.mappedLoads.push(args);
@@ -2680,6 +2685,7 @@ function geometry(scale) {
         };
       });
       await pick.click();
+      await migration.getByText("匹配文件名：game.exe",{exact:true}).waitFor();
       const mapTarget=migration.getByLabel("选择替代目标计划");
       const mapRestore=migration.getByLabel("选择替代恢复计划");
       const mapLoad=migration.getByRole("button",{name:"按映射载入第 1 条为停用草稿"});
@@ -2709,7 +2715,8 @@ function geometry(scale) {
         const api=pywebview.api;
         fixture.batchSaves=[];
         const compatible=order=>({order,state:"can_review_as_new",enabled:false,path_count:0,issues:[],
-          target_state:"verified",target_id:fixture.plans[0].id,restore_state:"previous"});
+          target_state:"verified",target_id:fixture.plans[0].id,restore_state:"previous",
+          local_label:order===1?{name:"游戏草稿",filenames:["game.exe"]}:{name:"渲染草稿",filenames:["render.exe"]}});
         api.preview_rule_draft_backup_import=async ()=>({status:"preview_ready",read_only:true,persisted:false,
           scope:"complete",can_review_count:2,needs_review_count:1,load_review_id:"mock-selected-batch",
           inventory_verified:true,local_drafts_verified:true,
@@ -2728,6 +2735,7 @@ function geometry(scale) {
       await draftName.fill("保留尚未另存的规则名称");
       for (const status of [/已取消，没有批量另存/, /无法核对批量另存结果.*不要直接重试/, /已另存 2 条停用草稿/]) {
         await pick.click();
+        await migration.getByText("备份规则：渲染草稿",{exact:true}).waitFor();
         assert.equal(await firstBatch.isChecked(),false);
         assert.equal(await lastBatch.isChecked(),false);
         assert.equal(await migration.getByRole("checkbox",{name:"批量选择第 2 条",exact:true}).count(),0);

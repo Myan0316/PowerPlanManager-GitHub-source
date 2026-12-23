@@ -924,7 +924,7 @@ const preferences = (() => {
           const targetName = plans.find(plan => plan.id === rule.target)?.name || "目标待核对";
           const item = element("li", "优先级 " + rule.order + " · " + rule.name + " · " + targetName + " · " + rule.matches.length + " 个匹配项");
           const hasPath = rule.matches.some(m => m.kind === "path");
-          const load = button(hasPath ? "载入路径副本" : "载入编辑", () => {
+          const load = button(hasPath ? "载入路径副本" : "载入为副本", () => {
             if (hasPath) return pathDraft?.load(rule, book);
             if (importedDraft) return note("请先另存或放弃已载入的备份草稿。当前编辑未改变。");
             if (dirty && !confirm("用这份草稿替换尚未保存的编辑内容？当前运行的规则不会改变。")) return;
@@ -938,7 +938,7 @@ const preferences = (() => {
             updateNames(rule.matches.map(m => m.value));
             note("已载入为未启用的编辑草稿，当前规则未改变。");
           });
-          load.setAttribute("aria-label", (hasPath ? "载入路径副本 " : "载入编辑 ") + rule.name);
+          load.setAttribute("aria-label", (hasPath ? "载入路径副本 " : "载入为副本 ") + rule.name);
           if (hasPath) {
             load.disabled = !pathDraft;
             item.append(element("span", " · 含完整路径，当前版本不能启用。"));
@@ -1266,8 +1266,18 @@ const preferences = (() => {
               }
               for (const row of result.rows) {
                 const item = element("li");
-                item.append(element("strong", `第 ${row.order} 位 · ${row.state === "can_review_as_new" ? "可核对" : "待核"}`),
-                  element("p", `目标计划：${reference[row.target_state] || "待核"}${guid(row.target_id)}`),
+                item.append(element("strong", `第 ${row.order} 位 · ${row.state === "can_review_as_new" ? "可核对" : "待核"}`));
+                const label = row.local_label;
+                if (row.path_count === 0 && ["redacted", "complete"].includes(result.scope) &&
+                    typeof label?.name === "string" && label.name.trim() && [...label.name].length <= 64 &&
+                    !/[\\/:\p{C}]/u.test(label.name) &&
+                    Array.isArray(label.filenames) && label.filenames.length > 0 && label.filenames.length <= 64 &&
+                    label.filenames.every(name => typeof name === "string" &&
+                      /^[\p{L}\p{N}_ .()\-\[\]+&]{1,100}\.exe$/iu.test(name))) {
+                  item.append(element("p", (result.scope === "redacted" ? "备份中的匿名名称：" : "备份规则：") + label.name),
+                    element("p", "匹配文件名：" + label.filenames.join("、")));
+                }
+                item.append(element("p", `目标计划：${reference[row.target_state] || "待核"}${guid(row.target_id)}`),
                   element("p", `恢复计划：${reference[row.restore_state] || "待核"}${guid(row.restore_id)}`));
                 if (row.path_count) item.append(element("p", `${row.path_count} 个完整路径匹配待人工核对。`));
                 for (const code of row.issues || []) if (issueText[code]) item.append(element("p", issueText[code]));

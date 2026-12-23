@@ -146,11 +146,14 @@ def preview_local_import(*, native_pick, visible_epoch, draft_source, read_inven
     if local is not None and (local_bytes is None or local.interval_seconds == backup.book.interval_seconds):
         batch_limit = MAX_RULES - max((row.order for row in local.rules), default=0)
     for row in view["rows"]:
-        if (batch_limit >= 2 and not set(row["issues"]) - {"capacity_conflict"}
-                and single_editor_draft(backup, row["order"], plan_ids) is not None):
+        batch_candidate = batch_limit >= 2 and not set(row["issues"]) - {"capacity_conflict"}
+        projection = None
+        if batch_candidate or row["state"] == "can_review_as_new":
+            projection = single_editor_draft(backup, row["order"], plan_ids)
+        if batch_candidate and projection is not None:
             batch.add(row["order"])
         if row["state"] == "can_review_as_new":
-            if single_editor_draft(backup, row["order"], plan_ids) is not None:
+            if projection is not None:
                 allowed.add(row["order"])
                 row["editor_load_available"] = True
             else:
@@ -162,9 +165,15 @@ def preview_local_import(*, native_pick, visible_epoch, draft_source, read_inven
             # A projection using the original IDs verifies that plan
             # absence is the only obstacle; it makes no mapping choice.
             originals = {row["target_id"], row["restore_id"]} - {None}
-            if single_editor_draft(backup, row["order"], plan_ids | originals) is not None:
+            projection = single_editor_draft(backup, row["order"], plan_ids | originals)
+            if projection is not None:
                 row["editor_mapping_available"] = True
                 mapped.add(row["order"])
+        if projection is not None:
+            # Local native-picker presentation only. The verified projection
+            # excludes paths and path-like titles; export/core previews stay redacted.
+            row["local_label"] = {"name": projection["draft_name"],
+                                  "filenames": projection["draft"]["Processes"]}
     if mapped:
         view["local_mapping_plans"] = [{"id": guid, "name": name} for guid, name in inventory[0]]
     if len(batch) < 2:

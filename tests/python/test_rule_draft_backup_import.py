@@ -206,8 +206,9 @@ class DesktopBackupImportTests(unittest.TestCase):
         result = self.api.preview_rule_draft_backup_import()
         self.assertEqual(result["status"], "preview_ready", result)
         self.assertEqual([row["order"] for row in result["rows"] if row.get("editor_load_available")], [1])
-        self.assertNotIn("游戏草稿", repr(result))
-        self.assertNotIn("game.exe", repr(result))
+        self.assertEqual(result["rows"][0]["local_label"], {"name": "游戏草稿", "filenames": ["game.exe"]})
+        self.assertNotIn("local_label", result["rows"][1])
+        self.assertNotIn("render.exe", repr(result))
         return result["load_review_id"]
 
     def test_explicit_selection_releases_only_one_exact_disabled_editor_payload(self):
@@ -237,6 +238,7 @@ class DesktopBackupImportTests(unittest.TestCase):
             note = self.api.preview_rule_draft_backup_import()
             self.assertEqual([row["order"] for row in note["rows"] if row.get("editor_mapping_available")], [1])
             self.assertEqual([(p["id"], p["name"]) for p in note["local_mapping_plans"]], [(A, "日常"), (B, "游戏")])
+            self.assertEqual(note["rows"][0]["local_label"], {"name": "游戏草稿", "filenames": ["game.exe"]})
             self.assertFalse(self.draft.exists())
             return note["load_review_id"]
 
@@ -318,8 +320,8 @@ class DesktopBackupImportTests(unittest.TestCase):
         raw, local, payload = self.batch_fixture()
         result = self.api.preview_rule_draft_backup_import()
         self.assertEqual(result["batch"], {"orders": [1, 5], "limit": 2, "interval_seconds": 4})
-        self.assertNotIn("第二条", repr(result))
-        self.assertNotIn("render.exe", repr(result))
+        self.assertEqual(result["rows"][-1]["local_label"], {"name": "第二条", "filenames": ["render.exe"]})
+        self.assertNotIn("local_label", result["rows"][1])
         token = result["load_review_id"]
 
         with patch.object(self.api, "_native_rule_session_confirmation", return_value=True) as confirm:
@@ -429,6 +431,7 @@ class DesktopBackupImportTests(unittest.TestCase):
                 view = self.api.preview_rule_draft_backup_import()
                 self.assertEqual(view["can_review_count"], 0)
                 self.assertNotIn("load_review_id", view)
+                self.assertNotIn("local_label", view["rows"][0])
                 self.assertIn("local_id_conflict" if condition == "id" else "editor_cannot_preserve",
                               view["rows"][0]["issues"])
 
