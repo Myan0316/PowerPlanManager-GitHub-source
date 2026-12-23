@@ -1,24 +1,18 @@
-"""One-use initial hard-affinity launcher for a locally trusted EXE.
+"""Private native adapter for the fixed standalone affinity launcher.
 
-A product adapter, but not an enabled entry point. In particular it is not a
-Windows service, bridge, CLI command, broker or new production route. The gate
-is hard-coded off pending ordinary-token and packaged, interactive acceptance.
-The gate is not an identity check. Before enabling, establish the fixed trusted
-dedicated launcher image and startup mode, and enforce parent/worker ownership
-and one-shot admission across process loss or replacement. The local lock
-only guards one process. The mask and DLL search change affect the *calling*
-process, so the GUI, CLI, and main executable's ordinary startup must never
-call this adapter.
+There is no public function that starts a program. The standalone host owns
+the release gates, fixed image and startup checks, native logical-processor
+selection and one-shot session admission. The mask and DLL search change
+affect the *calling* process, so normal GUI, CLI and startup never call this
+adapter. The private transaction is independently tested with injected ports.
 """
 
 import ctypes as C
 from dataclasses import dataclass
 from enum import Enum
+from math import isfinite
 import os
 from subprocess import list2cmdline
-import sys
-import sysconfig
-from threading import Lock
 from time import monotonic
 
 from desktop import local_initial_affinity_image as image
@@ -34,7 +28,6 @@ _MAX_MASK = 0xFFFFFFFFFFFFFFFF
 _CONSENT_SECONDS = 45
 _IDYES, _IDNO = 6, 7
 _RELEASE_ENABLED = False   # No env/CLI/bridge override.
-_LOCK, _ATTEMPTED = Lock(), False
 
 
 class LaunchStatus(Enum):
@@ -256,7 +249,11 @@ class _Windows:
         return image._close(self._k, handles)
 
 
-def _attempt(native, processor, *, clock=monotonic):
+def _attempt(native, processor, *, clock=monotonic, session_deadline=None, expected_initial=None):
+    def elapsed():
+        now = clock()
+        image._require(isfinite(now) and (session_deadline is None or now < session_deadline))
+        return now
     if type(processor) is not int or not 0 <= processor < 64:
         return LaunchStatus.NOT_STARTED
     bit = 1 << processor
@@ -264,12 +261,15 @@ def _attempt(native, processor, *, clock=monotonic):
     status = LaunchStatus.NOT_STARTED
     child = _ProcessInformation()
     try:
+        if session_deadline is not None:
+            image._require(isfinite(session_deadline))
+            elapsed()
         initial = native.context()
-        image._require(initial.current & bit == bit)
+        image._require(initial.current & bit == bit and (expected_initial is None or initial == expected_initial))
         picked = native.choose()
         if picked is None:
             return LaunchStatus.CANCELLED
-        deadline = clock() + _CONSENT_SECONDS
+        deadline = elapsed() + _CONSENT_SECONDS
         consent = native.consent(picked, processor)
         image._require(type(consent) is bool)
         if not consent:
@@ -277,12 +277,12 @@ def _attempt(native, processor, *, clock=monotonic):
             # result before knowing whether owned image handles closed.
             status = LaunchStatus.CANCELLED
         else:
-            image._require(clock() < deadline and native.context() == initial)
+            image._require(elapsed() < deadline and native.context() == initial)
             dispatch = native.prepare(picked)
             native.select(bit)
             native.recheck(picked)
             image._require(native.context() == _Context(initial.token, bit, initial.system)
-                           and clock() < deadline)
+                           and elapsed() < deadline)
             # Linearize once, before calling CreateProcessW. No retry,
             # elevation, child termination, post-launch set, or PID reopen.
             started = True
@@ -307,20 +307,3 @@ def _attempt(native, processor, *, clock=monotonic):
         if not closed:
             status = LaunchStatus.UNCONFIRMED if started else LaunchStatus.NOT_STARTED
     return status
-
-
-def run_local_initial_affinity_once(processor):
-    """Disabled until a trusted fixed launcher and native acceptance exist."""
-    if (not _RELEASE_ENABLED or sys.platform != "win32" or C.sizeof(_P) != 8
-            or sysconfig.get_platform() != "win-amd64"):
-        return LaunchStatus.UNAVAILABLE
-    global _ATTEMPTED
-    with _LOCK:
-        if _ATTEMPTED:
-            return LaunchStatus.UNAVAILABLE
-        _ATTEMPTED = True
-    try:
-        native = _Windows()
-    except (OSError, AttributeError, C.ArgumentError):
-        return LaunchStatus.UNAVAILABLE
-    return _attempt(native, processor)

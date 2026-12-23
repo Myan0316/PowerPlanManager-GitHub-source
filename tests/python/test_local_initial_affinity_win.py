@@ -172,11 +172,11 @@ class LaunchTests(unittest.TestCase):
         native.close.return_value = True
         return native
 
-    def test_release_gate_does_not_touch_native_app_even_on_windows(self):
-        with patch.object(win, "_Windows") as windows, patch.object(win.sys, "platform", "win32"), \
-                patch.object(win.sysconfig, "get_platform", return_value="win-amd64"):
-            self.assertIs(win.run_local_initial_affinity_once(2), win.LaunchStatus.UNAVAILABLE)
-        windows.assert_not_called()
+    def test_adapter_does_not_expose_standalone_public_dispatch(self):
+        # A future gate change must not resurrect the old coordinate-only
+        # entry, which skipped fixed host and exclusive session admission.
+        with patch.object(win, "_RELEASE_ENABLED", True):
+            self.assertFalse(hasattr(win, "run_local_initial_affinity_once"))
 
     def test_dedicated_start_is_once_and_new_child_handles_only(self):
         native = self.configure()
