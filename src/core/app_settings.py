@@ -20,6 +20,8 @@ MAX_BYTES = 64 * 1024
 MAX_PROCESSES = 64
 CLOSE_ACTIONS = ("exit", "tray")
 RESTORE_MODES = ("previous", "plan")
+SUPPLY_MODES = ("any", "ac", "battery")
+_SUPPLY_ENABLED = "SupplyAutomaticEnabled"
 COOLDOWN_RANGE = (3, 120)
 INTERVAL_RANGE = (3, 5)
 
@@ -111,6 +113,9 @@ def validate_autoswitch(value):
     restore_plan = _optional_guid(merged["RestorePlan"], "恢复计划")
     cooldown = _int_in_range(merged["CooldownSeconds"], COOLDOWN_RANGE, "退场冷却时间（秒）")
     interval = _int_in_range(merged["IntervalSeconds"], INTERVAL_RANGE, "扫描间隔（秒）")
+    supply = merged.get("Supply", "any")
+    if supply not in SUPPLY_MODES:
+        raise ValueError("供电条件无效。")
     if enabled:
         if target is None:
             raise ValueError("启用自动切换前请先选择目标计划。")
@@ -126,6 +131,7 @@ def validate_autoswitch(value):
         "RestorePlan": restore_plan,
         "CooldownSeconds": cooldown,
         "IntervalSeconds": interval,
+        **({"Supply": supply} if supply != "any" else {}),
     }
 
 
@@ -164,7 +170,17 @@ def read_settings(path=None, *, strict=False):
             raw = stream.read(MAX_BYTES + 1)
         if len(raw) > MAX_BYTES:
             raise ValueError("设置文件超过 64 KiB。")
-        return validate_settings(json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique))
+        data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique)
+        auto = data.get("AutoSwitch") if isinstance(data, dict) else None
+        if isinstance(auto, dict) and _SUPPLY_ENABLED in auto:
+            if (auto.pop(_SUPPLY_ENABLED) is not True or auto.get("Enabled") is not False
+                    or auto.get("Supply") not in ("ac", "battery")):
+                raise ValueError("供电条件的启用记录无效。")
+            auto["Enabled"] = True
+        elif (isinstance(auto, dict) and auto.get("Enabled") is True
+              and auto.get("Supply") in ("ac", "battery")):
+            raise ValueError("供电条件的兼容启用记录缺失。")
+        return validate_settings(data)
     except FileNotFoundError:
         return defaults()
     except (OSError, ValueError, RuntimeError) as error:
@@ -181,7 +197,13 @@ def save_settings(value, path=None):
     pending = target.with_name(target.name + "." + uuid.uuid4().hex + ".tmp")
     backup_pending = pending.with_suffix(".bak.tmp")
     try:
-        pending.write_text(json.dumps(normalised, ensure_ascii=False, indent=2),
+        persisted = normalised
+        auto = normalised["AutoSwitch"]
+        if auto["Enabled"] and "Supply" in auto:
+            # Older versions ignore Supply. They must see this saved rule
+            # disabled rather than silently turning it into an unrestricted rule.
+            persisted = {**normalised, "AutoSwitch": {**auto, "Enabled": False, _SUPPLY_ENABLED: True}}
+        pending.write_text(json.dumps(persisted, ensure_ascii=False, indent=2),
                            encoding="utf-8")
         if target.exists():
             # Complete the previous-version backup before replacing settings.

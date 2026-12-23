@@ -26,7 +26,8 @@ def explain(status, *, unknown, config_issue=False):
     if status.get("enabled") is not True:
         return result("unavailable", "state_not_verified", "unknown")
     if status.get("engaged") is False:
-        return result("waiting", "no_observed_round", "not_scheduled")
+        basis = "waiting_for_supply" if status.get("supplyState") == "not_met" else "no_observed_round"
+        return result("waiting", basis, "not_scheduled")
     if status.get("engaged") is not True:
         return result("unavailable", "state_not_verified", "unknown")
     if status.get("overridden") is True:
@@ -37,7 +38,8 @@ def explain(status, *, unknown, config_issue=False):
         remaining = status.get("cooldownRemaining")
         seconds = (math.ceil(remaining) if (type(remaining) in (int, float)
                    and 0 <= remaining <= 120) else None)
-        return result("cooling", "all_matches_exited", "recheck_after_cooldown", matched=0, seconds=seconds)
+        basis = "supply_condition_not_met" if status.get("cooldownCause") == "supply" else "all_matches_exited"
+        return result("cooling", basis, "recheck_after_cooldown", matched=0, seconds=seconds)
     count = status.get("count")
     if type(count) is int and count > 0 and type(status.get("switched")) is bool:
         basis = "app_switched_to_target" if status["switched"] is True else "target_already_active"

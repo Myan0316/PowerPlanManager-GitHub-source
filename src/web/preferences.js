@@ -617,13 +617,19 @@ const preferences = (() => {
           active_round_conflicts_with_draft: "当前轮次仍由已保存的规则控制。草稿不会在本轮直接生效；保存时须先选择恢复、保留或取消。",
           no_match: "尚未发现匹配的进程，请核对应用的主程序名称。",
         };
+        const power = result.states?.[0]?.condition?.power_state;
+        const powerLabel = {met: "当前供电满足条件。", not_met: "当前供电不满足所选条件。",
+          unverified: "无法核对当前供电。"}[power];
+        if (powerLabel) trial.append(element("p", powerLabel));
         const names = result.states?.flatMap(row => row.matched_names) || [];
         if (names.length) trial.append(element("p", "命中 " + names.length + " 个应用 · " + names.join("、")));
         const planName = id => plans.find(plan => plan.id === id)?.name || "待核对";
         if (result.status === "switch") trial.append(element("p", "将切换到「" + planName(result.target) + "」。"));
         else if (result.status === "keep") trial.append(element("p", "目标已经启用，不会重复切换。"));
-        else if (result.status === "cooldown") trial.append(element("p", "匹配应用均已退出；冷却后核对并恢复。"));
-        else trial.append(element("p", labels[result.reason] || "无法核对规则。"));
+        else if (result.status === "cooldown") trial.append(element("p", result.reason === "conditions_not_met" ?
+          "供电条件不再满足；冷却后核对并恢复。" : "匹配应用均已退出；冷却后核对并恢复。"));
+        else if (result.reason !== "no_match" || power !== "not_met")
+          trial.append(element("p", labels[result.reason] || "无法核对规则。"));
         if (result.restore_target) trial.append(element("p", "最终恢复到「" + planName(result.restore_target) +
           "」；冷却 " + result.cooldown_seconds + " 秒。" + (result.restore_basis === "first_winner" ? "沿用本轮开始时的策略。" : "")));
         trial.append(element("p", "本次未保存规则，也未切换计划。"));
@@ -759,7 +765,10 @@ const preferences = (() => {
     const grid = element("div", "", "fields");
     const target = selector(grid, "应用运行时启用", options(), original.TargetPlan);
     target.id = "rule-target-plan";
-    const restore = selector(grid, "全部退出后", [["previous", "恢复上一个计划"], ["plan", "切换至指定计划"]], original.Restore);
+    const supply = data.ruleSupplyCondition === true ? selector(grid, "供电条件",
+      [["any", "不限供电"], ["ac", "仅插电时"], ["battery", "仅使用电池时"]], original.Supply || "any") : null;
+    if (supply) supply.id = "rule-supply-condition";
+    const restore = selector(grid, supply ? "不再满足条件后" : "全部退出后", [["previous", "恢复上一个计划"], ["plan", "切换至指定计划"]], original.Restore);
     const fallback = selector(grid, "恢复到", options(), original.RestorePlan);
     fallback.id = "rule-fallback";
     const create = button("从预设创建副本", () => !importedDraft && presetPanel(id => {
@@ -807,6 +816,7 @@ const preferences = (() => {
         target.value = config.TargetPlan || "";
         restore.value = config.Restore;
         fallback.value = config.RestorePlan || "";
+        if (supply) supply.value = config.Supply || "any";
         cooldown.value = config.CooldownSeconds;
         interval.value = config.IntervalSeconds;
         updateNames([...config.Processes]);
@@ -932,6 +942,7 @@ const preferences = (() => {
             target.value = rule.target || "";
             restore.value = rule.restore;
             fallback.value = rule.restore_plan || "";
+            if (supply) supply.value = "any";
             cooldown.value = rule.cooldown;
             interval.value = book.interval_seconds;
             draftName.value = rule.name.slice(0, 58).replace(/[\uD800-\uDBFF]$/, "") + " 副本";
@@ -1031,6 +1042,7 @@ const preferences = (() => {
           renderDrafts(result.book);
           finishImportedDraft();
         } else {
+          if (current().Supply) return "独立草稿尚不支持供电条件，未另存。";
           renderDrafts(await api.save_auto_rule_draft(draftName.value, current()));
           draftName.value = "";
         }
@@ -1567,7 +1579,8 @@ const preferences = (() => {
     function current() {
       return {Enabled: importedDraft ? false : enabled.checked, Processes: names, TargetPlan: target.value || null,
         Restore: restore.value, RestorePlan: fallback.value || null, CooldownSeconds: Number(cooldown.value),
-        IntervalSeconds: Number(interval.value)};
+        IntervalSeconds: Number(interval.value),
+        ...(supply && supply.value !== "any" ? {Supply: supply.value} : {})};
     }
     const save = button("保存规则", () => work(async () => {
       if (importedDraft) return "备份草稿只能另存为独立停用草稿，不能覆盖运行中的规则。";
@@ -1597,9 +1610,11 @@ const preferences = (() => {
       const fault = invalid ? "请填写 3～120 之间的整数秒。" :
         missing ? "请选择有效的目标和恢复计划。" : !names.length ? "请添加应用。" : "";
       summary.textContent = "任一应用运行时切到“" + (plan(target) || "待选择") +
-        "”，全部退出 " + (cooldown.value || "—") + " 秒后" +
+        "”" + (config.Supply === "ac" ? "（仅插电时）" : config.Supply === "battery" ? "（仅使用电池时）" : "") +
+        (config.Supply ? "，全部退出或不再满足供电条件 " : "，全部退出 ") + (cooldown.value || "—") + " 秒后" +
         (fixed ? "切换到“" + (plan(fallback) || "待选择") + "”" : "恢复上一个计划") + "。" + fault;
-      const changed = Object.keys(config).some(k => JSON.stringify(config[k]) !== JSON.stringify(original[k]));
+      const changed = [...new Set([...Object.keys(original), ...Object.keys(config)])]
+        .some(k => JSON.stringify(config[k]) !== JSON.stringify(original[k]));
       mark(!!importedDraft || changed);
       create.disabled = !!importedDraft || planStatus !== "ready" || window.workspace.unknown();
       save.disabled = !!importedDraft || !!data.issue || !changed || invalid || (enabled.checked && (!!fault || create.disabled));

@@ -114,7 +114,8 @@ function fixture() {
       }
       throw Error("Unexpected operation " + action);
     },
-    preferences: async () => ({settings: copy(test.settings), login: {state:"off",message:"登录启动未启用"}, tray:true}),
+    preferences: async () => ({settings: copy(test.settings), login: {state:"off",message:"登录启动未启用"}, tray:true,
+      ruleSupplyCondition: test.liveSupplyCondition === true}),
     save_preference: async (field,value) => {
       if (field!=="CloseAction" || !["exit","tray"].includes(value)) throw Error("Unexpected preference");
       test.settings[field]=value;
@@ -155,6 +156,8 @@ function fixture() {
       test.scans.push(draft.Processes);
       const matched=draft.Processes.filter(n=>n==="game.exe");
       const base=test.plans.find(p=>p.active).id;
+      if (draft.Supply === "ac" && test.liveSupplyCondition)
+        return {status:"idle", reason:"no_match", states:[{matched_names:[],condition:{power_state:"not_met"}}]};
       return {status: draft.TargetPlan ? "switch" : "blocked",
         reason:draft.TargetPlan ? "highest_priority_match" : "target_missing",
         target:draft.TargetPlan,restore_target:draft.Restore==="plan" ? draft.RestorePlan : base,
@@ -440,6 +443,32 @@ function geometry(scale) {
     return page;
   };
   try {
+    const supplyPage = await testPage();
+    try {
+      await supplyPage.setViewportSize({width:364,height:460});
+      await supplyPage.evaluate(() => {
+        fixture.liveSupplyCondition = true;
+        Object.assign(fixture.settings.AutoSwitch,{Processes:["game.exe"],TargetPlan:fixture.plans[1].id});
+      });
+      await supplyPage.locator("#settings-button").click();
+      const settings = supplyPage.locator("#settings");
+      await settings.locator('#settings-nav [data-tab="rules"]').click();
+      const supply = settings.locator("#rule-supply-condition");
+      assert.equal(await supply.inputValue(),"any");
+      await supply.selectOption("ac");
+      await supplyPage.locator("#check-processes").click();
+      await settings.getByText("当前供电不满足所选条件。",{exact:true}).waitFor();
+      assert.deepEqual(await supplyPage.evaluate(() => [fixture.rules,fixture.writes]),[[],[]]);
+      await supplyPage.locator("#rule-enabled").click();
+      await supplyPage.locator("#rule-save").click();
+      await supplyPage.waitForFunction(() => fixture.rules.length === 1 && !busy && !working);
+      assert.equal(await supplyPage.evaluate(() => fixture.rules[0][0].AutoSwitch.Supply),"ac");
+      assert.equal(await supplyPage.evaluate(() => fixture.rules[0][0].AutoSwitch.Enabled),true);
+    } finally {
+      await supplyPage.close();
+    }
+    report.checks.push("optional supply rule selects, previews without writing and saves explicit live constraint at narrow width");
+
     // Use actual browser input: locator visibility alone does not catch a
     // zero-height scrollport that leaves parameter controls behind the pager.
     for (const [width,height,compact] of [[364,361,true],[604,301,true],[420,460,false],[924,581,false]]) {

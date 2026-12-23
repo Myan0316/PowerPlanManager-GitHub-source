@@ -218,7 +218,8 @@ class PlanApi:
     def preferences(self):
         return {"settings": self._settings, "version": VERSION, "issue": self._config_issue,
                 "login": self.read_login_registration_locally(), "tray": bool(self._tray and self._tray.available),
-                "startup": self._startup.copy(), "lastBatch": self._last_batch}
+                "startup": self._startup.copy(), "lastBatch": self._last_batch,
+                "ruleSupplyCondition": True}
 
     def _ensure_config(self):
         if self._config_issue:
@@ -959,19 +960,23 @@ class PlanApi:
     def preview_auto_rule(self, draft):
         """Read one Windows snapshot; do not save, set active, or change round state."""
         from dataclasses import replace
+        from core.rule_conditions import RuleCondition, observe_supply
         from core.rule_preview import Round, preview_rules, single_rule
 
         rule = single_rule(draft)
+        supply = app_settings.validate_autoswitch(draft).get("Supply")
         if self._unknown_state:
             return {"status": "blocked", "reason": "write_unconfirmed"}
         runtime = self._switcher.status()
+        supply_before = observe_supply(system_power.read()) if supply else None
         after, observed, stable = self._rule_preview_snapshot()
+        supply_after = observe_supply(system_power.read()) if supply else None
 
         def round_identity(value):
             return tuple(value[key] for key in ("engaged", "round", "restore", "overridden", "paused"))
 
         if (self._unknown_state or round_identity(runtime) != round_identity(self._switcher.status())
-                or not stable):
+                or not stable or supply_before != supply_after):
             return {"status": "blocked", "reason": "snapshot_changed"}
         context = None
         if runtime["engaged"]:
@@ -983,7 +988,9 @@ class PlanApi:
             if not overridden and app_settings.validate_autoswitch(draft) != saved:
                 return {"status": "blocked", "reason": "active_round_conflicts_with_draft"}
             context = Round("current_rule", runtime["restore"], saved["CooldownSeconds"], overridden)
-        result = preview_rules([replace(rule, enabled=True)], after, observed, running_round=context)
+        conditions = {rule.id: RuleCondition("running", supply)} if supply else None
+        result = preview_rules([replace(rule, enabled=True)], after, observed, running_round=context,
+                               conditions=conditions, condition_snapshot=supply_after)
         return {**result, "simulated_enable": not rule.enabled, "paused": runtime["paused"]}
 
     def list_auto_rule_drafts(self):
@@ -1529,6 +1536,8 @@ class PlanApi:
     def save_auto_rule_draft(self, name, draft):
         """Append a disabled filename draft; never update live AutoSwitch."""
         candidate = app_settings.validate_autoswitch(draft)
+        if "Supply" in candidate:
+            raise ValueError("独立草稿尚不支持供电条件，未省略条件或另存。")
         matches = [{"kind": "name", "value": item} for item in candidate["Processes"]]
         return self._append_auto_rule_draft(name, candidate, matches)
 
@@ -1747,10 +1756,13 @@ class PlanApi:
         if status["overridden"]:
             return ("已恢复，跳过本轮" if status["skipped"] else "本轮让位，保留当前计划")
         if status["cooling"]:
-            return f"应用已退出，等待 {rule['CooldownSeconds']} 秒后再次核对"
+            cause = "供电条件不满足" if status.get("cooldownCause") == "supply" else "应用已退出"
+            return f"{cause}，等待 {rule['CooldownSeconds']} 秒后再次核对"
         if status["engaged"]:
             prefix = status["process"] + (f" 等 {status['count']} 个应用" if status["count"] > 1 else "")
             return prefix + (" · 已自动切换" if status["switched"] else " · 已在目标计划")
+        if status.get("supplyState") == "not_met":
+            return "应用已运行，等待满足供电条件"
         names = rule["Processes"]
         return ("正在等待 " + names[0] + (f" 等 {len(names)} 个应用" if len(names) > 1 else "")
                 if names else "正在等待应用")

@@ -16,7 +16,20 @@ class ConditionSnapshot:
     battery_present: bool | None = None
 
 
-def _power(required, evidence):
+def observe_supply(snapshot):
+    """Use only the bounded result of the caller's Windows supply read."""
+    if type(snapshot) is not dict:
+        return ConditionSnapshot()
+    battery = snapshot.get("battery_present")
+    if type(battery) is not bool:
+        battery = None
+    source = snapshot.get("source")
+    if source != "ac" and not (source == "battery" and battery is True):
+        source = None
+    return ConditionSnapshot(source=source, battery_present=battery)
+
+
+def power_condition(required, evidence):
     if required == "any":
         return "not_required"
     if evidence.source == required:
@@ -49,7 +62,7 @@ def evaluate_condition(rule, observed, condition, evidence, match):
                 app, names = match(rule, {focus: observed[focus]})
         elif app != "not_running":
             app, names = "unverified", []
-    power = _power(condition.power, evidence)
+    power = power_condition(condition.power, evidence)
     if app == "disabled":
         combined = "disabled"
     elif app == "not_running" or power == "not_met":

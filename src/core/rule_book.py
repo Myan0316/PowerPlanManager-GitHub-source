@@ -122,6 +122,8 @@ def move_draft(book, rule_id, direction):
 def migrate_legacy(legacy, identifier):
     """Preview an exact legacy equivalent as a draft; do not change legacy config."""
     old = validate_autoswitch(legacy)
+    if "Supply" in old:
+        raise ValueError("独立草稿不支持供电条件，不能省略条件后迁移。")
     return parse_book({"version": VERSION, "interval_seconds": old["IntervalSeconds"], "rules": [
         {"id": identifier, "name": "原有规则", "enabled": old["Enabled"], "order": 1,
          "matches": [{"kind": "name", "value": name} for name in old["Processes"]],

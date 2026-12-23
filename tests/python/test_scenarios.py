@@ -1,5 +1,6 @@
 """Scenario flows with simulated Windows writes and a deterministic clock."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -161,6 +162,109 @@ class SwitchTests(unittest.TestCase):
             self.assertEqual(1, len(self.events))
             command.assert_called_once_with("/setactive", support.PLAN_B)
             session.assert_not_called()
+
+    def test_live_supply_gate_restores_after_verified_cooldown_and_respects_override(self):
+        self.switch.configure({**self.config, "Supply": "ac"})
+        source = "battery"
+        self.switch._read_supply = lambda: {"source": source, "battery_present": True}
+        self.tick(0)
+        self.assertEqual(self.windows.writes(), [])
+        self.assertEqual(self.switch.status()["supplyState"], "not_met")
+
+        source = "ac"
+        self.tick(4)
+        self.assertEqual(self.windows.active, support.PLAN_B)
+        source = "battery"
+        self.tick(8)
+        self.assertEqual(self.switch.status()["cooldownCause"], "supply")
+        source = None
+        self.tick(12)
+        self.assertFalse(self.switch.status()["cooling"])
+        source = "battery"
+        self.tick(16)
+        self.tick(20)
+        self.assertEqual(self.windows.active, support.PLAN_B)
+        self.tick(24)
+        self.assertEqual(self.windows.active, support.PLAN_A)
+
+        source = "ac"
+        self.tick(28)
+        self.windows.active = support.PLAN_A
+        self.switch.note_manual_switch(support.PLAN_A)
+        source = "battery"
+        self.tick(32)
+        self.tick(44)
+        source = "ac"
+        self.tick(48)
+        self.assertEqual(self.windows.active, support.PLAN_A)
+        self.assertTrue(self.switch.status()["overridden"])
+        self.assertEqual(len(self.windows.writes()), 3)
+
+    def test_condition_is_rechecked_after_last_active_query_before_automatic_submission(self):
+        self.switch.configure({**self.config, "Supply": "ac"})
+        active = power_plans.get_active_plan_id
+        inventory = power_plans.list_plans
+        self.switch._get_active = active
+        self.switch._read_supply = lambda: {"source": source, "battery_present": True}
+
+        def verify_with_change(after_query):
+            # Keep the inventory helper's own active query distinct; only
+            # activate_unprivileged's final active query triggers the change.
+            rows = inventory()
+            def final_read():
+                nonlocal source
+                current = active()
+                source = after_query
+                return current
+            return patch.multiple(power_plans, get_active_plan_id=final_read, list_plans=lambda: rows)
+
+        for i, changed in enumerate(("battery", None)):
+            with self.subTest(changed=changed):
+                source = "ac"
+                with verify_with_change(changed):
+                    self.tick(i)
+                self.assertEqual(self.windows.writes(), [])
+                self.assertFalse(self.switch.status()["engaged"])
+                self.assertFalse(self.switch.status()["paused"])
+                self.assertIn("已变化", self.switch.status()["issue"])
+
+        source = "ac"
+        self.tick(4)
+        self.assertEqual(self.windows.active, support.PLAN_B)
+        source = "battery"
+        self.tick(8)
+        with verify_with_change("ac"):
+            self.tick(16)
+        self.assertEqual(self.windows.active, support.PLAN_B)
+        self.assertEqual(len(self.windows.writes()), 1)
+        self.assertFalse(self.switch.status()["cooling"])
+
+        # A new matching process is also observed after the active query.
+        self.running.clear()
+        self.tick(20)
+        rows = inventory()
+        def reentry():
+            current = active()
+            self.running.add("game.exe")
+            return current
+        with patch.multiple(power_plans, get_active_plan_id=reentry, list_plans=lambda: rows):
+            self.tick(28)
+        self.assertEqual(len(self.windows.writes()), 1)
+        self.assertFalse(self.switch.status()["cooling"])
+
+    def test_supply_rule_storage_is_inert_to_old_readers(self):
+        cfg = {**self.config, "Supply": "ac"}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "settings.json"
+            self.assertTrue(app_settings.save_settings({"AutoSwitch": cfg}, path)["AutoSwitch"]["Enabled"])
+            on_disk = json.loads(path.read_text(encoding="utf-8"))
+            self.assertIs(on_disk["AutoSwitch"]["Enabled"], False)
+            self.assertEqual(app_settings.read_settings(path, strict=True)["AutoSwitch"],
+                             app_settings.validate_autoswitch(cfg))
+            on_disk["AutoSwitch"]["Enabled"] = True
+            path.write_text(json.dumps(on_disk), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                app_settings.read_settings(path, strict=True)
 
     def test_preferences_and_backup(self):
         with tempfile.TemporaryDirectory() as folder:

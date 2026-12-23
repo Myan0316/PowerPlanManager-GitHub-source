@@ -627,6 +627,8 @@ window.workspace = (() => {
       restored_early: "已提前恢复，本轮不再自动切换。",
       round_released: "本轮已让位。仅凭当前状态无法确认是谁或哪个程序触发了变化。",
       all_matches_exited: "最近一次检查时，触发应用已全部退出。",
+      supply_condition_not_met: "最近一次检查时，供电不再满足所选条件。",
+      waiting_for_supply: "检测到触发应用，但当前供电条件未满足。",
       app_switched_to_target: "本软件已切换到规则目标。",
       target_already_active: "检测到应用时，系统已经在规则目标上。",
     }[evidence?.basis];
@@ -636,8 +638,9 @@ window.workspace = (() => {
       not_scheduled: "当前没有安排自动恢复。",
       keep_current: "本轮保留当前计划，不再自动回切。",
       recheck_after_cooldown: evidence?.remaining_seconds == null ? "冷却后会再次检查，不保证立即回切。" :
-        "还有约 " + evidence.remaining_seconds + " 秒；冷却后再次检查。应用重启会取消本次恢复等待。",
-      after_all_matches_exit: "所有触发应用退出后才开始等待恢复。",
+        "还有约 " + evidence.remaining_seconds + " 秒；冷却后再次检查。重新满足规则会取消本次恢复等待。",
+      after_all_matches_exit: home.settings?.AutoSwitch?.Supply ? "全部触发应用退出或供电条件不再满足后，开始等待恢复。" :
+        "所有触发应用退出后才开始等待恢复。",
     }[evidence?.restore];
     if (basis && follow) {
       body.append(element("h3", "本轮依据与恢复"), element("p", basis), element("p", follow));
@@ -654,7 +657,9 @@ window.workspace = (() => {
     const rule = home.settings?.AutoSwitch;
     if (rule?.TargetPlan) {
       body.append(element("p", "规则目标 · " + (find(rule.TargetPlan)?.name || "待核对") +
-        "。检测到 " + rule.Processes.join("、") + " 时切换。全部退出 " + rule.CooldownSeconds +
+        "。检测到 " + rule.Processes.join("、") +
+        (rule.Supply === "ac" ? " 且插电" : rule.Supply === "battery" ? " 且使用电池" : "") +
+        " 时切换。" + (rule.Supply ? "全部退出或不再满足供电条件 " : "全部退出 ") + rule.CooldownSeconds +
         " 秒后再次检查，" + (rule.Restore === "plan" ? "切换至“" + (find(rule.RestorePlan)?.name || "待核对") + "”" : "恢复本轮起始计划") + "。"));
     }
     if (home.history?.length) {

@@ -21,7 +21,8 @@ import logging
 import threading
 import time
 
-from core import app_settings, power_plans, system
+from core import app_settings, power_plans, system, system_power
+from core.rule_conditions import observe_supply, power_condition
 from core.validation import resolve_guid
 
 LOG = logging.getLogger(__name__)
@@ -49,7 +50,11 @@ class _ActiveUnavailable(Exception):
     """The read before a possible switch failed. No write was attempted."""
 
 
-def activate_unprivileged(plan_id, expected_active=None):
+class _ConditionChanged(Exception):
+    """No write; the application or supply observation became stale."""
+
+
+def activate_unprivileged(plan_id, expected_active=None, *, before_submit=None):
     """Set the active plan with plain user rights and confirm by read-back.
 
     Never elevates.  Raises :class:`AutoSwitchDenied` when Windows refuses
@@ -63,6 +68,17 @@ def activate_unprivileged(plan_id, expected_active=None):
     if expected_active is not None and not any(
             plan["active"] and plan["id"] == expected_active for plan in plans):
         raise AutoSwitchDenied("当前启用的计划已改变，自动切换已暂停。请刷新核对。")
+    if before_submit is not None:
+        try:
+            current = power_plans.get_active_plan_id()
+        except (OSError, RuntimeError, ValueError) as error:
+            raise _ConditionChanged from error
+        if current != expected_active:
+            raise AutoSwitchDenied("当前启用的计划已改变，自动切换已暂停。请刷新核对。")
+        # The potentially slow active-plan query must finish before the
+        # final process/source check. The supply read is the last external
+        # observation before submission; Windows still has no atomic CAS.
+        before_submit()
     try:
         system.powercfg("/setactive", guid)
     except system.PowerCfgError as error:
@@ -95,7 +111,7 @@ def _always_free():
 
 class AutoSwitcher:
     def __init__(self, *, list_processes=None, get_active=None, set_active=None,
-                 notify=None, clock=None, guard=None):
+                 notify=None, clock=None, guard=None, read_supply=None):
         if list_processes is None:
             from core import processes
             list_processes = processes.process_names
@@ -103,6 +119,7 @@ class AutoSwitcher:
         self._get_active = get_active or power_plans.get_active_plan_id
         self._set_active = set_active
         self._notify = notify
+        self._read_supply = read_supply or system_power.read
         self._clock = clock or time.monotonic
         self._guard = guard or _always_free
         self._config = dict(app_settings.DEFAULT_AUTOSWITCH)
@@ -118,6 +135,7 @@ class AutoSwitcher:
         self._manual_generation = 0
         self._configuration_generation = 0
         self._handed_off = False
+        self._supply_result = None
         self._reset_round()
 
     # ------------------------------------------------------------------ state
@@ -128,6 +146,7 @@ class AutoSwitcher:
         self._set_plan = None
         self._overridden = False
         self._cooldown_until = None
+        self._cooldown_cause = None
         self._matched = ()
         self._skipped = False
         self._switched = False
@@ -158,7 +177,7 @@ class AutoSwitcher:
                 event["recovery"] = {"kind": "active"}
             self._emit(event)
 
-    def _write_active(self, plan_id, expected_active):
+    def _write_active(self, plan_id, expected_active, before_submit=None):
         """Do not issue a pending switch after stop has been accepted.
 
         The desktop operation guard serialises this with foreground writes
@@ -169,8 +188,13 @@ class AutoSwitcher:
             if self._stop.is_set():
                 return False
             if self._set_active is None:
-                activate_unprivileged(plan_id, expected_active)
+                if before_submit is None:
+                    activate_unprivileged(plan_id, expected_active)
+                else:
+                    activate_unprivileged(plan_id, expected_active, before_submit=before_submit)
             else:
+                if before_submit is not None:
+                    before_submit()
                 self._set_active(plan_id)
             return True
 
@@ -189,6 +213,7 @@ class AutoSwitcher:
             was_enabled = self._config["Enabled"]
             if config != self._config:
                 self._configuration_generation += 1
+                self._supply_result = None
             self._config = config
             self._issue = ""
             engaged = self._engaged
@@ -329,6 +354,8 @@ class AutoSwitcher:
                 "target": self._config["TargetPlan"],
                 "restore": self._restore_target(),
                 "cooling": self._cooldown_until is not None,
+                "cooldownCause": self._cooldown_cause,
+                "supplyState": self._supply_result,
                 "skipped": self._skipped,
                 "process": self._process,
                 "previous": self._previous,
@@ -361,6 +388,41 @@ class AutoSwitcher:
         except Exception as error:
             raise _ActiveUnavailable from error
 
+    def _matching(self, config):
+        names = self._list_processes()
+        if (not isinstance(names, (set, frozenset, list, tuple))
+                or any(type(name) is not str or not name for name in names)):
+            raise ValueError("Process-name observation is unverified.")
+        return sorted(set(config["Processes"]) & {name.lower() for name in names})
+
+    def _supply_state(self, config):
+        if "Supply" not in config:
+            return "not_required"
+        try:
+            snapshot = observe_supply(self._read_supply())
+        except (OSError, ValueError, RuntimeError, TypeError):
+            snapshot = observe_supply(None)
+        return power_condition(config["Supply"], snapshot)
+
+    def _recheck_condition(self, config, *, engaged):
+        # Only conditional rules do extra reads, immediately before each
+        # automatic write. Manual restore remains an explicit local choice.
+        def verify():
+            try:
+                running = self._matching(config)
+                power = self._supply_state(config) if running else "not_required"
+            except Exception as error:
+                raise _ConditionChanged from error
+            if ((running and power == "unverified")
+                    or bool(running and power == "met") is not engaged):
+                raise _ConditionChanged
+        return verify if "Supply" in config else None
+
+    def _interrupt_cooldown(self):
+        with self._lock:
+            self._cooldown_until = None
+            self._cooldown_cause = None
+
     def tick(self):
         """Run one evaluation; never raises."""
         try:
@@ -377,8 +439,8 @@ class AutoSwitcher:
                 # Process enumeration is read-only. Do not reject foreground
                 # commands while waiting for the OS to return the snapshot.
                 try:
-                    running = {name.lower() for name in self._list_processes()}
-                    matched = sorted(set(config["Processes"]) & running)
+                    matched = self._matching(config)
+                    supply = self._supply_state(config) if matched else "not_required"
                 except Exception:
                     matched = None
                 with self._guard() as acquired:
@@ -388,33 +450,46 @@ class AutoSwitcher:
                         if (config is not self._config or manual != self._manual_generation
                                 or self._paused or self._stop.is_set()):
                             return
+                        self._supply_result = supply if matched is not None else None
                     if matched is None:
+                        if "Supply" in config:
+                            self._interrupt_cooldown()
                         self._report_read("无法读取进程列表，等待下次检查。")
                         return
                     try:
-                        self._evaluate(config, matched)
+                        issue = self._evaluate(config, matched, supply)
                     except _ActiveUnavailable:
                         # A confirmed reentry cancels an old cooldown even
                         # when Windows cannot tell us which plan is active.
                         with self._lock:
                             if self._engaged and matched:
                                 self._cooldown_until = None
+                                self._cooldown_cause = None
                                 self._matched = tuple(matched)
                                 self._process = matched[0]
+                        if "Supply" in config:
+                            self._interrupt_cooldown()
                         self._report_read("无法读取当前计划，等待下次核对。")
+                    except _ConditionChanged:
+                        self._interrupt_cooldown()
+                        self._report_read("供电或应用状态已变化，等待下次核对。")
                     else:
-                        self._report_read("")
+                        self._report_read(issue or "")
         except Exception:
             LOG.exception("auto-switch tick failed")
 
-    def _evaluate(self, config, matched):
+    def _evaluate(self, config, matched, supply):
         now = self._clock()
 
         with self._lock:
             engaged = self._engaged
         if not engaged:
+            if matched and supply == "unverified":
+                return "无法核对当前供电，等待下次检查。"
+            if matched and supply == "not_met":
+                return
             if matched:
-                self._engage(matched, config["TargetPlan"])
+                self._engage(matched, config)
             return
 
         # Another plan may become active without trustworthy evidence of who changed it.
@@ -431,10 +506,17 @@ class AutoSwitcher:
                             "origin": "unconfirmed_external", "process": process,
                             "message": "检测到当前计划与规则目标不同，来源未确认。本轮保留当前计划，不再自动回切。"})
 
-        if matched:
+        # Power changes must not give a manually overridden round fresh
+        # authority while one of the original processes still runs.
+        conditional_miss = bool(matched and not self._overridden and supply == "not_met")
+        if matched and not self._overridden and supply == "unverified":
+            self._interrupt_cooldown()
+            return "无法核对当前供电，等待下次检查。"
+        if matched and not conditional_miss:
             with self._lock:
                 changed = self._cooldown_until is not None or self._matched != tuple(matched)
                 self._cooldown_until = None
+                self._cooldown_cause = None
                 self._process = matched[0]
                 self._matched = tuple(matched)
             if changed:
@@ -443,6 +525,7 @@ class AutoSwitcher:
             return
         with self._lock:
             self._matched = ()
+            self._cooldown_cause = "supply" if conditional_miss else "applications"
             if self._cooldown_until is None:
                 self._cooldown_until = now + config["CooldownSeconds"]
                 process = self._process
@@ -454,22 +537,29 @@ class AutoSwitcher:
             self._emit({"type": "cooldown", "process": process,
                         "seconds": config["CooldownSeconds"],
                         "message": ("匹配应用已退出，冷却后结束本轮，保留当前计划。"
-                                    if self._overridden else "触发进程已退出，冷却确认后将回切电源计划。")})
+                                    if self._overridden else "供电条件不再满足，冷却确认后将回切电源计划。"
+                                    if conditional_miss else "触发进程已退出，冷却确认后将回切电源计划。")})
         if due:
-            self._finish()
+            self._finish(config)
 
-    def _engage(self, matched, target):
+    def _engage(self, matched, config):
+        target = config["TargetPlan"]
+        verify = self._recheck_condition(config, engaged=True)
         process = matched[0]
         previous = self._read_active()
         switched = False
         if previous != target:
             try:
-                if not self._write_active(target, previous):
+                if not self._write_active(target, previous, verify):
                     return
+            except _ConditionChanged:
+                raise
             except Exception as error:
                 self._pause(error)
                 return
             switched = True
+        elif verify is not None:
+            verify()
         with self._lock:
             self._engaged = True
             self._round += 1
@@ -480,17 +570,19 @@ class AutoSwitcher:
             self._set_plan = target
             self._overridden = False
             self._cooldown_until = None
+            self._cooldown_cause = None
         self._emit({"type": "engaged", "process": process, "plan": target,
                     "previous": previous, "switched": switched,
                     "message": f"检测到 {process}，" + (
                         "已自动切换到目标电源计划。" if switched else "已在目标计划，无需切换。")})
 
-    def _finish(self):
+    def _finish(self, config):
         with self._lock:
             overridden = self._overridden
             restore_plan = self._restore_target()
             set_plan = self._set_plan
             process = self._process
+            cause = self._cooldown_cause
         if overridden:
             with self._lock:
                 self._reset_round()
@@ -510,8 +602,10 @@ class AutoSwitcher:
                 return
             if restore_plan != current:
                 try:
-                    if not self._write_active(restore_plan, current):
+                    if not self._write_active(restore_plan, current, self._recheck_condition(config, engaged=False)):
                         return
+                except _ConditionChanged:
+                    raise
                 except Exception as error:
                     self._pause(error)
                     return
@@ -520,7 +614,8 @@ class AutoSwitcher:
             self._reset_round()
         self._emit({"type": "restored", "plan": restore_plan, "process": process,
                     "previous": set_plan if restore_plan else None, "switched": switched,
-                    "message": "触发进程已全部退出，已恢复电源计划。"})
+                    "message": ("供电条件不再满足，已恢复电源计划。" if cause == "supply"
+                                else "触发进程已全部退出，已恢复电源计划。")})
 
     def handoff_evidence(self):
         """Internal snapshot captured under the shared desktop operation guard."""
