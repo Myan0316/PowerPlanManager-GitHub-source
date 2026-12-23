@@ -50,6 +50,61 @@ class TemperatureChannelTests(unittest.TestCase):
                 result = self.channel.poll(bad, 1100)
                 self.assertEqual((result["value"], result["reason"]), (None, "invalid_provider_observation"))
 
+    def test_new_session_must_follow_last_observation_and_retired_identity_never_returns(self):
+        old = self.sample
+        self.channel.poll(old, 1010)
+        ambiguous = replace(old, session="ambiguous", observed_at_ms=1040, session_started_at_ms=1000)
+        self.assertEqual(self.channel.poll(ambiguous, 1040)["reason"], "provider_session_inconsistent")
+        new = replace(old, session="process-2", session_started_at_ms=1080, observed_at_ms=1100, value=70)
+        self.assertEqual(self.channel.poll(new, 1110)["value"], 70)
+        self.assertEqual(self.channel.poll(None, 1120, problem="read_failed")["reason"], "read_failed")
+
+        for delayed in (old, replace(old, session="different", observed_at_ms=1100),
+                        replace(old, observed_at_ms=1150, session_started_at_ms=1140)):
+            with self.subTest(sample=delayed):
+                rejected = self.channel.poll(delayed, 1150)
+                self.assertEqual((rejected["reason"], rejected["value"]), ("provider_session_inconsistent", None))
+        # Rejected epochs leave B as the current owner, but not as a cached reading.
+        self.assertEqual(self.channel.poll(new, 1151)["reason"], "provider_awaiting_new_observation")
+        self.assertEqual(self.channel.poll(replace(new, observed_at_ms=1160), 1161)["value"], 70)
+
+    def test_clock_rollback_cannot_resurrect_stale_values_even_after_catchup(self):
+        self.assertEqual(self.channel.poll(self.sample, 1010)["value"], 55)
+        self.assertEqual(self.channel.poll(self.sample, 3100)["status"], "stale")
+        delayed = replace(self.sample, observed_at_ms=1200)
+        self.assertEqual(self.channel.poll(delayed, 1300)["reason"], "local_clock_rollback")
+        self.assertEqual(self.channel.poll(
+            replace(self.sample, observed_at_ms=3100), 3100)["reason"], "clock_requalification_required")
+
+        rp = replace(self.sample, session="process-2", session_started_at_ms=3050, observed_at_ms=3101)
+        self.assertEqual(self.channel.poll(rp, 3102)["reason"], "clock_requalification_required")
+        rp = replace(rp, session_started_at_ms=3101, observed_at_ms=3103)
+        self.assertEqual(self.channel.poll(rp, 3103)["value"], 55)
+        self.assertEqual(self.channel.poll(replace(rp, observed_at_ms=3200), 3200)["value"], 55)
+        self.assertEqual(self.channel.poll(delayed, 3201)["reason"], "provider_session_inconsistent")
+
+    def test_missing_or_invalid_samples_advance_and_check_clock_watermark(self):
+        for unusable in (None, replace(self.sample, source="other.source")):
+            for trigger in (None, unusable):
+                with self.subTest(unusable=unusable, trigger=trigger):
+                    self.channel = PackageChannel(source="test.sensor", sensor="package00", freshness_ms=2000)
+                    self.channel.poll(self.sample, 1010)
+                    self.assertIsNone(self.channel.poll(unusable, 5000)["value"])
+                    self.assertEqual(self.channel.poll(trigger, 4500)["reason"], "local_clock_rollback")
+                    stale_epoch = replace(self.sample, session="process-2", observed_at_ms=5050,
+                                          session_started_at_ms=4800)
+                    self.assertEqual(self.channel.poll(stale_epoch, 5050)["reason"], "clock_requalification_required")
+                    next_epoch = replace(stale_epoch, observed_at_ms=5100, session_started_at_ms=5010)
+                    self.assertEqual(self.channel.poll(next_epoch, 5100)["value"], 55)
+
+    def test_rollbacks_without_a_previous_sample_also_require_real_requalification(self):
+        self.assertEqual(self.channel.poll(None, 3000, problem="permission_denied")["reason"], "permission_denied")
+        self.assertEqual(self.channel.poll(None, 2000)["reason"], "local_clock_rollback")
+        self.assertEqual(self.channel.poll(replace(self.sample, observed_at_ms=3000), 3000)["reason"],
+                         "clock_requalification_required")
+        self.assertEqual(self.channel.poll(replace(self.sample, session_started_at_ms=3001,
+                                                   observed_at_ms=3002), 3002)["value"], 55)
+
 
 if __name__ == "__main__":
     unittest.main()

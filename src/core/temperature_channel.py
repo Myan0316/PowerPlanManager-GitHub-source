@@ -39,12 +39,27 @@ class PackageChannel:
         self.freshness_ms = freshness_ms
         self._present = None
         self._needs_advance = False
+        self._seen_sessions = set()
+        self._now_watermark = None
+        self._clock_fence = None
 
     def poll(self, measurement, now_ms, *, problem=None):
         """Return one projected measurement; never carry forward missing/failed reads."""
         result = {"metric": "temperature", "target": "cpu.package", "source": self.source,
                   "unit": "°C", "value": None, "observed_at_ms": None,
                   "status": "unavailable", "reason": None}
+        if type(now_ms) is not int or now_ms < 0:
+            self._needs_advance = self._present is not None
+            return {**result, "reason": "invalid_provider_observation"}
+        # Observe receipt-clock order even with no usable provider sample.
+        # Both times are in the adapter's declared clock domain. A backward
+        # jump invalidates it; never guess an offset for the old epoch.
+        if self._now_watermark is not None and now_ms < self._now_watermark:
+            self._clock_fence = self._now_watermark
+            self._needs_advance = self._present is not None
+            return {**result, "reason": "local_clock_rollback"}
+        self._now_watermark = now_ms
+
         if problem is not None or measurement is None:
             reason = problem if problem in ("provider_missing", "permission_denied", "read_failed") else "provider_missing"
             self._needs_advance = self._present is not None
@@ -52,7 +67,7 @@ class PackageChannel:
         if (type(measurement) is not ProviderTemperature or measurement.source != self.source
                 or measurement.sensor != self.sensor or measurement.target != "cpu.package"
                 or measurement.unit != "°C" or not _identifier(measurement.session)
-                or type(now_ms) is not int or type(measurement.observed_at_ms) is not int
+                or type(measurement.observed_at_ms) is not int
                 or type(measurement.session_started_at_ms) is not int
                 or not 0 <= measurement.session_started_at_ms <= measurement.observed_at_ms <= now_ms
                 or type(measurement.value) not in (int, float) or not -40 <= measurement.value <= 150
@@ -61,19 +76,33 @@ class PackageChannel:
             return {**result, "reason": "invalid_provider_observation"}
 
         at = measurement.observed_at_ms
-        next_session = not self._present or self._present.session != measurement.session
-        previous = None if next_session else self._present
-        if previous and (measurement.session_started_at_ms != previous.session_started_at_ms
-                         or at < previous.observed_at_ms
-                         or at == previous.observed_at_ms and measurement.value != previous.value):
+        previous = self._present
+        next_session = previous is None or previous.session != measurement.session
+        if next_session:
+            # A replacement epoch must have started after the last accepted
+            # observation, and cannot resurrect a retired identity. Preserve
+            # the watermark across absent, invalid and stale observations.
+            if (measurement.session in self._seen_sessions
+                    or previous and measurement.session_started_at_ms <= previous.observed_at_ms):
+                self._needs_advance = previous is not None
+                return {**result, "reason": "provider_session_inconsistent"}
+        elif (measurement.session_started_at_ms != previous.session_started_at_ms
+              or at < previous.observed_at_ms
+              or at == previous.observed_at_ms and measurement.value != previous.value):
             self._needs_advance = True
             return {**result, "reason": "provider_marker_inconsistent"}
+        if (self._clock_fence is not None
+                and (not next_session or measurement.session_started_at_ms <= self._clock_fence)):
+            self._needs_advance = previous is not None
+            return {**result, "reason": "clock_requalification_required"}
         if now_ms - at > self.freshness_ms:
             self._needs_advance = self._present is not None
             return {**result, "observed_at_ms": at, "status": "stale", "reason": "provider_sample_expired"}
-        if previous and self._needs_advance and at == previous.observed_at_ms:
+        if not next_session and self._needs_advance and at == previous.observed_at_ms:
             return {**result, "reason": "provider_awaiting_new_observation"}
         self._present = measurement
+        self._seen_sessions.add(measurement.session)
         self._needs_advance = False
+        self._clock_fence = None
         return {**result, "value": measurement.value, "observed_at_ms": at,
                 "status": "available", "reason": None}
