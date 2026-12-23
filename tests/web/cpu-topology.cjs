@@ -227,6 +227,61 @@ function fixture() {
     await page.clock.fastForward(6000);
     assert.equal(await page.evaluate(() => window.fixture.checks.length), 4);
     assert.equal(await page.evaluate(() => window.fixture.coordinateTopologyReads), 2);
+    await page.keyboard.press("Escape");
+    await modal.waitFor({state:"hidden"});
+    await page.evaluate(() => {
+      const audit = window.priorityAudit = {lists:0, reads:[], closes:[], pending:[]};
+      window.pywebview.api.list_priority_apps = async () => ({status:"ready", view:`view${++audit.lists}`, limit:32,
+        choices:[{index:0, name:"same.exe", title:"窗口 A", readable:true},
+                 {index:1, name:"same.exe", title:"窗口 B", readable:true},
+                 {index:2, name:"protected.exe", title:"受保护窗口", readable:false}]});
+      window.pywebview.api.read_app_priority = (...args) => new Promise(resolve => {
+        audit.reads.push(args);
+        audit.pending.push(resolve);
+      });
+      window.pywebview.api.close_priority_view = async view => { audit.closes.push(view); };
+    });
+    const priorityPanel = page.getByRole("dialog", {name:"应用优先级"});
+    const priorityEntry = page.getByRole("button", {name:"应用优先级",exact:true});
+    const priorityList = priorityPanel.getByRole("combobox");
+    const priorityRead = priorityPanel.getByRole("button", {name:"读取当前优先级"});
+    const priorityStatus = priorityPanel.getByRole("status");
+    await more.focus();
+    await page.keyboard.press("Enter");
+    await priorityEntry.focus();
+    await page.keyboard.press("Enter");
+    await priorityStatus.getByText("选择窗口后，再点击读取。").waitFor();
+    assert.ok(await priorityList.getByRole("option", {name:/受保护窗口/}).isDisabled());
+    await priorityList.selectOption("0");
+    assert.equal(await page.evaluate(() => priorityAudit.reads.length), 0);
+    await priorityRead.focus();
+    await page.keyboard.press("Enter");
+    await priorityList.selectOption("1");
+    await priorityRead.click();
+    assert.deepEqual(await page.evaluate(() => priorityAudit.reads), [["view1", 0], ["view1", 1]]);
+    await page.evaluate(() => priorityAudit.pending[1]({status:"available", priority:"normal"}));
+    await priorityStatus.getByText("当前进程优先级：正常。").waitFor();
+    await page.evaluate(() => priorityAudit.pending[0]({status:"available", priority:"high"}));
+    assert.match(await priorityStatus.textContent(), /正常/);
+    await priorityRead.click();
+    await page.evaluate(() => priorityAudit.pending[2]({status:"unavailable"}));
+    await priorityStatus.getByText("优先级未知。窗口可能已关闭或无法读取，请重新扫描。").waitFor();
+    await priorityRead.click();
+    await page.evaluate(() => {
+      document.getElementById("app-priority-dialog").close();
+      document.getElementById("tools-menu").showModal();
+      document.getElementById("show-app-priority").click();
+    });
+    await priorityStatus.getByText("选择窗口后，再点击读取。").waitFor();
+    await page.evaluate(() => priorityAudit.pending[3]({status:"available", priority:"high"}));
+    assert.doesNotMatch(await priorityStatus.textContent(), /优先级：高/);
+    await page.clock.fastForward(6000);
+    assert.equal(await page.evaluate(() => priorityAudit.reads.length), 4);
+    assert.equal(await priorityPanel.evaluate(element => element.scrollWidth <= element.clientWidth), true);
+    await page.keyboard.press("Escape");
+    await priorityPanel.waitFor({state:"hidden"});
+    await page.waitForFunction(() => priorityAudit.closes.length === 2);
+    assert.deepEqual(await page.evaluate(() => priorityAudit.closes), ["view1", "view2"]);
     assert.deepEqual(await page.evaluate(() => window.fixture.operations.map(item => item[0])), ["appearance"]);
     assert.deepEqual(errors, []);
     console.log("Read-only CPU topology UI: keyboard, narrow layout, multi-group, unknown labels, reload and stale/failure checks passed.");

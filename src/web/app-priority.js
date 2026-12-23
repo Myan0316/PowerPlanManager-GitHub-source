@@ -1,0 +1,99 @@
+(() => {
+  const el = id => document.getElementById(id);
+  const panel = el("app-priority-dialog"), menu = el("tools-menu");
+  const list = el("priority-app"), status = el("app-priority-status"), read = el("read-app-priority");
+  const reload = el("reload-priority-apps");
+  const labels = new Map([["idle", "空闲"], ["below_normal", "低于正常"], ["normal", "正常"],
+                          ["above_normal", "高于正常"], ["high", "高"], ["realtime", "实时"]]);
+  const bridge = () => window.pywebview?.api;
+  const local = () => panel.open && document.documentElement.dataset.mode === "pro";
+  let generation = 0, currentView;
+
+  function release(view) {
+    if (typeof view === "string") bridge()?.close_priority_view?.(view)?.catch(() => {});
+  }
+
+  function reset() {
+    generation++;
+    release(currentView);
+    currentView = undefined;
+    list.replaceChildren();
+    list.disabled = read.disabled = true;
+    reload.disabled = false;
+    status.textContent = "";
+  }
+
+  async function refresh() {
+    reset();
+    if (!local() || typeof bridge()?.list_priority_apps !== "function") {
+      status.textContent = "当前桌面连接不支持读取应用优先级。";
+      return;
+    }
+    const request = generation;
+    reload.disabled = true;
+    status.textContent = "正在扫描可见窗口…";
+    try {
+      const reply = await bridge().list_priority_apps();
+      if (request !== generation || !local()) { release(reply?.view); return; }
+      if (reply?.status !== "ready" || typeof reply.view !== "string" || !Array.isArray(reply.choices)) {
+        release(reply?.view);
+        status.textContent = "暂时无法扫描可见窗口。";
+        return;
+      }
+      currentView = reply.view;
+      list.append(new Option("请选择应用窗口", ""));
+      for (const item of reply.choices) {
+        if (!Number.isSafeInteger(item?.index) || item.index < 0 || typeof item.name !== "string" ||
+            typeof item.title !== "string") continue;
+        const option = new Option(`${item.title} (${item.name})${item.readable === true ? "" : " · 无法读取"}`, item.index);
+        option.disabled = item.readable !== true;
+        list.append(option);
+      }
+      list.disabled = list.options.length < 2;
+      status.textContent = list.disabled ? "没有可列出的应用窗口。" : "选择窗口后，再点击读取。";
+      if (reply.choices.length === reply.limit) status.textContent += "仅列出首批窗口。";
+    } catch {
+      if (request === generation && local()) status.textContent = "暂时无法扫描可见窗口。";
+    } finally {
+      if (request === generation && local()) reload.disabled = false;
+    }
+  }
+
+  list.addEventListener("change", () => {
+    generation++;
+    read.disabled = list.value === "";
+    status.textContent = read.disabled ? "请选择应用窗口。" : "已选择窗口，尚未读取优先级。";
+  });
+
+  read.addEventListener("click", async () => {
+    if (!local() || !currentView || list.value === "" || typeof bridge()?.read_app_priority !== "function") return;
+    const request = ++generation;
+    const current = () => local() && generation === request;
+    status.textContent = "正在读取优先级…";
+    read.disabled = true;
+    const unavailable = "优先级未知。窗口可能已关闭或无法读取，请重新扫描。";
+    try {
+      const reply = await bridge().read_app_priority(currentView, Number(list.value));
+      if (current()) status.textContent = reply?.status === "available" && labels.has(reply.priority)
+        ? `当前进程优先级：${labels.get(reply.priority)}。` : unavailable;
+    } catch {
+      if (current()) status.textContent = unavailable;
+    } finally {
+      if (current()) read.disabled = false;
+    }
+  });
+
+  reload.addEventListener("click", refresh);
+  el("show-app-priority").addEventListener("click", () => {
+    if (document.documentElement.dataset.mode !== "pro" || !menu.open || panel.open) return;
+    menu.close();
+    panel.showModal();
+    el("app-priority-title").focus();
+    refresh();
+  });
+  panel.addEventListener("close", () => {
+    if (panel.open) return;
+    reset();
+    if (document.documentElement.dataset.mode === "pro") el("more-tools").focus();
+  });
+})();

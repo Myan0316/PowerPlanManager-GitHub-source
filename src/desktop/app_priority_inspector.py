@@ -1,0 +1,139 @@
+"""Local, on-demand process priority observation for visible applications."""
+
+import ctypes
+from ctypes import wintypes
+from itertools import islice
+import ntpath
+from threading import Lock
+from time import monotonic
+from uuid import uuid4
+
+from core import processes
+
+
+LIMIT = 32
+_QUERY_AND_WAIT = 0x1000 | 0x100000  # QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+_PRIORITIES = {0x40: "idle", 0x4000: "below_normal", 0x20: "normal",
+               0x8000: "above_normal", 0x80: "high", 0x100: "realtime"}
+_UNKNOWN = {"status": "unavailable"}
+
+
+class _Windows:
+    def __init__(self):
+        kernel = ctypes.WinDLL("kernel32.dll", winmode=0x800, use_last_error=True)
+        user = ctypes.WinDLL("user32.dll", winmode=0x800, use_last_error=True)
+        handle, word = wintypes.HANDLE, wintypes.DWORD
+        timeptr = ctypes.POINTER(wintypes.FILETIME)
+
+        def bind(library, name, arguments, result):
+            function = getattr(library, name)
+            function.argtypes, function.restype = arguments, result
+            return function
+
+        self.open = bind(kernel, "OpenProcess", [word, wintypes.BOOL, word], handle)
+        self.close = bind(kernel, "CloseHandle", [handle], wintypes.BOOL)
+        self.wait = bind(kernel, "WaitForSingleObject", [handle, word], word)
+        self.pid = bind(kernel, "GetProcessId", [handle], word)
+        self.times = bind(kernel, "GetProcessTimes", [handle, timeptr, timeptr, timeptr, timeptr], wintypes.BOOL)
+        self.image = bind(kernel, "QueryFullProcessImageNameW", [handle, word, wintypes.LPWSTR,
+                                                                ctypes.POINTER(word)], wintypes.BOOL)
+        self.priority = bind(kernel, "GetPriorityClass", [handle], word)
+        self.window_owner = bind(user, "GetWindowThreadProcessId", [wintypes.HWND, ctypes.POINTER(word)], word)
+        self.visible = bind(user, "IsWindowVisible", [wintypes.HWND], wintypes.BOOL)
+
+    def identity(self, handle, row):
+        hwnd, thread, pid, name, _ = row
+        owner = wintypes.DWORD()
+        if (self.wait(handle, 0) != 0x102 or self.pid(handle) != pid or not self.visible(hwnd)
+                or self.window_owner(hwnd, ctypes.byref(owner)) != thread or owner.value != pid):
+            return None
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not self.times(handle, *(ctypes.byref(t) for t in times)):
+            return None
+        created = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+        image = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(image))
+        if not created or not self.image(handle, 0, image, ctypes.byref(size)):
+            return None
+        if ntpath.basename(image.value).lower() != name or self.wait(handle, 0) != 0x102:
+            return None
+        return pid, created
+
+
+class PriorityInspector:
+    """Keeps bounded handles for a short local view, never reopens on selection."""
+
+    def __init__(self, *, native=_Windows, enumerate_windows=processes._desktop_windows, clock=monotonic):
+        self._native = native
+        self._enumerate = enumerate_windows
+        self._clock = clock
+        self._lock = Lock()
+        self._view = None
+        self._rows = []
+
+    def _clear(self):
+        rows, self._rows = self._rows, []
+        self._view = None
+        for api, handle, _, _ in rows:
+            if handle:
+                api.close(handle)
+
+    def close(self, view=None):
+        with self._lock:
+            if view is None or (type(view) is str and self._view and view == self._view[0]):
+                self._clear()
+
+    def refresh(self):
+        with self._lock:
+            self._clear()
+            try:
+                api = self._native()
+                choices = []
+                for row in islice(self._enumerate(limit=LIMIT), LIMIT):
+                    _, _, pid, name, title = row
+                    handle = api.open(_QUERY_AND_WAIT, False, pid)
+                    try:
+                        identity = api.identity(handle, row) if handle else None
+                        choices.append({"index": len(self._rows), "name": name, "title": title,
+                                        "readable": identity is not None})
+                        if handle and identity is None:
+                            api.close(handle)
+                            handle = None
+                        self._rows.append((api, handle, row, identity))
+                    except Exception:
+                        if handle:
+                            api.close(handle)
+                        raise
+                view = uuid4().hex
+                self._view = (view, self._clock() + 60)
+                return {"status": "ready", "view": view, "choices": choices, "limit": LIMIT}
+            except (OSError, AttributeError, ValueError):
+                self._clear()
+                return dict(_UNKNOWN)
+
+    def observe(self, view, index):
+        with self._lock:
+            if not self._view or type(view) is not str or view != self._view[0]:
+                return dict(_UNKNOWN)
+            if self._clock() >= self._view[1]:
+                self._clear()
+                return dict(_UNKNOWN)
+            if type(index) is not int or not 0 <= index < len(self._rows):
+                return dict(_UNKNOWN)
+            api, handle, row, identity = self._rows[index]
+            if not identity:
+                return dict(_UNKNOWN)
+            try:
+                if api.identity(handle, row) != identity:
+                    priority = None
+                else:
+                    priority = _PRIORITIES.get(api.priority(handle))
+                    if api.identity(handle, row) != identity:
+                        priority = None
+            except (OSError, AttributeError, ValueError):
+                priority = None
+            if priority:
+                return {"status": "available", "priority": priority}
+            self._rows[index] = (api, None, row, None)
+            api.close(handle)
+            return dict(_UNKNOWN)

@@ -1,0 +1,85 @@
+import ctypes
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import support
+from desktop.app_priority_inspector import PriorityInspector, _Windows
+
+
+class AppPriorityTests(unittest.TestCase):
+    def setUp(self):
+        self.win = Mock()
+        self.win.open.side_effect = lambda access, inherit, pid: pid * 10
+        self.win.identity.side_effect = lambda handle, row: (row[2], 100)
+        self.win.priority.return_value = 0x4000
+        self.scan = Mock(return_value=[(10, 11, 1, "same.exe", "First"), (20, 21, 2, "same.exe", "Second")])
+        self.clock = Mock(return_value=20)
+        self.port = PriorityInspector(native=lambda: self.win, enumerate_windows=self.scan, clock=self.clock)
+
+    def test_visible_same_name_instances_keep_separate_read_only_handles(self):
+        result = self.port.refresh()
+        self.scan.assert_called_once_with(limit=32)
+        self.assertEqual([call.args for call in self.win.open.call_args_list],
+                         [(0x101000, False, 1), (0x101000, False, 2)])
+        self.assertEqual([row["title"] for row in result["choices"]], ["First", "Second"])
+        self.assertEqual(set(result["choices"][0]), {"index", "name", "title", "readable"})
+        self.win.priority.assert_not_called()
+        self.assertEqual(self.port.observe(result["view"], 1), {"status": "available", "priority": "below_normal"})
+        self.win.priority.assert_called_once_with(20)
+        self.port.close(result["view"])
+        self.assertEqual([call.args[0] for call in self.win.close.call_args_list], [10, 20])
+
+    def test_changed_or_exited_identity_before_or_after_read_is_never_reported(self):
+        for identities, calls in (([(1, 101)], 0), ([(1, 100), None], 1)):
+            self.setUp()
+            view = self.port.refresh()["view"]
+            self.win.identity.side_effect = identities
+            self.assertEqual(self.port.observe(view, 0), {"status": "unavailable"})
+            self.assertEqual(self.win.priority.call_count, calls)
+            self.assertEqual(self.port.observe(view, 0), {"status": "unavailable"})
+            self.win.close.assert_called_once_with(10)
+            self.assertEqual(self.win.open.call_count, 2)
+
+    def test_old_view_and_expired_handles_cannot_be_used(self):
+        older = self.port.refresh()["view"]
+        newer = self.port.refresh()["view"]
+        self.port.close(older)
+        for view, index in ((older, 0), (newer, 42), (newer, True), (newer, {"pid": 42})):
+            self.assertEqual(self.port.observe(view, index), {"status": "unavailable"})
+        self.clock.return_value = 81
+        self.assertEqual(self.port.observe(newer, 0), {"status": "unavailable"})
+        self.win.priority.assert_not_called()
+        self.assertEqual(self.win.close.call_count, 4)
+
+    def test_no_access_and_unsupported_priority_codes_are_unknown(self):
+        self.win.open.side_effect = [None, 20]
+        result = self.port.refresh()
+        self.assertFalse(result["choices"][0]["readable"])
+        self.win.priority.return_value = 0xDEADBEEF
+        for index in (0, 1):
+            self.assertEqual(self.port.observe(result["view"], index), {"status": "unavailable"})
+        self.win.priority.assert_called_once_with(20)
+        self.win.close.assert_called_once_with(20)
+
+    def test_defensively_bounds_opened_handles_even_if_enumerator_overproduces(self):
+        self.scan.return_value = [(100 + i, 200 + i, 1 + i, "same.exe", str(i)) for i in range(40)]
+        result = self.port.refresh()
+        self.assertEqual((len(result["choices"]), self.win.open.call_count), (32, 32))
+        self.port.close(result["view"])
+        self.assertEqual(self.win.close.call_count, 32)
+
+    def test_native_bindings_are_limited_to_queries(self):
+        names = []
+
+        class Dll:
+            def __getattr__(self, name):
+                names.append(name)
+                return Mock()
+
+        with patch.object(ctypes, "WinDLL", return_value=Dll(), create=True) as library:
+            _Windows()
+        self.assertEqual(set(names), {"OpenProcess", "CloseHandle", "WaitForSingleObject", "GetProcessId",
+                                      "GetProcessTimes", "QueryFullProcessImageNameW", "GetPriorityClass",
+                                      "GetWindowThreadProcessId", "IsWindowVisible"})
+        self.assertEqual(library.call_count, 2)

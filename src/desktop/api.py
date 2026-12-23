@@ -77,6 +77,8 @@ class PlanApi:
             self._settings = app_settings.defaults()
             self._config_issue = str(error)
         self._workspace = "normal"
+        from desktop.app_priority_inspector import PriorityInspector
+        self._priority_inspector = PriorityInspector()
         self._grant = None
         self._switcher = AutoSwitcher(guard=self._background_guard, notify=self._notify)
         self._switcher.configure(self._settings["AutoSwitch"])
@@ -145,6 +147,7 @@ class PlanApi:
         with self._lock:
             self._closing = True
         drained = self._switcher.stop()
+        self._priority_inspector.close()
         self._end_grant()
         with self._monitor_lock:
             self._monitor_paused = True
@@ -161,6 +164,7 @@ class PlanApi:
     def _display_changed(self, visible):
         self._desktop_visible = visible
         if not visible:
+            self._priority_inspector.close()
             if self._grant:
                 self._grant.revoke()
             # Reject requests issued before the native hide even if the JS
@@ -231,6 +235,28 @@ class PlanApi:
         from core.cpu_selection_preview import preview_cpu_coordinates
 
         return preview_cpu_coordinates(shown, selected, read=self.get_cpu_topology)
+
+    def list_priority_apps(self):
+        if self._closing or not self._desktop_visible or self._workspace != "pro":
+            return {"status": "unavailable"}
+        result = self._priority_inspector.refresh()
+        if self._closing or not self._desktop_visible or self._workspace != "pro":
+            if result.get("view"):
+                self._priority_inspector.close(result["view"])
+            return {"status": "unavailable"}
+        return result
+
+    def read_app_priority(self, view, index):
+        if self._closing or not self._desktop_visible or self._workspace != "pro":
+            return {"status": "unavailable"}
+        result = self._priority_inspector.observe(view, index)
+        if self._closing or not self._desktop_visible or self._workspace != "pro":
+            return {"status": "unavailable"}
+        return result
+
+    def close_priority_view(self, view):
+        if type(view) is str:
+            self._priority_inspector.close(view)
 
     def review_plan_locally(self, plan_id):
         from core.read_queries import ReadOnlyQueries
@@ -1261,6 +1287,7 @@ class PlanApi:
             appearance.save_appearance(prefs["Mode"], prefs["Accent"], workspace=workspace)
             self._workspace = workspace
             if workspace != "pro":
+                self._priority_inspector.close()
                 self._end_grant()
             return self.authorization_status()
 

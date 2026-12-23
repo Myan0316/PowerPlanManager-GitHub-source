@@ -136,14 +136,13 @@ def _is_cloaked(dwmapi, hwnd):
     return result == 0 and value.value != 0
 
 
-def desktop_apps():
-    """Return [{"name", "title"}] for processes owning visible app windows."""
+def _desktop_windows(*, limit=None):
     api = _load()
     user32, dwmapi, get_long = api["user32"], api["dwmapi"], api["get_long"]
     pids = _snapshot()
     own = pids.get(os.getpid()) or os.path.basename(sys.executable).lower()
     excluded = SHELL_PROCESSES | {own}
-    found = {}
+    found = []
 
     def visit(hwnd, _lparam):
         try:
@@ -163,21 +162,31 @@ def desktop_apps():
             if not title:
                 return True
             pid = wintypes.DWORD(0)
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            thread = user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
             name = pids.get(int(pid.value))
-            if not name or name in excluded or name in found:
+            if not thread or not name or name in excluded:
                 return True
             try:
                 validate_process_name(name)
             except ValueError:
                 return True
-            found[name] = title
+            found.append((hwnd, thread, pid.value, name, title))
+            if limit is not None and len(found) >= limit:
+                return False
         except Exception:  # never let a callback exception escape into Win32
             pass
         return True
 
     callback = api["enum_proc"](visit)
     user32.EnumWindows(callback, 0)
+    return found
+
+
+def desktop_apps():
+    """Return the legacy name-deduplicated window list for rule matching only."""
+    found = {}
+    for _, _, _, name, title in _desktop_windows():
+        found.setdefault(name, title)
     return [{"name": name, "title": found[name]} for name in sorted(found)]
 
 
