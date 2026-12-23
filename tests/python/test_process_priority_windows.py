@@ -2,6 +2,7 @@
 
 import ctypes
 from ctypes import wintypes
+from io import BytesIO
 import os
 from pathlib import Path
 import subprocess
@@ -10,7 +11,7 @@ from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 
@@ -21,6 +22,7 @@ _CREATE_NO_WINDOW = 0x08000000
 _JOB_LIST_ATTRIBUTE = 0x00020000 | 13  # WinBase.h input flag + ProcThreadAttributeJobList
 _JOB_LIMIT_ACTIVE_PROCESS = 0x00000008
 _ERROR_INSUFFICIENT_BUFFER = 122
+_SHARING_ERRORS = (32, 33)  # ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
 _WAIT_OBJECT_0 = 0
 _WAIT_TIMEOUT = 0x00000102
 _WAIT_FAILED = 0xFFFFFFFF
@@ -76,15 +78,44 @@ def _wait_for_proof(pid, live, marker, nonce):
         if not live():
             raise AssertionError("owned child exited before proving startup")
         try:
-            with marker.open("rb") as stream:
-                proof = stream.read(len(expected) + 1)
+            proof = _read_proof(marker, len(expected) + 1)
         except FileNotFoundError:
+            time.sleep(0.02)
+            continue
+        except OSError as error:
+            if getattr(error, "winerror", None) not in _SHARING_ERRORS:
+                raise
             time.sleep(0.02)
             continue
         if proof != expected:
             raise AssertionError("wrong owned child startup proof")
         return
     raise AssertionError("owned child startup proof timed out")
+
+
+def _read_proof(marker, limit):
+    if os.name != "nt":
+        with marker.open("rb") as stream:
+            return stream.read(limit)
+
+    # The CRT's open() may reduce distinct Windows denial reasons to EACCES.
+    # Read only the owned marker, sharing rename/delete, and preserve the
+    # Win32 error so the caller retries only a sharing or byte-lock conflict.
+    kernel = ctypes.WinDLL("kernel32.dll", winmode=0x800, use_last_error=True)
+    open_file = _bind(kernel, "CreateFileW", [_WIDE, _DWORD, _DWORD, _VOID, _DWORD, _DWORD, _VOID], _VOID)
+    read_file = _bind(kernel, "ReadFile", [_VOID, _VOID, _DWORD, ctypes.POINTER(_DWORD), _VOID], wintypes.BOOL)
+    close = _bind(kernel, "CloseHandle", [_VOID], wintypes.BOOL)
+    handle = open_file(str(marker), 0x80000000, 0x7, None, 3, 0x80, None)
+    _checked(handle not in (None, ctypes.c_void_p(-1).value), "CreateFileW(owned startup proof)")
+    try:
+        buffer = ctypes.create_string_buffer(limit)
+        count = _DWORD()
+        _checked(read_file(handle, buffer, limit, ctypes.byref(count), None), "ReadFile(owned startup proof)")
+        if count.value > limit:
+            raise AssertionError("invalid owned startup proof length")
+        return buffer.raw[:count.value]
+    finally:
+        _checked(close(handle), "CloseHandle(owned startup proof)")
 
 
 def _run_owned_round(test, observe, set_priority, expected_pid):
@@ -263,6 +294,96 @@ class NativeWindowsPriorityTests(unittest.TestCase):
 
 
 class NativePriorityContractTests(unittest.TestCase):
+    @staticmethod
+    def windows_error(code):
+        error = PermissionError(13, "simulated Win32 marker failure")
+        error.winerror = code
+        return error
+
+    def test_owned_marker_transient_windows_lock_retries_then_accepts_exact_bytes(self):
+        for code in (32, 33):
+            with self.subTest(code=code):
+                marker = Mock()
+                marker.open.side_effect = [self.windows_error(code), BytesIO(b"nonce 42\n")]
+                with patch.object(os, "name", "posix"), patch.object(time, "sleep") as sleep:
+                    _wait_for_proof(42, lambda: True, marker, "nonce")
+                self.assertEqual(marker.open.call_count, 2)
+                sleep.assert_called_once_with(0.02)
+
+    def test_owned_marker_access_denied_or_wrong_evidence_is_not_retried(self):
+        for first, expected in ((PermissionError(13, "unspecified denial"), PermissionError),
+                                (self.windows_error(5), PermissionError),
+                                (BytesIO(b"stale_nonce 42\n"), AssertionError),
+                                (BytesIO(b"nonce 43\n"), AssertionError)):
+            with self.subTest(first=first):
+                marker = Mock()
+                marker.open.side_effect = [first, BytesIO(b"nonce 42\n")]
+                with patch.object(os, "name", "posix"), patch.object(time, "sleep") as sleep:
+                    with self.assertRaises(expected):
+                        _wait_for_proof(42, lambda: True, marker, "nonce")
+                marker.open.assert_called_once_with("rb")
+                sleep.assert_not_called()
+
+    def test_owned_marker_persistent_windows_lock_times_out_within_existing_budget(self):
+        marker = Mock()
+        marker.open.side_effect = self.windows_error(32)
+        with (patch.object(os, "name", "posix"),
+              patch.object(time, "monotonic", side_effect=[0, 0, 5, 10]),
+              patch.object(time, "sleep") as sleep):
+            with self.assertRaisesRegex(AssertionError, "startup proof timed out"):
+                _wait_for_proof(42, lambda: True, marker, "nonce")
+        self.assertEqual(marker.open.call_count, 2)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_windows_proof_reader_keeps_exact_os_errors_and_closes_only_opened_handle(self):
+        io_calls = []
+        last_error = 0
+        outcome = "success"
+
+        def open_file(path, access, sharing, security, disposition, attrs, template):
+            nonlocal last_error
+            io_calls.append("open")
+            self.assertEqual((path, access, sharing, security, disposition, attrs, template),
+                             ("owned-marker", 0x80000000, 0x7, None, 3, 0x80, None))
+            if outcome == "open denied":
+                last_error = 5
+                return ctypes.c_void_p(-1).value
+            return 123
+
+        def read_file(handle, data, size, count, overlapped):
+            nonlocal last_error
+            io_calls.append("read")
+            self.assertEqual((handle, size, overlapped), (123, 10, None))
+            if outcome == "read locked":
+                last_error = 33
+                return 0
+            ctypes.memmove(data, b"nonce 42\n", 9)
+            ctypes.cast(count, ctypes.POINTER(_DWORD)).contents.value = 9
+            return 1
+
+        def close(handle):
+            nonlocal last_error
+            self.assertEqual(handle, 123)
+            io_calls.append("close")
+            last_error = 0
+            return 1
+
+        lib = SimpleNamespace(CreateFileW=open_file, ReadFile=read_file, CloseHandle=close)
+        with (patch.object(os, "name", "nt"),
+              patch.object(ctypes, "WinDLL", return_value=lib, create=True) as load,
+              patch.object(ctypes, "get_last_error", side_effect=lambda: last_error, create=True),
+              patch.object(ctypes, "WinError", side_effect=lambda code, _: self.windows_error(code), create=True)):
+            self.assertEqual(_read_proof("owned-marker", 10), b"nonce 42\n")
+            self.assertEqual(io_calls, ["open", "read", "close"])
+            load.assert_called_once_with("kernel32.dll", winmode=0x800, use_last_error=True)
+            for outcome, expected_error, calls in (("open denied", 5, ["open"]),
+                                                   ("read locked", 33, ["open", "read", "close"])):
+                io_calls.clear()
+                with self.assertRaises(PermissionError) as error:
+                    _read_proof("owned-marker", 10)
+                self.assertEqual(error.exception.winerror, expected_error)
+                self.assertEqual(io_calls, calls)
+
     def test_not_enabled_on_local_windows_linux_or_arm_ci(self):
         env = {"GITHUB_ACTIONS": "true", "CI": "true", "RUNNER_OS": "Windows", "RUNNER_ARCH": "X64",
                "RUNNER_ENVIRONMENT": "github-hosted", "PPM_CI_OWNED_PRIORITY_TEST": "1"}
@@ -416,9 +537,10 @@ class NativePriorityContractTests(unittest.TestCase):
                     _wait_for_proof(child.pid, live, marker, nonce)
                     with self.assertRaisesRegex(AssertionError, "wrong owned child startup proof"):
                         _wait_for_proof(child.pid, live, marker, uuid4().hex)
-                    marker.write_bytes(f"{nonce} {child.pid + 1}\n".encode("ascii"))
+                    wrong_pid_marker = marker.with_name("wrong-pid")
+                    wrong_pid_marker.write_bytes(f"{nonce} {child.pid + 1}\n".encode("ascii"))
                     with self.assertRaisesRegex(AssertionError, "wrong owned child startup proof"):
-                        _wait_for_proof(child.pid, live, marker, nonce)
+                        _wait_for_proof(child.pid, live, wrong_pid_marker, nonce)
                 finally:
                     child.communicate(timeout=10)
                 self.assertEqual(child.returncode, 0)
