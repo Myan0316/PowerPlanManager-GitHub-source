@@ -23,6 +23,7 @@ from desktop.operations import SYSTEM32, execute
 from desktop import login, recovery, rule_startup_guard
 
 HELPER_DRAIN_MESSAGE = "Windows 授权进程尚未确认退出；已暂停电源写入，请稍后核对。"
+LOCAL_RULE_STOP_MESSAGE = "多规则会话已接管。请先在自动切换中选择保留当前或恢复并停止。"
 
 
 MUTATING_ACTIONS = {
@@ -61,6 +62,10 @@ class PlanApi:
         self._rule_archive_generation = 0
         self._rule_archive_review = None
         self._session_writer_lease = None
+        # The released app cannot yet establish durable multi-rule ownership.
+        # A future trusted composition root, never the renderer, may bind an
+        # already admitted LocalRuleSession under the common writer guard.
+        self._local_rule_session = None
         self._allow_background = False
         self._desktop_visible = True
         self._monitor = None
@@ -103,6 +108,7 @@ class PlanApi:
         acquired = self._lock.acquire(blocking=False)
         try:
             yield (acquired and not self._unknown_state and not self._closing
+                   and not self._local_rule_requires_stop()
                    and self._check_rule_startup() and elevation.helper_drain_confirmed())
         finally:
             if acquired:
@@ -132,6 +138,8 @@ class PlanApi:
             self._tray.post(event)
 
     def _configure(self):
+        if self._local_rule_requires_stop():
+            return
         config = self._settings["AutoSwitch"]
         self._switcher.configure(config)
         if (config["Enabled"] and self._ready and self._allow_background and not self._closing
@@ -147,6 +155,7 @@ class PlanApi:
         # also serialises shutdown with an already-running operation.
         with self._lock:
             self._closing = True
+        multi_drained = self._local_rule_session is None or self._local_rule_session.shutdown() is True
         drained = self._switcher.stop()
         self._priority_inspector.close()
         self._end_grant()
@@ -155,7 +164,7 @@ class PlanApi:
             self._close_monitor()
         # Any helper whose exit wasn't proved during a write keeps its exact
         # handle. Closing the widget must not grant an affirmative drain.
-        return drained is True and elevation.helper_drain_confirmed()
+        return multi_drained and drained is True and elevation.helper_drain_confirmed()
 
     def _close_monitor(self):
         if self._monitor is not None:
@@ -846,6 +855,39 @@ class PlanApi:
             "candidate_count": candidate_count, "legacy": legacy_status, "blockers": blockers,
         }
 
+    def _local_rule_requires_stop(self):
+        return self._local_rule_session is not None and self._local_rule_session.requires_stop
+
+    def _require_legacy_rule_control(self):
+        if self._local_rule_requires_stop():
+            raise RuntimeError(LOCAL_RULE_STOP_MESSAGE)
+
+    def _native_rule_session_confirmation(self, title, text):
+        if not self._desktop_visible or self._closing or not webview.windows:
+            return False
+        return webview.windows[0].create_confirmation_dialog(title, text) is True
+
+    @staticmethod
+    def _local_rule_unavailable():
+        return {"status": "blocked", "reason": "runtime_not_admitted", "phase": "unavailable",
+                "activation_available": False, "keep_current_available": False}
+
+    def local_rule_session_status(self):
+        session = self._local_rule_session
+        return session.status() if session is not None else self._local_rule_unavailable()
+
+    def review_local_rule_session(self, action):
+        session = self._local_rule_session
+        return session.review(action) if session is not None else self._local_rule_unavailable()
+
+    def confirm_local_rule_session(self, review_id):
+        session = self._local_rule_session
+        return session.confirm(review_id) if session is not None else self._local_rule_unavailable()
+
+    def cancel_local_rule_session(self, review_id):
+        session = self._local_rule_session
+        return session.cancel(review_id) if session is not None else self._local_rule_unavailable()
+
     def review_rule_recovery_locally(self):
         """Inspect local history and a fresh inventory without changing either."""
         from core.rule_write_journal import PlanObservation
@@ -983,6 +1025,7 @@ class PlanApi:
 
     def switch_control(self, action, decision=None, round_id=None):
         with self._exclusive():
+            self._require_legacy_rule_control()
             status = self._switcher.status()
             if not status["enabled"]:
                 raise ValueError("自动切换已关闭，请先配置规则。")
@@ -1008,6 +1051,7 @@ class PlanApi:
 
     def save_behavior(self, settings, decision=None, round_id=None):
         with self._exclusive():
+            self._require_legacy_rule_control()
             self._ensure_config()
             if not isinstance(settings, dict) or "AutoSwitch" not in settings:
                 raise ValueError("缺少自动切换设置。")
@@ -1099,6 +1143,8 @@ class PlanApi:
         # The attached WinForms close hook shows the exact retry reason.
         # Before attachment, fail closed as a fallback without pumping UI.
         if not getattr(self._tray, "attached", False):
+            if self._local_rule_requires_stop():
+                return False
             try:
                 self._require_helper_close_ready()
             except HelperCloseBlocked:
@@ -1111,6 +1157,8 @@ class PlanApi:
             return False
         try:
             self._require_helper_close_ready()
+            if self._local_rule_requires_stop():
+                raise HelperCloseBlocked(LOCAL_RULE_STOP_MESSAGE)
             status = self._switcher.status()
             if self._unknown_state or (status["engaged"] and not status["overridden"]):
                 decision = choose(self._unknown_state) if choose else None
@@ -1140,6 +1188,7 @@ class PlanApi:
             self._lock.release()
 
     def _require_known_state(self):
+        self._require_legacy_rule_control()
         if not self._check_rule_startup():
             raise RuntimeError(rule_startup_guard.BLOCKED_MESSAGE)
         if not elevation.helper_drain_confirmed():
