@@ -271,6 +271,36 @@ class PlanApi:
         from query_cli import execute
         return execute([name])[1]
 
+    def select_agent_setup_workspace_locally(self):
+        from desktop.agent_setup_workspace import WorkspaceError, check_workspace, choose_directory
+
+        # The renderer supplies no path; only the native single-folder picker
+        # can select the workspace. Don't finish a request from an old view.
+        epoch = self._visible_desktop_epoch()
+        def result(status):
+            return {"status": status, "connection": "not_checked"}
+        if epoch is None or not webview.windows:
+            return result("unavailable")
+        try:
+            with self._exclusive():
+                if self._visible_desktop_epoch() != epoch:
+                    return result("unavailable")
+                root = choose_directory(webview.windows[0])
+                if self._visible_desktop_epoch() != epoch:
+                    return result("unavailable")
+                if root is None:
+                    return result("cancelled")
+                found = check_workspace(root)
+                if self._visible_desktop_epoch() != epoch:
+                    return result("unavailable")
+                return {**result("paths_found"), "command": found["command"], "script": found["script"]}
+        except OperationBusy:
+            return result("busy")
+        except WorkspaceError as error:
+            return result(str(error) if self._visible_desktop_epoch() == epoch else "unavailable")
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError):
+            return result("unavailable")
+
     def check_agent_setup_config_locally(self, kind, command, script, text):
         """Check user-supplied text locally; no settings, client or file access."""
         from agent_config_check import MAX_CONFIG_BYTES, inspect_config

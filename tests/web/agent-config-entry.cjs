@@ -6,7 +6,7 @@ const {chromium} = require("playwright");
 
 function mockDesktop(withBridge) {
   const id = "00000000-0000-4000-8000-000000000001";
-  const state = window.agentCheck = {calls: [], operations: [], visibilityListeners: new Map()};
+  const state = window.agentCheck = {calls: [], pickers: [], operations: [], visibilityListeners: new Map()};
   for (const target of [document, window]) {
     const add = target.addEventListener.bind(target), remove = target.removeEventListener.bind(target);
     target.addEventListener = (type, callback, options) => {
@@ -28,8 +28,10 @@ function mockDesktop(withBridge) {
     preview_pasted_draft: async () => { throw Error("must not preview a power draft"); },
     plan_overview: async () => ({status: "ready", plans: [{id, name: "测试计划", active: true, timeouts: {display: {ac: 30, dc: 30}, sleep: {ac: 60, dc: 60}}}]}),
   };
-  if (withBridge) api.check_agent_setup_config_locally = (...args) => new Promise((resolve, reject) =>
-    state.calls.push({args, resolve, reject}));
+  if (withBridge) {
+    api.check_agent_setup_config_locally = (...args) => new Promise((resolve, reject) => state.calls.push({args, resolve, reject}));
+    api.select_agent_setup_workspace_locally = (...args) => new Promise(resolve => state.pickers.push({args, resolve}));
+  }
   window.pywebview = {api};
 }
 
@@ -39,7 +41,7 @@ function mockDesktop(withBridge) {
   const file = pathToFileURL(path.resolve(__dirname, "../../src/web/index.html")).href;
   try {
     for (const withBridge of [true, false]) {
-      const page = await browser.newPage({viewport: {width: 430, height: 620}});
+      const page = await browser.newPage({viewport: {width: 430, height: 620}, reducedMotion: "reduce"});
       page.setDefaultTimeout(5000);
       const errors = [], network = [];
       page.on("pageerror", error => errors.push(error.message));
@@ -51,6 +53,8 @@ function mockDesktop(withBridge) {
       const summary = panel.locator("summary").filter({hasText: "连接已有助手（可选）"});
       const innerSummary = panel.locator("summary").filter({hasText: "离线核对已有配置"});
       const check = panel.getByRole("button", {name: "离线核对配置"});
+      const pick = panel.getByRole("button", {name: "从已有源码目录填写路径"});
+      const config = panel.getByRole("textbox", {name: "配置预览（只添加一项，不替换其他配置）"});
       const python = panel.getByRole("textbox", {name: "独立 Python 环境的 python.exe"});
       const script = panel.getByRole("textbox", {name: "源码中的 query_mcp.py 路径"});
       const input = panel.getByRole("textbox", {name: /粘贴已有配置/});
@@ -69,7 +73,79 @@ function mockDesktop(withBridge) {
         await panel.getByText("当前版本无法离线核对粘贴的配置。仍可使用上面的配置预览。").waitFor();
         assert.equal(await check.count(), 0);
         assert.equal(await input.count(), 0);
+        assert.equal(await pick.count(), 0);
       } else {
+        const pickerCalls = () => page.evaluate(() => agentCheck.pickers.length);
+        const waitPicker = panel.getByText("请在本机选择已有源码目录。", {exact: true});
+        const chosenCommand = String.raw`D:\我的项目\.venv\Scripts\python.exe`;
+        const chosenScript = String.raw`D:\我的项目\src\query_mcp.py`;
+        const beginPick = async () => {
+          const i = await pickerCalls();
+          await pick.click();
+          await waitPicker.waitFor();
+          assert.deepEqual(await page.evaluate(index => agentCheck.pickers[index].args, i), []);
+          return i;
+        };
+        const answerPick = (i, status = "paths_found") => page.evaluate(([index, stage, python, script]) =>
+          agentCheck.pickers[index].resolve({status: stage, connection: "not_checked", command: python, script}),
+        [i, status, chosenCommand, chosenScript]);
+        assert.equal(await pickerCalls(), 0);
+        let selecting = await beginPick();
+        await answerPick(selecting, "cancelled");
+        await panel.getByText("已取消选择，原路径保留。", {exact: true}).waitFor();
+        assert.equal(await python.inputValue(), command);
+        assert.equal(await script.inputValue(), entry);
+
+        selecting = await beginPick();
+        await python.fill(String.raw`C:\HandEntered\python.exe`);
+        await answerPick(selecting);
+        assert.equal(await python.inputValue(), String.raw`C:\HandEntered\python.exe`);
+        assert.equal(await script.inputValue(), entry);
+
+        selecting = await beginPick();
+        await options.selectOption("stdio");
+        await answerPick(selecting);
+        assert.equal(await python.inputValue(), String.raw`C:\HandEntered\python.exe`);
+        await options.selectOption("codex");
+
+        selecting = await beginPick();
+        await page.evaluate(async () => {
+          await window.desktopEvent({type: "visibility", visible: false});
+          await window.desktopEvent({type: "visibility", visible: true});
+        });
+        await answerPick(selecting);
+        assert.equal(await waitPicker.count(), 0);
+        assert.equal(await python.inputValue(), String.raw`C:\HandEntered\python.exe`);
+
+        selecting = await beginPick();
+        await summary.evaluate(node => { node.parentElement.open = false; node.parentElement.open = true; });
+        await answerPick(selecting);
+        assert.equal(await python.inputValue(), String.raw`C:\HandEntered\python.exe`);
+        assert.equal(await waitPicker.count(), 0);
+
+        selecting = await beginPick();
+        await answerPick(selecting, "layout_not_found");
+        await panel.getByText("没有找到约定的源码和 .venv 布局。可重新选目录或保留手填路径。", {exact: true}).waitFor();
+        assert.equal(await script.inputValue(), entry);
+
+        selecting = await beginPick();
+        await answerPick(selecting, "cleanup_unconfirmed");
+        await panel.getByText("无法确认检查用的目录或文件已关闭。原路径保留；如需重新选择，请先关闭并重开软件。", {exact: true}).waitFor();
+        assert.equal(await script.inputValue(), entry);
+        assert.equal(await python.inputValue(), String.raw`C:\HandEntered\python.exe`);
+        assert.equal(await pickerCalls(), selecting + 1, "do not try another selection after an uncertain close");
+
+        selecting = await beginPick();
+        await answerPick(selecting);
+        await panel.getByText("已填写路径，请核对下方配置。", {exact: true}).waitFor();
+        await panel.getByText("只核对了文件位置，未验证文件内容、依赖或客户端连通。", {exact: true}).waitFor();
+        assert.equal(await python.inputValue(), chosenCommand);
+        assert.equal(await script.inputValue(), chosenScript);
+        assert.equal(await config.inputValue(), "[mcp_servers.powerplanmanager]\ncommand = " +
+          JSON.stringify(chosenCommand) + "\nargs = [" + JSON.stringify(chosenScript) + "]");
+        assert.equal(await pickerCalls(), selecting + 1);
+        await python.fill(command);
+        await script.fill(entry);
         await innerSummary.click();
         assert.equal(await visibilityCount(), 2);
         assert.equal(await check.isEnabled(), false);
@@ -190,6 +266,6 @@ function mockDesktop(withBridge) {
       assert.ok((await page.evaluate(() => agentCheck.operations)).every(([command]) => command === "appearance"));
       await page.close();
     }
-    console.log("Agent config entry: explicit submit, bounded paste, cleanup, stale results, redaction and missing bridge passed.");
+    console.log("Agent config entry: bounded native path selection, manual edit protection, offline check, stale results and redaction passed.");
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

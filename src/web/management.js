@@ -444,11 +444,78 @@ function appendAgentConfigCheck(setup, selectedConfig) {
   };
 }
 
+function appendAgentWorkspacePicker(area, setup, applyPaths) {
+  if (typeof api.select_agent_setup_workspace_locally !== "function") return {reset() {}, dispose() {}};
+  const choose = element("button", "从已有源码目录填写路径");
+  choose.type = "button";
+  const receipt = element("p");
+  receipt.setAttribute("role", "status");
+  area.append(choose, element("p", "选择含 requirements-agent.txt 的可信源码根目录。只查找其中的 .venv；其他位置请手动填写。"), receipt);
+  let generation = 0;
+  let disposed = false;
+  const hidden = () => document.hidden || window.desktopVisible === false;
+  const visible = () => !disposed && area.isConnected && setup.open && el("panel").open && !hidden();
+  function reset() {
+    generation++;
+    choose.disabled = false;
+    receipt.textContent = "";
+  }
+  const resetIfHidden = () => { if (hidden()) reset(); };
+  const lifecycle = new MutationObserver(changes => {
+    if (changes.some(change => change.oldValue !== null)) reset();
+  });
+  lifecycle.observe(setup, {attributes: true, attributeFilter: ["open"], attributeOldValue: true});
+  document.addEventListener("visibilitychange", resetIfHidden);
+  window.addEventListener("ppm-desktop-visibility", resetIfHidden);
+  choose.onclick = async () => {
+    if (choose.disabled || !visible()) return;
+    const request = ++generation;
+    const current = () => request === generation && visible();
+    choose.disabled = true;
+    receipt.textContent = "请在本机选择已有源码目录。";
+    const unavailable = "本机无法核对所选目录，手填路径未改动。";
+    try {
+      const result = await api.select_agent_setup_workspace_locally();
+      if (!current()) return;
+      if (result?.connection === "not_checked" && result.status === "paths_found" &&
+          applyPaths(result.command, result.script)) {
+        receipt.textContent = "已填写路径，请核对下方配置。";
+        return;
+      }
+      const messages = new Map([
+        ["cancelled", "已取消选择，原路径保留。"],
+        ["unsupported_path", "仅支持普通本机固定 NTFS 目录，不支持网络或重解析路径。原路径保留。"],
+        ["layout_not_found", "没有找到约定的源码和 .venv 布局。可重新选目录或保留手填路径。"],
+        ["cleanup_unconfirmed", "无法确认检查用的目录或文件已关闭。原路径保留；如需重新选择，请先关闭并重开软件。"],
+        ["busy", "已有本机操作，原路径保留。"],
+      ]);
+      receipt.textContent = (result?.connection === "not_checked" && messages.get(result.status)) || unavailable;
+    } catch {
+      if (current()) receipt.textContent = unavailable;
+    } finally {
+      if (current()) choose.disabled = false;
+    }
+  };
+  return {
+    reset,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      lifecycle.disconnect();
+      document.removeEventListener("visibilitychange", resetIfHidden);
+      window.removeEventListener("ppm-desktop-visibility", resetIfHidden);
+      reset();
+    },
+  };
+}
+
 function appendAgentSetup(body) {
   const setup = element("details");
   setup.append(element("summary", "连接已有助手（可选）"),
     element("p", "不连接也可以在本机填写。连接需要源码目录和已安装 requirements-agent.txt 的独立 Python 环境；便携版不包含此环境。"));
   const client = selector(setup, "已有客户端", [["codex", "Codex（TOML）"], ["stdio", "其他 stdio 客户端（JSON）"]]);
+  const workspaceAction = element("div");
+  if (typeof api.select_agent_setup_workspace_locally === "function") setup.append(workspaceAction);
   const executable = field(setup, "独立 Python 环境的 python.exe", element("input"));
   const script = field(setup, "源码中的 query_mcp.py 路径", element("input"));
   executable.type = script.type = "text";
@@ -463,7 +530,7 @@ function appendAgentSetup(body) {
   notice.setAttribute("role", "status");
   const steps = element("p");
   function isLocalPath(value, filename) {
-    return /^[A-Za-z]:\\[^<>:"/|?*\u0000-\u001f]+$/.test(value) &&
+    return typeof value === "string" && value.length <= 520 && /^[A-Za-z]:\\[^<>:"/|?*\u0000-\u001f]+$/.test(value) &&
       !/[\uD800-\uDFFF\u202A-\u202E\u2066-\u2069]/u.test(value) &&
       value.toLowerCase().endsWith("\\" + filename) &&
       value.slice(3).split("\\").every(part => part && !/[. ]$/.test(part));
@@ -475,7 +542,7 @@ function appendAgentSetup(body) {
       [client.value, python, entry] : null;
   };
   let configCheck;
-  function refreshConfig() {
+  function refreshConfig(verifiedNotice) {
     configCheck?.reset();
     const python = executable.value.trim();
     const entry = script.value.trim();
@@ -492,10 +559,19 @@ function appendAgentSetup(body) {
       "[mcp_servers.powerplanmanager]\ncommand = " + JSON.stringify(python) +
       "\nargs = [" + JSON.stringify(entry) + "]" :
       JSON.stringify({powerplanmanager: {command: python, args: [entry]}}, null, 2);
-    notice.textContent = "这是配置预览，未检查文件是否存在、未修改文件，也未连接助手。";
+    notice.textContent = verifiedNotice || "这是配置预览，未检查文件是否存在、未修改文件，也未连接助手。";
   }
-  executable.oninput = script.oninput = refreshConfig;
-  client.onchange = refreshConfig;
+  const workspace = appendAgentWorkspacePicker(workspaceAction, setup, (python, entry) => {
+    if (!isLocalPath(python, "python.exe") || !isLocalPath(entry, "query_mcp.py")) return false;
+    executable.value = python;
+    script.value = entry;
+    refreshConfig("只核对了文件位置，未验证文件内容、依赖或客户端连通。");
+    return true;
+  });
+  executable.oninput = script.oninput = client.onchange = () => {
+    workspace.reset();
+    refreshConfig();
+  };
   refreshConfig();
   setup.append(notice, steps,
     element("p", "在本软件“设置 → 权限”开启外部只读查询后，请在客户端调用 get_capabilities 自检。只有客户端返回有效结果才能确认连通。"),
@@ -503,7 +579,7 @@ function appendAgentSetup(body) {
     element("p", "对话示例：只改接通电源时的熄屏时间，先读本机允许值，再给我可粘贴的草案，不要应用。"));
   configCheck = appendAgentConfigCheck(setup, selectedConfig);
   body.append(setup);
-  return configCheck.dispose;
+  return () => { workspace.dispose(); configCheck.dispose(); };
 }
 
 function appendLastDraftCopyOutcome(body) {
