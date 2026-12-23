@@ -1,0 +1,18 @@
+#cpu-topology-dialog {
+  width: min(36rem, 94vw);
+  overflow-wrap: anywhere;
+}
+#cpu-topology-dialog .section { flex-wrap: wrap; }
+#cpu-topology-title { margin: 0; font-size: 1.22rem; }
+#cpu-topology-dialog .section form { margin-left: auto; }
+#cpu-topology-status { margin-block: .8rem; }
+#cpu-topology-result details {
+  border: 1px solid var(--line);
+  border-radius: .6rem;
+  margin-block: .65rem;
+  padding: .55rem .75rem;
+}
+#cpu-topology-result summary { color: var(--text); }
+#cpu-topology-result ul { padding-inline-start: 1.35rem; }
+#cpu-topology-result li { padding-block: .1rem; }
+#reload-cpu-topology[aria-disabled=true] { opacity: .6; cursor: default; }

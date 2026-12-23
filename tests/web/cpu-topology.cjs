@@ -1,0 +1,157 @@
+// Real Chromium + mocked desktop bridge only; no topology or Windows writes.
+const assert = require("node:assert/strict");
+const path = require("node:path");
+const {pathToFileURL} = require("node:url");
+const {chromium} = require("playwright");
+
+const url = pathToFileURL(path.resolve(__dirname, "../../src/web/index.html")).href;
+
+function fixture() {
+  const payload = {
+    schema_version: 1,
+    source: "windows.get_logical_processor_information_ex",
+    status: "available", reason: null, physical_core_count: 3, logical_processor_count: 4,
+    smt_active: true, ccd: {status:"unknown", reason:"not_proven"},
+    core_type: {status:"unknown", reason:"not_proven"},
+    groups: [
+      {group_id:0, logical_processor_count:2, processor_numbers:[0, 63]},
+      {group_id:1, logical_processor_count:2, processor_numbers:[0, 7]},
+    ],
+    cores: [
+      {core_index:0, smt:true, efficiency_class:100, logical_processors:[
+        {group_id:0, processor_number:0}, {group_id:0, processor_number:63}]},
+      {core_index:1, smt:false, efficiency_class:101, logical_processors:[{group_id:1, processor_number:0}]},
+      {core_index:2, smt:false, efficiency_class:102, logical_processors:[{group_id:1, processor_number:7}]},
+    ],
+  };
+  const state = window.fixture = {calls:[], operations:[], behavior:"available", pending:[]};
+  window.pywebview = {api:{
+    operation: async (action, options) => {
+      state.operations.push([action, options]);
+      if (action !== "appearance") throw Error("unexpected native operation");
+      return {value:{Mode:"Light", Accent:"Ocean", Workspace:"normal"}};
+    },
+    plan_overview: async () => ({status:"ready", plans:[{name:"测试计划", active:true,
+      id:"00000000-0000-4000-8000-000000000001",
+      timeouts:{display:{ac:30, dc:30}, sleep:{ac:60, dc:60}}}]}),
+    get_cpu_topology: async (...args) => {
+      state.calls.push(args);
+      if (state.behavior === "deferred") return new Promise(resolve => {
+        state.pending.push(() => resolve(payload));
+      });
+      if (state.behavior === "rejected") throw Error("private exception not for display");
+      if (state.behavior === "malformed") return {...payload, cores:[null, null, null]};
+      return state.behavior === "available" ? structuredClone(payload)
+        : {...payload, status:"unavailable", reason:state.behavior, groups:[], cores:[],
+          physical_core_count:null, logical_processor_count:null, smt_active:null};
+    },
+  }};
+}
+
+(async () => {
+  const launch = process.env.PPM_CHROMIUM_BINARY
+    ? {executablePath:process.env.PPM_CHROMIUM_BINARY}
+    : {channel:"chrome"};
+  const browser = await chromium.launch({...launch, headless:true});
+  try {
+    const page = await browser.newPage({viewport:{width:375,height:520}});
+    page.setDefaultTimeout(4000);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.clock.install();
+    await page.addInitScript(fixture);
+    await page.goto(url);
+    const more = page.getByRole("button", {name:"工具", exact:true});
+    const entry = page.getByRole("button", {name:"CPU 拓扑", exact:true});
+    const modal = page.getByRole("dialog", {name:"CPU 拓扑"});
+    const heading = modal.getByRole("heading", {name:"CPU 拓扑"});
+    const reload = modal.getByRole("button", {name:"重新读取"});
+    const result = page.locator("#cpu-topology-result");
+    const status = modal.getByRole("status");
+    const expectStatus = async (message) => status.getByText(message, {exact:true}).waitFor();
+    const calls = () => page.evaluate(() => window.fixture.calls);
+    const behavior = value => page.evaluate(v => { window.fixture.behavior = v; }, value);
+    const open = async () => {
+      await more.focus();
+      await page.keyboard.press("Enter");
+      await entry.focus();
+      await page.keyboard.press("Enter");
+      await modal.waitFor();
+      assert.equal(await heading.evaluate(element => element === document.activeElement), true);
+    };
+    const expectCleared = async () => {
+      assert.equal(await result.isHidden(), true);
+      assert.equal(await result.textContent(), "");
+    };
+
+    assert.equal(await more.isHidden(), true);
+    assert.equal(await entry.isHidden(), true);
+    // A hidden professional tool cannot be opened programmatically in normal mode.
+    await page.evaluate(() => document.getElementById("show-cpu-topology").click());
+    assert.deepEqual(await calls(), []);
+    await page.getByRole("button", {name:"专业模式"}).click();
+    await page.getByRole("button", {name:"计划与工具"}).click();
+    await open();
+    await expectStatus("已读取 CPU 拓扑。");
+    assert.deepEqual(await calls(), [[]]);
+    assert.match(await result.innerText(), /3 个核心 · 4 个逻辑处理器 · 2 个处理器组/);
+    assert.match(await result.innerText(), /SMT：存在多线程核心/);
+    assert.match(await result.innerText(), /CCD：未知 · P\/E 核心类型：未知/);
+    assert.doesNotMatch(await result.textContent(), /100|101|102/);
+    assert.equal(await modal.getByRole("checkbox").count(), 0);
+    assert.deepEqual(await modal.getByRole("button").allTextContents(), ["关闭", "重新读取"]);
+
+    const groups = result.locator("details");
+    for (const i of [0, 1]) {
+      const group = groups.nth(i);
+      const expander = group.locator("summary");
+      assert.match(await expander.innerText(), new RegExp("处理器组 " + i));
+      await expander.focus();
+      await page.keyboard.press("Space");
+      assert.equal(await group.evaluate(element => element.open), true);
+      await group.getByText(i === 0 ? "核心 0：逻辑处理器 0、63" : "核心 1：逻辑处理器 0", {exact:true}).waitFor();
+    }
+    assert.equal(await modal.evaluate(element => {
+      const rect = element.getBoundingClientRect();
+      return rect.left >= 0 && rect.right <= innerWidth && element.scrollWidth <= element.clientWidth;
+    }), true);
+    await page.clock.fastForward(6000);
+    assert.deepEqual(await calls(), [[]]);
+
+    await behavior("deferred");
+    await reload.click();
+    await expectStatus("正在读取 CPU 拓扑…");
+    await expectCleared();
+    await page.keyboard.press("Escape");
+    await modal.waitFor({state:"hidden"});
+    await page.waitForFunction(() => document.activeElement.id === "more-tools");
+    await behavior("invalid_topology");
+    await open();
+    await expectStatus("Windows 返回的拓扑不完整或不一致，未显示结果。");
+    await page.evaluate(() => window.fixture.pending.shift()());
+    await expectCleared();
+    await expectStatus("Windows 返回的拓扑不完整或不一致，未显示结果。");
+    for (const [mode, message] of [
+      ["unsupported_process_width", "当前程序不是 64 位，无法可靠读取处理器组。"],
+      ["rejected", "暂时无法读取 CPU 拓扑，请重新读取。"],
+      ["malformed", "暂时无法读取 CPU 拓扑，请重新读取。"],
+    ]) {
+      await behavior(mode);
+      await reload.click();
+      await expectStatus(message);
+      await expectCleared();
+    }
+    assert.doesNotMatch(await modal.innerText(), /private exception/);
+    assert.deepEqual(await calls(), [[], [], [], [], [], []]);
+    await page.evaluate(() => { delete window.pywebview.api.get_cpu_topology; });
+    await reload.click();
+    await expectStatus("当前桌面连接不支持读取 CPU 拓扑。");
+    await expectCleared();
+    assert.deepEqual(await calls(), [[], [], [], [], [], []]);
+    assert.deepEqual(await page.evaluate(() => window.fixture.operations.map(item => item[0])), ["appearance"]);
+    assert.deepEqual(errors, []);
+    console.log("Read-only CPU topology UI: keyboard, narrow layout, multi-group, unknown labels, reload and stale/failure checks passed.");
+  } finally {
+    await browser.close();
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });

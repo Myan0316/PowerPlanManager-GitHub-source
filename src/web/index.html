@@ -7,6 +7,7 @@
 <link rel="stylesheet" href="workspace.css">
 <link rel="stylesheet" href="parameters.css">
 <link rel="stylesheet" href="preferences.css">
+<link rel="stylesheet" href="cpu-topology.css">
 <script>window.performance?.mark?.("frame-start")</script>
 <header>
   <strong>电源计划管理器<span id="source"></span></strong>
@@ -94,11 +95,22 @@
   </article>
     <dialog id="tools-menu" aria-labelledby="tools-title"><h2 id="tools-title">工具</h2>
       <button data-tool="diagnostics">睡眠问题诊断</button>
+      <button id="show-cpu-topology" type="button" aria-haspopup="dialog">CPU 拓扑</button>
       <button data-tool="visibility">管理 Windows 隐藏项</button>
       <button data-tool="files">备份与恢复</button>
       <form method="dialog"><button>返回</button></form>
     </dialog>
   </section>
+  <dialog id="cpu-topology-dialog" aria-labelledby="cpu-topology-title" aria-describedby="cpu-topology-description">
+    <div class="section">
+      <h2 id="cpu-topology-title" tabindex="-1" autofocus>CPU 拓扑</h2>
+      <form method="dialog"><button>关闭</button></form>
+    </div>
+    <p id="cpu-topology-description">仅查看 Windows 当前报告的活动核心和逻辑处理器，不修改系统设置。</p>
+    <p id="cpu-topology-status" role="status"></p>
+    <div id="cpu-topology-result" hidden></div>
+    <button id="reload-cpu-topology" type="button">重新读取</button>
+  </dialog>
   <section id="monitor-view" hidden aria-labelledby="monitor-title">
     <div class="section"><button id="back-monitor">‹ 返回计划</button><h2 id="monitor-title">硬件监控</h2>
       <span id="sample-time" class="muted"></span></div>
@@ -230,4 +242,5 @@
 <script src="preferences.js"></script>
 <script src="workspace.js"></script>
 <script src="app.js"></script>
+<script src="cpu-topology.js"></script>
 </html>
