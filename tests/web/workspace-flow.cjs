@@ -135,7 +135,8 @@ function fixture() {
         target: test.settings.AutoSwitch.TargetPlan, ...test.runtime},
       summary: test.runtime?.paused ? "已暂停" : test.runtime?.engaged ? "game.exe 等 2 个应用 · 已自动切换" :
         test.settings.AutoSwitch.Enabled ? "正在等待 game.exe" : "自动切换已关闭",
-      previous: test.previous, copies: copy(test.copies), unknown: test.unknown, history: test.history
+      previous: test.previous, copies: copy(test.copies), unknown: test.unknown, history: test.history,
+      ...(test.powerStatus !== undefined ? {powerStatus:copy(test.powerStatus)} : {})
     }),
     behavior: async () => ({settings: copy(test.settings), apps: [
       {name:"game.exe", title:"游戏"}, {name:"GAME.EXE", title:"另一个窗口"}
@@ -310,7 +311,7 @@ function inspectFrame() {
     /^(auto|scroll)$/.test(getComputedStyle(area).overflowY);
   const check = el => {
     if (!shown(el)) return;
-    const area = el.closest("#scenarios, #pro-view article");
+    const area = el.closest("#scenarios, #pro-view article, .workspace-page");
     const scroll = canScroll(area);
     const original = scroll ? area.scrollTop : 0;
     try {
@@ -497,6 +498,41 @@ function geometry(scale) {
     assert.match(await p.locator("#live-plan").getAttribute("aria-label"),/当前启用.*日常办公/);
     assert.deepEqual(await read("writes"),[]);
     assert.equal(await p.locator("#preview-selected").isDisabled(),false);
+    const powerLabels = () => p.evaluate(() =>
+      ["current-supply","overview-supply","task-live-supply"].map(id => el(id).textContent));
+    assert.deepEqual(await powerLabels(), ["供电未读取","供电未读取","供电未读取"]);
+    for (const [supply, expected] of [
+      [{source:"ac",battery_present:false}, "接通电源"],
+      [{source:"ac",battery_present:null}, "接通电源"],
+      [{source:"battery",battery_present:true}, "使用电池"],
+      [{source:null,battery_present:false}, "供电无法确认"],
+      [{source:"battery",battery_present:false}, "供电无法确认"]
+    ]) {
+      await p.evaluate(async powerStatus => {fixture.powerStatus=powerStatus; await workspace.sync();}, supply);
+      assert.deepEqual(await powerLabels(), Array(3).fill(expected));
+      assert.equal(await p.locator("#current").getAttribute("data-verified"),"true");
+      if (supply.source === "ac" && supply.battery_present === false)
+        assert.match(await p.locator("#current-supply").getAttribute("title"),/未检测到电池/);
+    }
+    await p.evaluate(async () => {
+      const original = api.home_status;
+      let releaseOld;
+      api.home_status = () => new Promise(resolve => {
+        releaseOld = async () => resolve({...await original(), powerStatus:{source:"ac",battery_present:false}});
+      });
+      const old = workspace.sync();
+      api.home_status = original;
+      fixture.powerStatus = {source:"battery",battery_present:true};
+      await workspace.sync();
+      await releaseOld();
+      await old;
+    });
+    assert.deepEqual(await powerLabels(), ["使用电池","使用电池","使用电池"]);
+    await p.evaluate(async () => {delete fixture.powerStatus; await workspace.sync();});
+    assert.deepEqual(await powerLabels(), ["供电未读取","供电未读取","供电未读取"]);
+    assert.equal(await read("samples"),0);
+    assert.deepEqual(await read("writes"),[]);
+    report.checks.push("home refresh projects AC, battery, no battery and unknown to all three views; held old reply cannot overwrite");
     report.checks.push("cached active plan stays unverified in text, color and ARIA until home readback resolves");
     await shot("home-normal");
     await openAppearance();
@@ -604,17 +640,52 @@ function geometry(scale) {
       document.getElementById("pro-overview").getBoundingClientRect().left),true);
     const writesBeforeNavigation = await read("writes");
     const searchTasks = p.getByRole("searchbox", {name:"搜索功能"});
-    await searchTasks.fill("CPU 拓扑");
+    await searchTasks.fill("CPU拓扑");
     await p.getByText("找到 1 项功能。").waitFor();
     assert.equal(await p.getByRole("button", {name:"选择两个计划"}).isVisible(),false);
     await searchTasks.fill("没有匹配");
     await p.getByText(/未找到功能/).waitFor();
     await searchTasks.fill("");
     await shot("home-professional-overview");
+    assert.match(await p.locator("#professional-header-plan").textContent(),/清凉静音.*当前启用/);
+    assert.equal(await p.locator("#overview-supply").textContent(),"供电未读取");
+    assert.match(await p.locator("#overview-display").textContent(),/插电.*电池/);
+    assert.equal(await p.locator("#overview-rule-label").textContent(),"关闭");
+    const configureOverview = p.getByRole("button", {name:/^设置自动切换/});
+    await configureOverview.waitFor();
+    assert.equal(await configureOverview.getByText("设置自动切换",{exact:true}).isVisible(),true);
+    await primaryNav.getByRole("button", {name:"电源计划"}).click();
+    await p.locator("#plans").getByRole("button", {name:/工作室/}).click();
+    await primaryNav.getByRole("button", {name:"概览"}).click();
+    await p.getByRole("button", {name:"查看计划",exact:true}).click();
+    assert.equal(await p.locator("#name").textContent(),"清凉静音");
+    await primaryNav.getByRole("button", {name:"概览"}).click();
+    await p.getByRole("button", {name:/按任务操作/}).click();
+    await p.getByRole("heading", {name:"按任务完成高级调整"}).waitFor();
     await p.getByRole("button", {name:"选择两个计划"}).click();
     await p.getByRole("dialog", {name:"电源计划对比"}).waitFor();
     await click("#close-panel");
-    await p.getByRole("button", {name:"查看应用规则"}).click();
+    await p.getByRole("button", {name:"打开参数详情"}).click();
+    await idle();
+    await p.locator("#search").fill("关闭显示器时间");
+    const taskAc = p.locator("#setting-list .parameter-row input[data-side=ac]");
+    await taskAc.fill("32");
+    await click("#save-all");
+    const taskReview = p.locator("#draft-review");
+    await taskReview.waitFor();
+    assert.match(await taskReview.locator("#draft-changes").textContent(),/关闭显示器时间.*32/);
+    assert.deepEqual(await read("writes"),writesBeforeNavigation);
+    await click("#cancel-drafts");
+    await click("#discard-drafts");
+    await click("#back-editor");
+    assert.equal(await p.evaluate(()=>document.activeElement.id),"task-open-editor");
+    await p.getByRole("button", {name:"检查自动切换"}).click();
+    await p.locator("#settings #rule-runtime").waitFor({state:"visible"});
+    await click("#settings-close");
+    await p.getByRole("button", {name:/浏览诊断工具/}).click();
+    await p.getByRole("dialog", {name:"睡眠问题诊断"}).waitFor();
+    await click("#close-panel");
+    await primaryNav.getByRole("button", {name:"应用规则"}).click();
     await p.getByRole("heading", {name:"应用规则", exact:true}).waitFor();
     await p.getByRole("button", {name:"打开规则设置"}).click();
     await p.locator("#settings #rule-runtime").waitFor({state:"visible"});
@@ -629,7 +700,7 @@ function geometry(scale) {
       n.getBoundingClientRect().bottom <= document.getElementById("pro-processes").getBoundingClientRect().top),true);
     await checkFrame("narrow professional tools navigation");
     await p.setViewportSize({width:924,height:581});
-    await primaryNav.getByRole("button", {name:"打开设置中心"}).click();
+    await primaryNav.getByRole("button", {name:"设置",exact:true}).click();
     await p.getByRole("dialog", {name:"设置"}).waitFor();
     await click("#settings-close");
     assert.equal(await read("samples"),0);
@@ -670,7 +741,7 @@ function geometry(scale) {
     assert.ok((await p.locator("#monitor .hardware-gpu").first().textContent()).includes("显卡".repeat(80)));
     assert.equal(await activationY(),beforeLongSample);
     report.checks.push("battery unavailable, double commit blocked, apply and restore, reuse, explicit monitor sampling and pause");
-    report.checks.push("professional sidebar and task cards open existing flows, no writes, monitor leaves pause, narrow navigation");
+    report.checks.push("professional sidebar and task cards exercise comparison, AC preview/return, rules and diagnostics without writes; monitor leaves pause");
     await click("[data-tool=advanced]");
     await idle();
     const pauseCount = await read("pauses");

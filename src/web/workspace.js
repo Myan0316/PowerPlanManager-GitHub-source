@@ -19,11 +19,16 @@ window.workspace = (() => {
   let pendingTool;
   let checkingFocus = false;
   let monitorReturn;
+  let editorReturn;
 
   function placeAssistant() {
     const assistant = el("draft-assistant");
-    const inline = root.dataset.mode === "normal" && !shortDaily.matches;
-    const assistantSlot = el(inline ? "normal-assistant-slot" : "global-utility");
+    const normal = root.dataset.mode === "normal";
+    const overview = !normal && screen === "overview";
+    const assistantSlot = el(overview ? "overview-assistant-slot" :
+      normal && !shortDaily.matches ? "normal-assistant-slot" : "global-utility");
+    const label = overview ? "预览参数改动" : "辅助定制";
+    if (assistant.textContent !== label) assistant.textContent = label;
     if (assistant.parentElement !== assistantSlot) {
       const focused = assistant === document.activeElement;
       assistantSlot.prepend(assistant);
@@ -34,16 +39,27 @@ window.workspace = (() => {
   function layout() {
     const pro = root.dataset.mode === "pro";
     placeAssistant();
+    const settings = el("settings-button");
+    const settingsSlot = el(pro ? "pro-settings-slot" : "global-utility");
+    if (settings.parentElement !== settingsSlot) settingsSlot.prepend(settings);
+    const statusBar = el("workspace-status");
+    const statusSlot = pro && screen === "overview" ? el("overview-status-cards") : el("normal-view").parentElement;
+    if (statusBar.parentElement !== statusSlot) statusSlot.append(statusBar);
+    const title = {overview:"概览", tasks:"高级任务", plans:"电源计划", editor:"电源计划 / 高级设置", monitor:"硬件监控",
+      rules:"应用规则", processes:"进程工具"}[screen];
+    el("professional-breadcrumb").textContent = title ? "专业模式 / " + title : "";
     el("normal-view").hidden = pro;
     el("workspace-nav").hidden = !pro;
     el("pro-view").hidden = !pro || screen !== "plans";
     el("editor-view").hidden = !pro || screen !== "editor";
     el("monitor-view").hidden = !pro || screen !== "monitor";
-    for (const [route, page] of [["overview", "pro-overview"], ["rules", "pro-rules"], ["processes", "pro-processes"]]) {
+    for (const [route, page] of [["overview", "pro-overview"], ["tasks", "pro-tasks"],
+        ["rules", "pro-rules"], ["processes", "pro-processes"]]) {
       el(page).hidden = !pro || screen !== route;
     }
     for (const button of el("workspace-nav").querySelectorAll("[data-workspace]")) {
-      if (button.dataset.workspace === (screen === "editor" ? "plans" : screen)) button.setAttribute("aria-current", "page");
+      const route = screen === "editor" ? "plans" : screen === "tasks" ? "overview" : screen;
+      if (button.dataset.workspace === route) button.setAttribute("aria-current", "page");
       else button.removeAttribute("aria-current");
     }
     if (!narrow.matches) el("pro-view").dataset.pane = "detail";
@@ -110,7 +126,7 @@ window.workspace = (() => {
     screen = next;
     layout();
     renderStatus();
-    const id = {overview: "pro-overview-title", rules: "pro-rules-title", processes: "pro-processes-title",
+    const id = {overview: "pro-overview-title", tasks: "pro-tasks-title", rules: "pro-rules-title", processes: "pro-processes-title",
                 monitor: "back-monitor"}[next];
     if (id) el(id).focus();
   }
@@ -128,7 +144,8 @@ window.workspace = (() => {
     else el("workspace-nav").querySelector('[data-workspace="monitor"]').focus();
   }
 
-  function showEditor() {
+  function showEditor(resume = false) {
+    if (!resume) editorReturn = screen === "tasks" ? "tasks" : undefined;
     screen = "editor";
     layout();
     renderStatus();
@@ -140,6 +157,20 @@ window.workspace = (() => {
     layout();
     renderStatus();
     if (narrow.matches && focus) el("browse-plans").focus();
+  }
+
+  function backFromEditor() {
+    if (editorReturn !== "tasks") {
+      showDetail(false);
+      return false;
+    }
+    editorReturn = undefined;
+    screen = "tasks";
+    layout();
+    renderStatus();
+    const opener = el("task-open-editor");
+    (opener.disabled ? el("pro-tasks-title") : opener).focus();
+    return true;
   }
 
   async function continueEditing() {
@@ -177,6 +208,23 @@ window.workspace = (() => {
     return home.previous?.from === active().id ? "本次手动启用" : "Windows 当前选择";
   }
 
+  function renderPowerStatus() {
+    // This is a one-shot observation from the existing home refresh, not a
+    // live monitor or evidence that a plan or rule changed.
+    const status = home.powerStatus;
+    const valid = status && [true, false, null].includes(status.battery_present);
+    const source = valid && status.source === "ac" ? "接通电源" :
+      valid && status.source === "battery" && status.battery_present === true ? "使用电池" : null;
+    const label = source || (status === undefined ? "供电未读取" : "供电无法确认");
+    const title = !source ? label : "最近一次刷新：" + source +
+      (status.battery_present === false ? "；未检测到电池。" : "。");
+    for (const id of ["current-supply", "overview-supply", "task-live-supply"]) {
+      const node = el(id);
+      node.textContent = label;
+      node.title = title;
+    }
+  }
+
   function renderStatus() {
     const current = active();
     const state = home.status || {};
@@ -199,7 +247,22 @@ window.workspace = (() => {
     const currentName = verified ? current.name : unknown ? "当前计划未确认" :
       planStatus === "loading" ? "正在核对…" : "无法确认";
     const currentReason = verified ? reason() : "请刷新并核对系统状态";
+    renderPowerStatus();
     el("current").dataset.verified = String(verified);
+    const statusChip = el("professional-header-plan");
+    statusChip.textContent = verified ? current.name + " · 当前启用" : "当前计划待核对";
+    statusChip.dataset.verified = String(verified);
+    statusChip.title = statusChip.textContent;
+    el("task-live-plan").textContent = verified ? current.name : "当前计划待核对";
+    const editorPlan = planStatus === "ready" && find(selected);
+    el("task-edit-plan").textContent = editorPlan ? "所选计划：" + editorPlan.name : "没有已核对的计划";
+    el("task-edit-plan").title = el("task-edit-plan").textContent;
+    el("overview-open-current").disabled = !verified || working || busy;
+    for (const key of ["display", "sleep"]) {
+      const row = verified ? current.timeouts?.[key] : null;
+      const value = side => Number.isInteger(row?.[side]) && row[side] >= 0 ? duration(row[side]) : "未核对";
+      el("overview-" + key).textContent = row ? "插电 " + value("ac") + " · 电池 " + value("dc") : "未核对";
+    }
     el("current").querySelector(".status-title").textContent = verified ? "当前启用" : "待核对";
     el("active-plan").textContent = currentName;
     el("live-plan").setAttribute("aria-label", (verified ? "当前启用 · " : "电源计划 · ") + currentName + " · " + currentReason);
@@ -247,14 +310,22 @@ window.workspace = (() => {
     const configure = el("configure-rule");
     const off = state.enabled === false && !home.unknown && !state.paused && !state.issue;
     const waiting = state.enabled && !state.engaged && !state.paused && !state.issue && !home.unknown;
-    el("automation").hidden = root.dataset.mode === "pro" && (off || !state.enabled && !state.paused && !state.issue);
+    const overview = root.dataset.mode === "pro" && screen === "overview";
+    el("automation").hidden = root.dataset.mode === "pro" && !overview &&
+      (off || !state.enabled && !state.paused && !state.issue);
+    const ruleKnown = !home.unknown && !home.issue && !state.issue && typeof state.enabled === "boolean";
+    el("overview-rule-label").textContent = !ruleKnown ? "待核对" : !state.enabled ? "关闭" : state.paused ? "暂停" : "已开启";
+    el("task-live-rule").textContent = !ruleKnown ? "自动切换状态待核对" :
+      !state.enabled ? "自动切换未启用" : state.paused ? "自动切换已暂停" : "自动切换已开启";
+    el("overview-rule-summary").textContent = !ruleKnown ? (home.issue || "自动切换状态未确认，请刷新并核对。") :
+      !state.enabled ? "需要时，可选择应用和要切换到的电源计划。" : summary;
     el("rule-summary").textContent = waiting && narrow.matches ? "等待应用" : summary;
     el("workspace-rule-state").textContent = target ? summary + " " + target : summary;
     el("rule-target").textContent = target;
     configure.dataset.waiting = String(!!waiting);
     if (el("rule-runtime")) el("rule-runtime").textContent = summary;
     configure.title = [summary, target, "自动切换"].filter(Boolean).join(" · ");
-    configure.setAttribute("aria-label", "自动切换 · " + summary + " " + target);
+    configure.setAttribute("aria-label", (overview ? "设置自动切换" : "自动切换") + " · " + summary + " " + target);
     el("automation").dataset.warning = String(!!(home.unknown || state.paused || state.issue));
     el("control-rule").hidden = !state.enabled;
     el("control-rule").disabled = working || busy || (state.paused && home.unknown);
@@ -682,11 +753,11 @@ window.workspace = (() => {
   }
 
   function filterTasks() {
-    const query = el("workspace-search").value.toLocaleLowerCase().trim();
+    const query = el("workspace-search").value.normalize("NFKC").toLocaleLowerCase().trim();
     const words = query ? query.split(/\s+/u) : [];
     let matches = 0;
     for (const task of el("workspace-overview-tasks").children) {
-      const searchable = (task.textContent + " " + task.dataset.keywords).toLocaleLowerCase();
+      const searchable = (task.textContent + " " + task.dataset.keywords).normalize("NFKC").toLocaleLowerCase().replace(/\s+/gu, "");
       task.hidden = words.some(word => !searchable.includes(word));
       if (!task.hidden) matches++;
     }
@@ -712,6 +783,13 @@ window.workspace = (() => {
       });
     };
     el("live-plan").onclick = statusPanel;
+    el("overview-open-current").onclick = () => {
+      const current = active();
+      if (!current || home.unknown || parameters.pending() || working || busy) return;
+      selected = current.id;
+      render();
+      openWorkspace("plans", el("overview-open-current"));
+    };
     el("open-rule-history").onclick = statusPanel;
     el("control-rule").onclick = ruleControl;
     el("verify").onclick = refreshPlans;
@@ -749,6 +827,6 @@ window.workspace = (() => {
   }
 
   return {init, mode, renderStatus, sync, afterAction, needRefresh, openFromTray, showDetail, monitorVisible, decision,
-    restoreRound, showEditor, cancelPreview, unknown: () => !!home.unknown || !!parameters.pending(),
+    restoreRound, showEditor, backFromEditor, cancelPreview, unknown: () => !!home.unknown || !!parameters.pending(),
     ruleState: () => ({summary: home.summary, paused: home.status?.paused})};
 })();

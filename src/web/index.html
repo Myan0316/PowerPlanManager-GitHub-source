@@ -10,14 +10,17 @@
 <link rel="stylesheet" href="cpu-topology.css">
 <link rel="stylesheet" href="navigation.css">
 <link rel="stylesheet" href="normal-design.css">
+<link rel="stylesheet" href="professional-design.css">
+<link rel="stylesheet" href="professional-tasks.css">
 <script>window.performance?.mark?.("frame-start")</script>
 <header>
   <strong><svg class="app-brand-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="m13 2-9 12h7l-1 8 10-12h-7z"/></svg>电源计划管理器<span id="source"></span></strong>
+  <span id="professional-breadcrumb"></span>
   <div class="mode-switch" role="group" aria-label="工作模式">
     <button id="mode-normal" aria-pressed="true">普通模式</button>
     <button id="mode-pro" aria-pressed="false">专业模式</button>
   </div>
-  <div class="utility" id="global-utility"><button id="draft-assistant" data-tool="draft-assistant" aria-haspopup="dialog" hidden>辅助定制</button><button id="settings-button" data-tool="settings" aria-haspopup="dialog"><svg class="settings-mark" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2m10-10 2-2"/></svg>设置</button></div>
+  <div class="utility" id="global-utility"><button id="draft-assistant" data-tool="draft-assistant" aria-haspopup="dialog" hidden>辅助定制</button><button id="settings-button" data-tool="settings" aria-haspopup="dialog"><svg class="settings-mark" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2m10-10 2-2"/></svg>设置</button><span id="professional-header-plan"></span></div>
 </header>
 <main>
   <div class="feedback">
@@ -26,12 +29,16 @@
     <button id="verify" hidden>刷新并核对</button>
   </div>
   <nav id="workspace-nav" aria-label="专业模式导航" hidden>
-    <button type="button" data-workspace="overview" aria-controls="pro-overview">概览</button>
-    <button type="button" data-workspace="plans" aria-controls="pro-view">电源计划</button>
-    <button type="button" data-workspace="rules" aria-controls="pro-rules">应用规则</button>
-    <button type="button" data-workspace="monitor" aria-controls="monitor-view">硬件监控</button>
-    <button type="button" data-workspace="processes" aria-controls="pro-processes">进程工具</button>
-    <button type="button" data-task-tool="settings" aria-label="打开设置中心" aria-haspopup="dialog">设置</button>
+    <div class="professional-brand"><svg class="professional-mark" aria-hidden="true"><use href="#icon-brand"/></svg><b>电源计划管理器</b></div>
+    <p class="workspace-nav-label">使用</p>
+    <button type="button" data-workspace="overview" aria-controls="pro-overview"><svg aria-hidden="true"><use href="#icon-overview"/></svg>概览</button>
+    <button type="button" data-workspace="plans" aria-controls="pro-view"><svg aria-hidden="true"><use href="#icon-plans"/></svg>电源计划</button>
+    <button type="button" data-workspace="rules" aria-controls="pro-rules"><svg aria-hidden="true"><use href="#icon-rules"/></svg>应用规则</button>
+    <p class="workspace-nav-label">专业工具</p>
+    <button type="button" id="show-monitor" data-workspace="monitor" aria-controls="monitor-view"><svg aria-hidden="true"><use href="#icon-monitor"/></svg>硬件监控</button>
+    <button type="button" data-workspace="processes" aria-controls="pro-processes"><svg aria-hidden="true"><use href="#icon-chip"/></svg>进程工具</button>
+    <div id="pro-settings-slot"></div>
+    <div class="workspace-nav-note"><b>进程工具目前只读</b><span>可查优先级和默认 CPU Set</span></div>
   </nav>
   <section id="normal-view" aria-labelledby="scenario-title">
     <div class="scenario-heading">
@@ -85,7 +92,7 @@
     <input id="filter-plans" type="search" aria-label="筛选计划" placeholder="筛选计划">
     <nav aria-label="电源计划" id="plans"></nav>
     <div class="tools">
-      <button data-tool="compare">计划对比</button><button id="show-monitor">硬件监控</button>
+      <button data-tool="compare">计划对比</button>
       <button id="more-tools" aria-haspopup="dialog">工具</button>
     </div>
   </aside>
@@ -125,22 +132,83 @@
     </dialog>
   </section>
   <section id="pro-overview" class="workspace-page" aria-labelledby="pro-overview-title" hidden>
-    <h1 id="pro-overview-title" tabindex="-1">概览</h1>
-    <p>按你想完成的事进入。查看和预览不会应用更改。</p>
-    <label class="workspace-search" for="workspace-search">搜索功能
-      <input id="workspace-search" type="search" placeholder="例如：比较计划、熄屏、CPU 拓扑" autocomplete="off">
-    </label>
+    <div class="professional-overview-intro">
+      <div><h1 id="pro-overview-title" tabindex="-1">按工作区查找功能</h1>
+      <p>在对应页面查看详情；常用系统状态在概览中即可核对。</p></div>
+      <button type="button" data-workspace="tasks">按任务操作 <span aria-hidden="true">›</span></button>
+    </div>
+    <input id="workspace-search" type="search" aria-label="搜索功能" placeholder="搜索功能，例如「熄屏」「应用规则」" autocomplete="off">
     <p id="workspace-search-result" role="status"></p>
-    <div class="workspace-tasks" id="workspace-overview-tasks">
-      <div class="workspace-task" data-keywords="计划对比 比较计划 差异 AC DC"><h2>比较电源计划</h2><p>选择基准和对照，按接通电源、使用电池查看差异。</p>
-        <button type="button" data-task-tool="compare">选择两个计划</button></div>
-      <div class="workspace-task" data-keywords="高级设置 熄屏 关闭屏幕 睡眠 参数 草稿"><h2>编辑所选计划</h2><p>按参数分类或搜索，编辑草稿后再预览、确认。</p>
-        <button type="button" data-task-tool="advanced">按分类编辑参数</button></div>
-      <div class="workspace-task" data-keywords="自动化 规则 优先级草稿"><h2>按应用切换</h2><p>查看自动切换状态，设置规则或先预演草稿。</p>
-        <button type="button" data-workspace="rules">查看应用规则</button></div>
-      <div class="workspace-task" data-keywords="CPU 拓扑 逻辑处理器 优先级 硬件监控"><h2>了解本机状态</h2><p>实时查看硬件读数，或按需查询 CPU 和应用进程信息。</p>
-        <div class="actions"><button type="button" data-workspace="monitor">打开硬件监控</button>
-          <button type="button" data-workspace="processes">打开进程工具</button></div></div>
+    <div class="professional-overview-layout">
+      <div class="professional-function-groups">
+        <div class="professional-section-heading"><h2>功能分组</h2><span>按类别查找</span></div>
+        <div id="workspace-overview-tasks" class="professional-feature-grid">
+          <button type="button" class="professional-feature" data-mark="blue" data-workspace="plans"
+                  data-keywords="计划对比 比较计划 熄屏 关闭屏幕 睡眠 高级设置 EPP 参数 解释参数">
+            <svg aria-hidden="true"><use href="#icon-plans"/></svg><span><b>电源计划</b><small>对比参数和插电／电池策略</small></span><i aria-hidden="true">›</i>
+          </button>
+          <button type="button" class="professional-feature" data-mark="green" data-workspace="rules"
+                  aria-label="查看应用规则" data-keywords="按应用切换 自动化 规则 规则优先级草稿">
+            <svg aria-hidden="true"><use href="#icon-rules"/></svg><span><b>应用规则</b><small>配置应用触发并先试匹配</small></span><i aria-hidden="true">›</i>
+          </button>
+          <button type="button" class="professional-feature" data-mark="amber" data-workspace="monitor"
+                  data-keywords="硬件监控 热区 使用率">
+            <svg aria-hidden="true"><use href="#icon-monitor"/></svg><span><b>硬件监控</b><small>查看可用读数与来源</small></span><i aria-hidden="true">›</i>
+          </button>
+          <button type="button" class="professional-feature" data-mark="violet" data-workspace="processes"
+                  data-keywords="CPU 拓扑 逻辑处理器 应用优先级 默认 CPU Set 睡眠诊断">
+            <svg aria-hidden="true"><use href="#icon-chip"/></svg><span><b>诊断与进程工具</b><small>查看拓扑、优先级与默认 CPU Set</small></span><i aria-hidden="true">›</i>
+          </button>
+        </div>
+        <div id="overview-assistant-area" class="professional-assistant">
+          <svg aria-hidden="true"><use href="#icon-draft"/></svg>
+          <span><b>辅助定制</b><small>调整前核对差异和供电侧，确认后才保存。</small></span>
+          <div id="overview-assistant-slot"></div>
+        </div>
+      </div>
+      <div id="overview-status-cards"></div>
+    </div>
+  </section>
+  <section id="pro-tasks" class="workspace-page" aria-labelledby="pro-tasks-title" hidden>
+    <div class="professional-task-hero">
+      <div><span class="professional-task-eyebrow">高级任务</span>
+        <h1 id="pro-tasks-title" tabindex="-1">按任务完成高级调整</h1>
+        <p>把预览、核对和确认放进同一条操作路径。</p>
+      </div>
+      <aside class="professional-task-scene" aria-label="当前场景">
+        <svg aria-hidden="true"><use href="#icon-current-plug"/></svg>
+        <div><span>当前场景</span><b id="task-live-plan">当前计划待核对</b>
+          <p><span id="task-live-supply">供电未读取</span><span id="task-live-rule">自动切换状态待核对</span></p>
+        </div>
+      </aside>
+    </div>
+    <div class="professional-task-grid">
+      <section class="professional-task-card" data-featured aria-labelledby="task-compare-name">
+        <span class="professional-task-number" aria-hidden="true">01</span>
+        <h2 id="task-compare-name">比较电源计划</h2>
+        <p>按接通电源／使用电池查看两个计划保存的差异。</p>
+        <ol class="professional-task-steps" aria-label="比较步骤"><li>选择基准</li><li>选择对照</li><li>查看差异</li></ol>
+        <button type="button" data-task-tool="compare" aria-haspopup="dialog">选择两个计划</button>
+      </section>
+      <section class="professional-task-card" aria-labelledby="task-edit-name">
+        <span class="professional-task-number" aria-hidden="true">02</span>
+        <h2 id="task-edit-name">精调某个参数</h2>
+        <p>按分类或搜索找参数，核对选定供电侧的原值与草稿。</p>
+        <ol class="professional-task-steps" aria-label="精调步骤"><li>查找参数</li><li>选择供电侧</li><li>核对差异</li></ol>
+        <p id="task-edit-plan"></p>
+        <button type="button" id="task-open-editor" data-task-tool="advanced">打开参数详情</button>
+      </section>
+      <section class="professional-task-card" aria-labelledby="task-rule-name">
+        <span class="professional-task-number" aria-hidden="true">03</span>
+        <h2 id="task-rule-name">检查应用和规则</h2>
+        <p>先试匹配；检查进程本身不会调整其设置。</p>
+        <ol class="professional-task-steps" aria-label="规则步骤"><li>选应用</li><li>选目标计划</li><li>试匹配</li></ol>
+        <button type="button" data-task-tool="behavior" aria-haspopup="dialog">检查自动切换</button>
+      </section>
+    </div>
+    <div class="professional-task-tools">
+      <div><b>其他工具</b><p>硬件监控和进程信息仍可从侧栏查看。</p></div>
+      <button type="button" data-task-tool="diagnostics" aria-haspopup="dialog">浏览诊断工具 <span aria-hidden="true">›</span></button>
     </div>
   </section>
   <section id="pro-rules" class="workspace-page" aria-labelledby="pro-rules-title" hidden>
@@ -161,6 +229,8 @@
         <button type="button" id="process-cpu-topology" aria-haspopup="dialog">查看 CPU 拓扑</button></div>
       <div class="workspace-task"><h2>检查一个正在运行的应用</h2><p>选一个可见窗口，读取该进程的优先级或默认 CPU Set。</p>
         <button type="button" id="process-app-priority" aria-haspopup="dialog">读取应用进程信息</button></div>
+      <div class="workspace-task"><h2>排查睡眠问题</h2><p>查看现有 Windows 睡眠诊断信息。</p>
+        <button type="button" data-task-tool="diagnostics">浏览诊断信息</button></div>
     </div>
   </section>
   <dialog id="app-priority-dialog" aria-labelledby="app-priority-title">
@@ -224,19 +294,28 @@
   </section>
   <footer id="workspace-status">
   <section id="current" aria-label="当前状态">
+    <div class="overview-only professional-card-heading"><h2>当前计划</h2><span>Windows</span></div>
     <button id="live-plan" aria-label="查看当前计划和生效原因">
       <span class="status-title">当前启用</span>
       <b id="active-plan">正在核对…</b>
       <span id="reason"></span>
     </button>
+    <p id="overview-supply" class="overview-only">供电未读取</p>
+    <dl class="overview-only" id="overview-plan-details">
+      <div><dt>熄屏</dt><dd id="overview-display">未核对</dd></div>
+      <div><dt>睡眠</dt><dd id="overview-sleep">未核对</dd></div>
+    </dl>
+    <button id="overview-open-current" class="overview-only" type="button">查看计划</button>
     <button id="refresh" title="刷新计划和参数">刷新</button>
     <span id="current-supply">供电未读取</span>
     <button id="restore-plan" hidden></button>
     <button id="return-drafts" hidden></button>
   </section>
   <section id="automation" aria-label="自动切换">
+    <div class="overview-only professional-card-heading"><h2>自动切换</h2><span id="overview-rule-label">待核对</span></div>
+    <p id="overview-rule-summary" class="overview-only"></p>
     <button id="configure-rule" data-tool="behavior" aria-label="自动切换">
-      <b id="rule-summary"></b><span id="rule-target"></span>
+      <b id="rule-summary"></b><span id="rule-target"></span><span class="overview-only">设置自动切换</span>
     </button>
     <button id="control-rule" hidden>暂停</button>
   </section>
@@ -313,6 +392,16 @@
     </section>
   </div>
 </template>
+<svg class="professional-icons" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="icon-brand" viewBox="0 0 24 24"><path d="m13 2-9 12h7l-1 8 10-12h-7z"/></symbol>
+  <symbol id="icon-overview" viewBox="0 0 24 24"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></symbol>
+  <symbol id="icon-plans" viewBox="0 0 24 24"><path d="M8 6h13 M8 12h13 M8 18h13 M3 6h.01 M3 12h.01 M3 18h.01"/></symbol>
+  <symbol id="icon-rules" viewBox="0 0 24 24"><path d="M3 7h17m-5-5 5 5-5 5m6 5H4m5-5-5 5 5 5"/></symbol>
+  <symbol id="icon-monitor" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></symbol>
+  <symbol id="icon-chip" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M8 2v3m8-3v3M8 19v3m8-3v3M2 8h3m-3 8h3m14-8h3m-3 8h3"/></symbol>
+  <symbol id="icon-draft" viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h6 M9 16h6"/></symbol>
+  <symbol id="icon-current-plug" viewBox="0 0 24 24"><path d="M17 3v5M11 3v5M9 8h10v3a5 5 0 0 1-5 5M14 16h-3a3 3 0 0 0-3 3v2"/></symbol>
+</svg>
 <script src="management.js"></script>
 <script src="personal-draft.js"></script>
 <script src="drafts.js"></script>

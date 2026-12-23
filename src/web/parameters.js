@@ -456,7 +456,7 @@ const parameterEditor = (() => {
 
   function resume() {
     if (!page) return;
-    window.workspace.showEditor();
+    window.workspace.showEditor(true);
     authorization();
     return load("", true);
   }
@@ -468,8 +468,9 @@ const parameterEditor = (() => {
     loading = false;
     if (page.deleted || !plans.some(p => p.id === page.id)) selected = active()?.id ?? plans[0]?.id;
     else selected = page.id;
-    window.workspace.showDetail(false);
+    const returnedToTask = window.workspace.backFromEditor();
     render();
+    if (returnedToTask) return;
     const item = el("plans").querySelector('[aria-pressed="true"]');
     if (item && !item.hidden && item.getClientRects().length) item.focus();
     else document.querySelector('[data-tool="advanced"]').focus();
