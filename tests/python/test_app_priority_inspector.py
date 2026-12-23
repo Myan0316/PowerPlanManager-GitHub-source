@@ -30,8 +30,11 @@ class AppPriorityTests(unittest.TestCase):
         self.port = PriorityInspector(native=lambda: self.win, enumerate_windows=self.scan, clock=self.clock,
                                       make_timer=self.make_timer)
 
+    def refresh(self, **kwargs):
+        return self.port.refresh(self.port.prepare()["ticket"], **kwargs)
+
     def test_visible_same_name_instances_keep_separate_read_only_handles(self):
-        result = self.port.refresh()
+        result = self.refresh()
         self.scan.assert_called_once_with(limit=32, strict=True)
         self.assertEqual([call.args for call in self.win.open.call_args_list],
                          [(0x101000, False, 1), (0x101000, False, 2)])
@@ -46,7 +49,7 @@ class AppPriorityTests(unittest.TestCase):
     def test_changed_or_exited_identity_before_or_after_read_is_never_reported(self):
         for identities, calls in (([(1, 101)], 0), ([(1, 100), None], 1)):
             self.setUp()
-            view = self.port.refresh()["view"]
+            view = self.refresh()["view"]
             self.win.identity.side_effect = identities
             self.assertEqual(self.port.observe(view, 0), {"status": "unavailable"})
             self.assertEqual(self.win.priority.call_count, calls)
@@ -55,8 +58,8 @@ class AppPriorityTests(unittest.TestCase):
             self.assertEqual(self.win.open.call_count, 2)
 
     def test_old_view_and_expired_handles_cannot_be_used(self):
-        older = self.port.refresh()["view"]
-        newer = self.port.refresh()["view"]
+        older = self.refresh()["view"]
+        newer = self.refresh()["view"]
         self.port.close(older)
         for view, index in ((older, 0), (newer, 42), (newer, True), (newer, {"pid": 42})):
             self.assertEqual(self.port.observe(view, index), {"status": "unavailable"})
@@ -67,7 +70,7 @@ class AppPriorityTests(unittest.TestCase):
 
     def test_no_access_and_unsupported_priority_codes_are_unknown(self):
         self.win.open.side_effect = [None, 20]
-        result = self.port.refresh()
+        result = self.refresh()
         self.assertFalse(result["choices"][0]["readable"])
         self.win.priority.return_value = 0xDEADBEEF
         for index in (0, 1):
@@ -77,14 +80,14 @@ class AppPriorityTests(unittest.TestCase):
 
     def test_defensively_bounds_opened_handles_even_if_enumerator_overproduces(self):
         self.scan.return_value = [(100 + i, 200 + i, 1 + i, "same.exe", str(i)) for i in range(40)]
-        result = self.port.refresh()
+        result = self.refresh()
         self.assertEqual((len(result["choices"]), self.win.open.call_count), (32, 32))
         self.port.close(result["view"])
         self.assertEqual(self.win.close.call_count, 32)
 
     def test_timer_releases_without_observe_and_stale_callback_cannot_release_newer_view(self):
-        old = self.port.refresh()["view"]
-        newer = self.port.refresh()["view"]
+        old = self.refresh()["view"]
+        newer = self.refresh()["view"]
         self.timers[0].cancel.assert_called_once_with()
         self.timers[1].start.assert_called_once_with()
         self.timers[0].fire()
@@ -108,9 +111,51 @@ class AppPriorityTests(unittest.TestCase):
                 elif failure == "start":
                     self.make_timer.side_effect = None
                     self.make_timer.return_value.start.side_effect = RuntimeError("no thread")
-                self.assertEqual(self.port.refresh(allowed=allow), {"status": "unavailable"})
+                self.assertEqual(self.refresh(allowed=allow), {"status": "unavailable"})
                 self.assertEqual(self.win.close.call_count, 2)
                 self.port.close()
+                self.assertEqual(self.win.close.call_count, 2)
+
+    def test_native_admission_rejects_delayed_replay_without_replacing_newer_view(self):
+        old = self.port.prepare()["ticket"]
+        new = self.port.prepare()["ticket"]
+        self.win.open.assert_not_called()
+        newer = self.port.refresh(new)["view"]
+        late_prepare = self.port.prepare()["ticket"]
+        self.assertEqual(self.port.refresh(old), {"status": "unavailable"})
+        self.assertEqual(self.port.refresh(new), {"status": "unavailable"})
+        self.port.cancel(late_prepare)
+        self.port.close("stale-view")
+        self.assertEqual(self.port.observe(newer, 0)["status"], "available")
+        self.assertEqual(self.win.open.call_count, 2)
+        self.win.close.assert_not_called()
+
+    def test_ticket_expiry_bound_cancel_and_native_invalidation_open_nothing(self):
+        self.assertEqual(self.port.prepare(allowed=lambda: False), {"status": "unavailable"})
+        tickets = [self.port.prepare()["ticket"] for _ in range(16)]
+        self.assertEqual(self.port.prepare(), {"status": "unavailable"})
+        self.port.cancel(tickets[0])
+        self.assertEqual(self.port.refresh(tickets[0]), {"status": "unavailable"})
+        self.clock.return_value = 35
+        self.assertEqual(self.port.refresh(tickets[1]), {"status": "unavailable"})
+        ready = self.port.prepare()["ticket"]
+        self.port.close()  # native hide, exit or leaving professional mode
+        self.assertEqual(self.port.refresh(ready), {"status": "unavailable"})
+        self.win.open.assert_not_called()
+
+    def test_close_failure_keeps_releasing_other_handles_and_blocks_new_acquisition(self):
+        for error in (0, OSError("private native failure")):
+            with self.subTest(error=error):
+                self.setUp()
+                result = self.refresh()
+                contender = self.port.prepare()["ticket"]
+                self.win.close.side_effect = [error, 1]
+                self.assertEqual(self.port.refresh(contender), {"status": "unavailable", "reason": "cleanup_unconfirmed"})
+                self.assertEqual([call.args[0] for call in self.win.close.call_args_list], [10, 20])
+                self.assertEqual(self.win.open.call_count, 2)
+                self.assertEqual(self.port.prepare()["reason"], "cleanup_unconfirmed")
+                self.assertEqual(self.port.observe(result["view"], 0)["reason"], "cleanup_unconfirmed")
+                self.assertEqual(self.port.close()["reason"], "cleanup_unconfirmed")
                 self.assertEqual(self.win.close.call_count, 2)
 
     def test_strict_enum_failure_is_not_a_successful_empty_list(self):

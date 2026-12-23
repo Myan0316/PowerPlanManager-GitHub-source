@@ -7,25 +7,43 @@
                           ["above_normal", "高于正常"], ["high", "高"], ["realtime", "实时"]]);
   const bridge = () => window.pywebview?.api;
   const local = () => panel.open && document.documentElement.dataset.mode === "pro" && window.desktopVisible !== false;
-  let generation = 0, currentView, scanning;
+  let generation = 0, currentView, scanning, activeTicket, blocked = false;
+  const restart = "无法确认上次操作已结束。请完全退出应用后重开。";
+
+  function stop() {
+    blocked = true;
+    generation++;
+    list.disabled = read.disabled = reload.disabled = true;
+    status.textContent = restart;
+  }
 
   function release(view) {
-    if (typeof view === "string") bridge()?.close_priority_view?.(view)?.catch(() => {});
+    if (typeof view === "string") bridge()?.close_priority_view?.(view)?.then(reply => {
+      if (reply?.reason === "cleanup_unconfirmed") stop();
+    }).catch(stop);
+  }
+
+  function cancel(ticket) {
+    if (typeof ticket === "string") bridge()?.cancel_priority_scan?.(ticket)?.catch(stop);
   }
 
   function reset() {
     generation++;
     release(currentView);
+    cancel(activeTicket);
+    activeTicket = undefined;
     currentView = undefined;
     list.replaceChildren();
     list.disabled = read.disabled = true;
-    reload.disabled = false;
-    status.textContent = "";
+    reload.disabled = blocked;
+    status.textContent = blocked ? restart : "";
   }
 
   async function refresh() {
     reset();
-    if (!local() || typeof bridge()?.list_priority_apps !== "function") {
+    if (blocked) return;
+    if (!local() || typeof bridge()?.list_priority_apps !== "function" ||
+        typeof bridge()?.prepare_priority_scan !== "function") {
       status.textContent = "当前桌面连接不支持读取应用优先级。";
       return;
     }
@@ -34,14 +52,27 @@
     status.textContent = scanning ? "等待上次扫描结束。若一直未完成，请完全退出应用后重开。" : "正在扫描可见窗口…";
     // Serialize host admissions, not just paints. Starting B before A has
     // replied would let a delayed A replace B's native view after reopen.
-    const work = Promise.resolve(scanning).catch(() => {}).then(() => {
-      if (request !== generation || !local()) return null;
+    const work = Promise.resolve(scanning).catch(stop).then(async () => {
+      if (blocked || request !== generation || !local()) return null;
       status.textContent = "正在扫描可见窗口…";
-      return bridge().list_priority_apps();
+      const prepared = await bridge().prepare_priority_scan();
+      if (prepared?.reason === "cleanup_unconfirmed") { stop(); return null; }
+      if (blocked || request !== generation || !local()) { cancel(prepared?.ticket); return null; }
+      if (prepared?.status !== "ready" || typeof prepared.ticket !== "string") return null;
+      const ticket = activeTicket = prepared.ticket;
+      try {
+        return await bridge().list_priority_apps(ticket);
+      } catch (error) {
+        cancel(ticket);
+        throw error;
+      } finally {
+        if (activeTicket === ticket) activeTicket = undefined;
+      }
     });
     scanning = work;
     try {
       const reply = await work;
+      if (reply?.reason === "cleanup_unconfirmed") { stop(); return; }
       if (request !== generation || !local()) { release(reply?.view); return; }
       if (reply?.status !== "ready" || typeof reply.view !== "string" || !Array.isArray(reply.choices)) {
         release(reply?.view);
@@ -61,10 +92,12 @@
       status.textContent = list.disabled ? "没有可列出的应用窗口。" : "选择窗口后，再点击读取。编号仅用于区分本次扫描结果。";
       if (reply.choices.length === reply.limit) status.textContent += "仅列出首批窗口。";
     } catch {
-      if (request === generation && local()) status.textContent = "暂时无法扫描可见窗口。";
+      // A rejected JS reply does not prove native admission never occurred.
+      // No new work may be sent from this renderer until app exit.
+      stop();
     } finally {
       if (scanning === work) scanning = undefined;
-      if (request === generation && local()) reload.disabled = false;
+      if (!blocked && request === generation && local()) reload.disabled = false;
     }
   }
 
@@ -75,7 +108,7 @@
   });
 
   read.addEventListener("click", async () => {
-    if (!local() || !currentView || list.value === "" || typeof bridge()?.read_app_priority !== "function") return;
+    if (blocked || !local() || !currentView || list.value === "" || typeof bridge()?.read_app_priority !== "function") return;
     const request = ++generation;
     const current = () => local() && generation === request;
     status.textContent = "正在读取优先级…";
@@ -83,6 +116,7 @@
     const unavailable = "优先级未知。窗口可能已关闭或无法读取，请重新扫描。";
     try {
       const reply = await bridge().read_app_priority(currentView, Number(list.value));
+      if (reply?.reason === "cleanup_unconfirmed") { stop(); return; }
       if (current()) status.textContent = reply?.status === "available" && labels.has(reply.priority)
         ? `当前进程优先级：${labels.get(reply.priority)}。` : unavailable;
     } catch {

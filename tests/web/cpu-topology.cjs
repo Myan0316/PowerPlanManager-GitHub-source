@@ -230,7 +230,9 @@ function fixture() {
     await page.keyboard.press("Escape");
     await modal.waitFor({state:"hidden"});
     await page.evaluate(() => {
-      const audit = window.priorityAudit = {lists:0, reads:[], closes:[], pending:[]};
+      const audit = window.priorityAudit = {lists:0, reads:[], closes:[], pending:[], tickets:0, cancelled:[]};
+      window.pywebview.api.prepare_priority_scan = async () => ({status:"ready", ticket:`ticket${++audit.tickets}`});
+      window.pywebview.api.cancel_priority_scan = async ticket => { audit.cancelled.push(ticket); };
       window.pywebview.api.list_priority_apps = async () => ({status:"ready", view:`view${++audit.lists}`, limit:32,
         choices:[{index:0, name:"same.exe", title:"窗口 A", readable:true},
                  {index:1, name:"same.exe", title:"窗口 A", readable:true},
@@ -317,6 +319,30 @@ function fixture() {
     await page.evaluate(() => window.desktopEvent({type:"visibility", visible:false}));
     await priorityPanel.waitFor({state:"hidden"});
     await page.waitForFunction(() => priorityAudit.closes.includes("view4"));
+    // A write-free native scan might arrive after the bridge reports failure.
+    // Reopening must not dispatch another prepare or scan on this renderer.
+    await page.evaluate(() => {
+      window.desktopVisible = true;
+      const audit = window.priorityAudit, old = window.pywebview.api.list_priority_apps;
+      window.pywebview.api.list_priority_apps = ticket => {
+        audit.enterRejected = () => old(ticket);
+        return Promise.reject(new Error("lost scan reply"));
+      };
+      document.getElementById("tools-menu").showModal();
+      document.getElementById("show-app-priority").click();
+    });
+    await priorityStatus.getByText(/无法确认上次操作已结束/).waitFor();
+    const tickets = await page.evaluate(() => priorityAudit.tickets);
+    await page.evaluate(() => {
+      document.getElementById("app-priority-dialog").close();
+      document.getElementById("tools-menu").showModal();
+      document.getElementById("show-app-priority").click();
+      return priorityAudit.enterRejected();
+    });
+    await priorityStatus.getByText(/无法确认上次操作已结束/).waitFor();
+    assert.equal(await priorityPanel.getByRole("button", {name:"重新扫描窗口"}).isDisabled(), true);
+    assert.equal(await page.evaluate(() => priorityAudit.tickets), tickets);
+    assert.ok(await page.evaluate(() => priorityAudit.cancelled.includes(`ticket${priorityAudit.tickets}`)));
     assert.deepEqual(await page.evaluate(() => window.fixture.operations.map(item => item[0])), ["appearance"]);
     assert.deepEqual(errors, []);
     console.log("Read-only CPU topology UI: keyboard, narrow layout, multi-group, unknown labels, reload and stale/failure checks passed.");

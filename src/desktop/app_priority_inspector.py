@@ -12,6 +12,8 @@ from core import processes
 
 
 LIMIT = 32
+_TICKET_LIMIT = 16
+_TICKET_LIFETIME = 15
 _QUERY_AND_WAIT = 0x1000 | 0x100000  # QUERY_LIMITED_INFORMATION | SYNCHRONIZE
 _PRIORITIES = {0x40: "idle", 0x4000: "below_normal", 0x20: "normal",
                0x8000: "above_normal", 0x80: "high", 0x100: "realtime"}
@@ -73,27 +75,74 @@ class PriorityInspector:
         self._view = None
         self._timer = None
         self._rows = []
+        self._tickets = {}
+        self._issued = self._admitted = 0
+        self._cleanup_unknown = 0
+
+    def _unavailable(self):
+        return {**_UNKNOWN, "reason": "cleanup_unconfirmed"} if self._cleanup_unknown else dict(_UNKNOWN)
+
+    def _release(self, api, handle):
+        if not handle:
+            return
+        try:
+            closed = api.close(handle)
+        except Exception:
+            closed = False
+        if not closed:
+            # Do not reuse or retry a numeric handle whose close is uncertain;
+            # record the unresolved release and prevent any new acquisitions.
+            self._cleanup_unknown += 1
 
     def _clear(self):
         rows, self._rows = self._rows, []
         self._view = None
         timer, self._timer = self._timer, None
         if timer is not None:
-            timer.cancel()
+            try:
+                timer.cancel()
+            except Exception:
+                pass  # a stale callback is still scoped to its own token
         for api, handle, _, _ in rows:
-            if handle:
-                api.close(handle)
+            self._release(api, handle)
 
     def close(self, view=None):
         with self._lock:
+            if view is None:
+                self._tickets.clear()
             if view is None or (type(view) is str and self._view and view == self._view[0]):
                 self._clear()
+            return self._unavailable() if self._cleanup_unknown else {"status": "closed"}
 
-    def refresh(self, *, allowed=lambda: True):
+    def prepare(self, *, allowed=lambda: True):
         with self._lock:
-            if not allowed():
+            if not allowed() or self._cleanup_unknown:
+                return self._unavailable()
+            now = self._clock()
+            self._tickets = {token: (sequence, deadline) for token, (sequence, deadline) in self._tickets.items()
+                             if deadline > now and sequence > self._admitted}
+            if len(self._tickets) >= _TICKET_LIMIT:
                 return dict(_UNKNOWN)
+            self._issued += 1
+            token = uuid4().hex
+            self._tickets[token] = (self._issued, now + _TICKET_LIFETIME)
+            return {"status": "ready", "ticket": token}
+
+    def cancel(self, ticket):
+        with self._lock:
+            if type(ticket) is str:
+                self._tickets.pop(ticket, None)
+
+    def refresh(self, ticket, *, allowed=lambda: True):
+        with self._lock:
+            permit = self._tickets.pop(ticket, None) if type(ticket) is str else None
+            if (not allowed() or self._cleanup_unknown or permit is None
+                    or permit[0] <= self._admitted or self._clock() >= permit[1]):
+                return self._unavailable()
+            self._admitted = permit[0]
             self._clear()
+            if self._cleanup_unknown:
+                return self._unavailable()
             try:
                 api = self._native()
                 choices = []
@@ -105,13 +154,15 @@ class PriorityInspector:
                         choices.append({"index": len(self._rows), "name": name, "title": title,
                                         "readable": identity is not None})
                         if handle and identity is None:
-                            api.close(handle)
+                            self._release(api, handle)
                             handle = None
                         self._rows.append((api, handle, row, identity))
                     except Exception:
-                        if handle:
-                            api.close(handle)
+                        self._release(api, handle)
                         raise
+                    if self._cleanup_unknown:
+                        self._clear()
+                        return self._unavailable()
                 view = uuid4().hex
                 if not allowed():
                     self._clear()
@@ -124,15 +175,17 @@ class PriorityInspector:
                 return {"status": "ready", "view": view, "choices": choices, "limit": LIMIT}
             except Exception:
                 self._clear()
-                return dict(_UNKNOWN)
+                return self._unavailable()
 
     def observe(self, view, index):
         with self._lock:
+            if self._cleanup_unknown:
+                return self._unavailable()
             if not self._view or type(view) is not str or view != self._view[0]:
                 return dict(_UNKNOWN)
             if self._clock() >= self._view[1]:
                 self._clear()
-                return dict(_UNKNOWN)
+                return self._unavailable()
             if type(index) is not int or not 0 <= index < len(self._rows):
                 return dict(_UNKNOWN)
             api, handle, row, identity = self._rows[index]
@@ -150,5 +203,7 @@ class PriorityInspector:
             if priority:
                 return {"status": "available", "priority": priority}
             self._rows[index] = (api, None, row, None)
-            api.close(handle)
-            return dict(_UNKNOWN)
+            self._release(api, handle)
+            if self._cleanup_unknown:
+                self._clear()
+            return self._unavailable()

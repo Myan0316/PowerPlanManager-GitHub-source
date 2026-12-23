@@ -236,9 +236,17 @@ class PlanApi:
 
         return preview_cpu_coordinates(shown, selected, read=self.get_cpu_topology)
 
-    def list_priority_apps(self):
-        return self._priority_inspector.refresh(
-            allowed=lambda: not self._closing and self._desktop_visible and self._workspace == "pro")
+    def _priority_visible(self):
+        return not self._closing and self._desktop_visible and self._workspace == "pro"
+
+    def prepare_priority_scan(self):
+        return self._priority_inspector.prepare(allowed=self._priority_visible)
+
+    def list_priority_apps(self, ticket):
+        return self._priority_inspector.refresh(ticket, allowed=self._priority_visible)
+
+    def cancel_priority_scan(self, ticket):
+        self._priority_inspector.cancel(ticket)
 
     def read_app_priority(self, view, index):
         if self._closing or not self._desktop_visible or self._workspace != "pro":
@@ -250,7 +258,7 @@ class PlanApi:
 
     def close_priority_view(self, view):
         if type(view) is str:
-            self._priority_inspector.close(view)
+            return self._priority_inspector.close(view)
 
     def review_plan_locally(self, plan_id):
         from core.read_queries import ReadOnlyQueries
