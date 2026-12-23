@@ -1,0 +1,233 @@
+"""Local native save flow for a reviewed, no-overwrite rule draft backup."""
+import ctypes
+from ctypes import wintypes
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
+import stat
+import tempfile
+from threading import Lock
+from time import monotonic
+from uuid import uuid4
+
+from core.rule_book import DraftRuleStore
+from core.rule_draft_backup import PreparedBackup, prepare_backup
+
+
+SCRATCH_PREFIX = ".ppm-rule-backup-"
+
+
+class _PublishRefused(RuntimeError):
+    """No publication was attempted after the final approval check failed."""
+
+
+class _CleanupUnconfirmed(OSError):
+    """A possibly sensitive scratch name could not be safely cleaned up."""
+
+
+@dataclass(frozen=True)
+class _Receipt:
+    token: str = field(repr=False)
+    source: Path = field(repr=False)
+    raw: bytes = field(repr=False)
+    backup: PreparedBackup = field(repr=False)
+    visible_epoch: int
+    expires: float
+
+
+def _local_disk(path):
+    check = ctypes.WinDLL("kernel32.dll", winmode=0x800).GetDriveTypeW
+    check.argtypes = [wintypes.LPCWSTR]
+    check.restype = wintypes.UINT
+    return check(path.anchor) in (2, 3)  # Removable or fixed local disk.
+
+
+def _destination(paths, app_root):
+    if type(paths) not in (list, tuple) or len(paths) != 1 or type(paths[0]) is not str:
+        raise ValueError("invalid native file selection")
+    path = Path(paths[0])
+    if not path.is_absolute() or path.drive.startswith("\\") or path.name.endswith((" ", ".")):
+        raise ValueError("non-local or ambiguous destination")
+    if not path.suffix:
+        path = path.with_suffix(".json")
+    if path.suffix.lower() != ".json" or path.is_reserved() or ":" in path.name:
+        raise ValueError("not an ordinary JSON name")
+    parent = path.parent.resolve(strict=True)
+    if (parent.drive.startswith("\\") or not _local_disk(parent)
+            or parent.is_relative_to(app_root.resolve(strict=True))):
+        raise ValueError("choose a local path outside app data")
+    if not parent.is_dir():
+        raise ValueError("destination parent must exist")
+    return parent / path.name
+
+
+def _remove_owned_scratch(scratch, parent_id, file_id):
+    if file_id is None:
+        return False
+    try:
+        parent = scratch.parent.stat(follow_symlinks=False)
+        current = scratch.stat(follow_symlinks=False)
+        if (getattr(parent, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or not os.path.samestat(parent_id, parent) or not os.path.samestat(file_id, current)):
+            return False
+        scratch.unlink()
+    except OSError:
+        return False
+    return True
+
+
+def _publish(path, data, *, authorize):
+    """Publish whole data exclusively; never replace any existing entry."""
+    before = path.parent.stat(follow_symlinks=False)
+    if (not stat.S_ISDIR(before.st_mode)
+            or getattr(before, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise OSError("unverified destination directory")
+    descriptor, name = tempfile.mkstemp(prefix=SCRATCH_PREFIX, suffix=".tmp", dir=path.parent)
+    scratch = Path(name)
+    file_id = None
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            file_id = os.fstat(stream.fileno())
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        after = path.parent.stat(follow_symlinks=False)
+        if (not os.path.samestat(before, after)
+                or getattr(after, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or not os.path.samestat(file_id, scratch.stat(follow_symlinks=False))):
+            raise OSError("destination directory changed")
+        # Flush and identity checks above don't hold the desktop visibility
+        # lock. Authorize only now, immediately before the exclusive link.
+        with authorize():
+            # Same-directory link is an atomic no-replace publication. FAT or
+            # a filesystem without safe link support is rejected.
+            os.link(scratch, path)
+        published = path.stat(follow_symlinks=False)
+        if not os.path.samestat(file_id, published) or published.st_size != len(data):
+            raise OSError("backup publication could not be confirmed")
+    finally:
+        # Never delete the chosen public name, even after an uncertain issue.
+        # If a name no longer verifies, don't guess where the scratch went.
+        if not _remove_owned_scratch(scratch, before, file_id):
+            raise _CleanupUnconfirmed("scratch cleanup not confirmed") from None
+
+
+class DraftBackupSession:
+    def __init__(self, *, source, visibility_epoch, without_visibility_change, without_source_writes,
+                 clock=monotonic):
+        self._source = source
+        self._visibility, self._visible_guard = visibility_epoch, without_visibility_change
+        self._source_guard = without_source_writes
+        self._clock = clock
+        self._lock = Lock()
+        self._receipt = None
+
+    @staticmethod
+    def _blocked(reason):
+        return {"status": "blocked", "reason": reason}
+
+    def review(self, scope):
+        if type(scope) is not str or scope not in ("redacted", "complete"):
+            raise ValueError("请选择有效的备份范围。")
+        if not self._lock.acquire(blocking=False):
+            return self._blocked("backup_busy")
+        try:
+            self._receipt = None
+            epoch = self._visibility()
+            if epoch is None:
+                return self._blocked("visible_local_window_required")
+            try:
+                source = self._source()
+                raw, book = DraftRuleStore(source).read()
+                backup = prepare_backup(book, scope)
+            except (OSError, RuntimeError, ValueError):
+                return self._blocked("drafts_unverified")
+            if self._visibility() != epoch:
+                return self._blocked("visible_local_window_required")
+            if backup.payload is None:
+                reason = "no_exportable_rules" if book.rules else "no_saved_drafts"
+                return {**self._blocked(reason), **backup.summary()}
+            token = uuid4().hex
+            self._receipt = _Receipt(token, source, raw, backup, epoch, self._clock() + 120)
+            return {"status": "review_ready", "review_id": token, **backup.summary()}
+        finally:
+            self._lock.release()
+
+    def _fresh(self, receipt):
+        if self._visibility() != receipt.visible_epoch:
+            return "visible_local_window_required"
+        if self._clock() >= receipt.expires:
+            return "review_expired"
+        try:
+            if self._source() != receipt.source or DraftRuleStore(receipt.source).read()[0] != receipt.raw:
+                return "drafts_changed"
+        except (OSError, RuntimeError, ValueError):
+            return "drafts_unverified"
+        # A slow source read may itself have crossed the deadline.
+        return "review_expired" if self._clock() >= receipt.expires else None
+
+    @contextmanager
+    def _authorize_publication(self, receipt):
+        # The common desktop lock excludes cooperating draft saves and
+        # close. Read the bounded source outside the native visibility lock.
+        # There is no filesystem-wide CAS against outside applications.
+        with self._source_guard() as owned:
+            if owned is not True:
+                raise _PublishRefused("backup_busy")
+            reason = self._fresh(receipt)
+            if reason is not None:
+                raise _PublishRefused(reason)
+            with self._visible_guard(receipt.visible_epoch) as visible:
+                if visible is not True:
+                    raise _PublishRefused("visible_local_window_required")
+                if self._clock() >= receipt.expires:
+                    raise _PublishRefused("review_expired")
+                yield
+
+    def export(self, token, *, native_confirm, native_pick):
+        if not self._lock.acquire(blocking=False):
+            return self._blocked("backup_busy")
+        try:
+            shown = self._receipt
+            if type(token) is not str or shown is None or token != shown.token:
+                return self._blocked("review_stale")
+            self._receipt = None
+            reason = self._fresh(shown)
+            if reason is not None:
+                return self._blocked(reason)
+            try:
+                if shown.backup.complete and native_confirm(
+                        "导出完整独立规则备份",
+                        f"将保存 {shown.backup.rule_count} 条草稿的原名称、应用文件名和计划 GUID，"
+                        f"并包含 {shown.backup.full_path_count} 个完整应用路径。应用不会上传，"
+                        "但选中的文件夹可能由其他软件同步。继续选择新的本机位置？") is not True:
+                    return {"status": "cancelled"}
+                if self._visibility() != shown.visible_epoch:
+                    return self._blocked("visible_local_window_required")
+                paths = native_pick()
+            except (OSError, RuntimeError, AttributeError, ValueError, IndexError):
+                return self._blocked("native_dialog_unavailable")
+            if not paths:
+                return {"status": "cancelled"}
+            try:
+                path = _destination(paths, shown.source.parent)
+            except (OSError, RuntimeError, AttributeError, ValueError):
+                return self._blocked("invalid_local_destination")
+            reason = self._fresh(shown)
+            if reason is not None:
+                return self._blocked(reason)
+            try:
+                _publish(path, shown.backup.payload, authorize=lambda: self._authorize_publication(shown))
+            except _PublishRefused as error:
+                return self._blocked(error.args[0])
+            except _CleanupUnconfirmed:
+                return {**self._blocked("backup_cleanup_unconfirmed"), "scratch_prefix": SCRATCH_PREFIX}
+            except FileExistsError:
+                return self._blocked("destination_exists")
+            except (OSError, RuntimeError, ValueError):
+                # Publication may have happened. Don't retry or delete.
+                return self._blocked("export_unconfirmed")
+            return {"status": "exported", **shown.backup.summary()}
+        finally:
+            self._lock.release()

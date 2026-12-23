@@ -785,12 +785,14 @@ const preferences = (() => {
       stagedSnapshot.setAttribute("aria-live", "polite");
       const runtime = element("section");
       runtime.setAttribute("aria-live", "polite");
+      let backupReview;
       function renderDrafts(book, movedId, direction) {
         sequence?.observeDrafts(book);
         simulation.replaceChildren();
         configuration.replaceChildren();
         stagedSnapshot.replaceChildren();
         runtime.replaceChildren();
+        backupReview?.replaceChildren();
         let refocus;
         drafts.replaceChildren(...book.rules.map((rule, index) => {
           const targetName = plans.find(plan => plan.id === rule.target)?.name || "目标待核对";
@@ -848,6 +850,65 @@ const preferences = (() => {
         renderDrafts(book);
         return book.rules.length ? "" : "尚无独立规则草稿。";
       })), drafts);
+      if (api.preview_rule_draft_backup && api.export_rule_draft_backup) {
+        const backup = element("details");
+        backup.id = "rule-draft-backup";
+        backup.append(element("summary", "备份已保存的独立规则草稿"),
+          element("p", "只导出单独的本机 JSON，不会导入、覆盖、启用规则或切换电源计划。"));
+        const scope = selector(backup, "备份范围", [["redacted", "隐私备份（推荐）"], ["complete", "完整本机备份"]], "redacted");
+        const disclosure = element("p", "隐私备份替换自定义名称，排除所有含完整路径匹配的规则，不把它们改成同名匹配。应用文件名和计划 GUID 仍会导出。");
+        backupReview = element("section");
+        backupReview.setAttribute("aria-live", "polite");
+        scope.onchange = () => {
+          backupReview.replaceChildren();
+          disclosure.textContent = scope.value === "complete" ?
+            "完整备份包含原名称、应用文件名、完整路径和计划 GUID，保存前需在本机确认。请选择不会意外同步的位置。" :
+            "隐私备份替换自定义名称，排除所有含完整路径匹配的规则，不把它们改成同名匹配。应用文件名和计划 GUID 仍会导出。";
+        };
+        const reasons = {
+          no_saved_drafts: "没有已保存的独立规则草稿。",
+          no_exportable_rules: "所有草稿都含完整路径，隐私备份不会导出这些规则。",
+          drafts_unverified: "无法核对已保存的草稿。没有导出。",
+          drafts_changed: "草稿在核对后已变化，请重新预览。没有导出。",
+          visible_local_window_required: "窗口状态已变化，请在可见的本机窗口重新预览。没有导出。",
+          invalid_local_destination: "请选择应用数据目录以外的本机新 JSON 位置。没有导出。",
+          destination_exists: "所选文件已存在，没有覆盖。请重新预览并选择新文件名。",
+          native_dialog_unavailable: "无法打开本机保存窗口。没有导出。",
+          backup_busy: "正在处理另一项草稿备份。本次未执行。",
+          review_expired: "预览已过期，请重新预览。没有导出。",
+          review_stale: "此预览已失效，请重新预览。没有导出。",
+          export_unconfirmed: "无法确认导出结果。请检查所选位置，软件没有自动重试。",
+          backup_cleanup_unconfirmed: "无法确认导出及临时文件是否已清理。请在所选文件夹检查 .ppm-rule-backup- 开头的 .tmp 文件，其中可能包含原名称或完整路径。软件没有自动重试或删除无法核对的文件。",
+        };
+        const preview = button("预览草稿备份", () => work(async () => {
+          backupReview.replaceChildren();
+          const requested = scope.value;
+          const shown = await api.preview_rule_draft_backup(requested);
+          if (shown?.status !== "review_ready" || shown.scope !== requested || typeof shown.review_id !== "string") {
+            backupReview.append(element("p", reasons[shown?.reason] || "无法核对草稿备份，未写入文件。"));
+            return "";
+          }
+          backupReview.append(element("p", `JSON 版本 ${shown.format_version} · 拟导出 ${shown.rule_count} 条停用草稿。`));
+          if (shown.excluded_path_rules) backupReview.append(element("p", `因含完整路径，排除 ${shown.excluded_path_rules} 条规则。这些规则不会被降级。`));
+          if (shown.scope === "complete") backupReview.append(element("p", `完整备份将保留原名称，含 ${shown.full_path_count} 个完整应用路径。`));
+          const save = button("选择新位置并导出", () => work(async () => {
+            save.disabled = true;
+            let result;
+            try { result = await api.export_rule_draft_backup(shown.review_id); }
+            catch { result = {reason:"export_unconfirmed"}; }
+            const message = result?.status === "exported" ? `已导出 ${result.rule_count} 条停用草稿。规则和电源计划未改变。` :
+              result?.status === "cancelled" ? "已取消，没有导出文件。" :
+              reasons[result?.reason] || reasons.export_unconfirmed;
+            backupReview.replaceChildren(element("p", message));
+            requestAnimationFrame(() => { if (preview.isConnected) preview.focus(); });
+            return "";
+          }));
+          backupReview.append(save);
+          return "";
+        }));
+        backup.append(disclosure, preview, backupReview);
+        library.append(backup);
+      }
       if (api.preview_saved_auto_rule_drafts) {
         library.append(element("p", "可假设全部草稿从当前计划开始新一轮；不会启用草稿、影响运行中的规则或切换计划。"),
           button("假设启用全部草稿并预演", () => work(async () => {

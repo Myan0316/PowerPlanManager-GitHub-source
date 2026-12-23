@@ -2240,6 +2240,73 @@ function geometry(scale) {
       report.checks.push("local rule session status remains useful without admission; trusted select, separate enable, stop choices, fresh review after stale/expiry, unknown results, lost admission and late native receipts");
     }
 
+    {
+      const backupPage = await testPage();
+      await backupPage.setViewportSize({width:364,height:460});
+      const settings = backupPage.getByRole("dialog");
+      const library = settings.getByText("独立规则草稿（不会运行）",{exact:true});
+      const begin = async () => { await backupPage.locator("#configure-rule").click(); await library.click(); };
+      await begin();
+      assert.equal(await settings.locator("#rule-draft-backup").count(),0,"an old bridge has no backup action");
+      await backupPage.locator("#settings-close").click();
+      await backupPage.evaluate(() => {
+        fixture.backupCalls=[];
+        fixture.backupFiles=[];
+        fixture.backupOutcome="cancelled";
+        const api=pywebview.api;
+        api.preview_rule_draft_backup=async scope=>{
+          fixture.backupCalls.push(scope);
+          return {status:"review_ready",review_id:"mock-"+scope,scope,format_version:1,
+            rule_count:scope==="redacted"?1:2,excluded_path_rules:scope==="redacted"?1:0,
+            full_path_count:scope==="complete"?1:0};
+        };
+        api.export_rule_draft_backup=async (...args)=>{
+          fixture.backupFiles.push(args);
+          const outcome=fixture.backupOutcome;
+          if(outcome==="lost") throw Error("private fixture path should not leak");
+          if(outcome==="cleanup") return {status:"blocked",reason:"backup_cleanup_unconfirmed",scratch_prefix:".ppm-rule-backup-"};
+          return outcome==="cancelled"?{status:"cancelled"}:{status:"exported",rule_count:2};
+        };
+      });
+      await begin();
+      const pane=settings.locator("#rule-draft-backup");
+      await pane.getByText("备份已保存的独立规则草稿",{exact:true}).click();
+      const scope=pane.getByLabel("备份范围");
+      const preview=pane.getByRole("button",{name:"预览草稿备份",exact:true});
+      const save=pane.getByRole("button",{name:"选择新位置并导出",exact:true});
+      assert.equal(await scope.inputValue(),"redacted");
+      await preview.click();
+      await pane.getByText(/排除 1 条规则/).waitFor();
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.backupFiles),[]);
+      await save.click();
+      await pane.getByText("已取消，没有导出文件。",{exact:true}).waitFor();
+      await preview.click();
+      await save.waitFor();
+      await scope.selectOption("complete");
+      assert.equal(await save.count(),0,"changing the privacy scope clears the reviewed action");
+      await preview.click();
+      await pane.getByText(/保留原名称，含 1 个完整应用路径/).waitFor();
+      await backupPage.evaluate(()=>{fixture.backupOutcome="exported";});
+      await save.click();
+      await pane.getByText(/已导出 2 条停用草稿/).waitFor();
+      await preview.click();
+      await backupPage.evaluate(()=>{fixture.backupOutcome="lost";});
+      await save.click();
+      await pane.getByText(/没有自动重试/).waitFor();
+      assert.equal(await pane.getByText(/private fixture path/).count(),0);
+      await preview.click();
+      await backupPage.evaluate(()=>{fixture.backupOutcome="cleanup";});
+      await save.click();
+      await pane.getByText(/\.ppm-rule-backup- 开头的 .tmp 文件/).waitFor();
+      await pane.getByText(/可能包含原名称或完整路径/).waitFor();
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.backupFiles),[
+        ["mock-redacted"],["mock-complete"],["mock-complete"],["mock-complete"],
+      ]);
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.writes),[]);
+      await backupPage.close();
+      report.checks.push("independent rule backup defaults private, reviews scope, sends only the receipt to native save, and never auto-retries");
+    }
+
     for (const scale of [1,1.25,1.5,2]) {
       const page = await testPage(scale);
       const sizes = geometry(scale);

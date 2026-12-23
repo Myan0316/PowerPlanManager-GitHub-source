@@ -72,6 +72,11 @@ class PlanApi:
         self._desktop_visibility_lock = threading.Lock()
         self._desktop_visibility_epoch = 0
         self._desktop_visible = True
+        from desktop.rule_draft_backup import DraftBackupSession
+        self._rule_backup = DraftBackupSession(source=self._rule_backup_source,
+                                               visibility_epoch=self._rule_backup_visibility_epoch,
+                                               without_visibility_change=self._rule_backup_visibility_guard,
+                                               without_source_writes=self._rule_backup_source_guard)
         self._monitor = None
         self._monitor_min_session = 1
         self._monitor_lock = threading.Lock()
@@ -823,6 +828,42 @@ class PlanApi:
             # submit hypotheses and expect the conditional calculation.
             view["condition_preview_available"] = True
         return view
+
+    @staticmethod
+    def _rule_backup_source():
+        from core.paths import data_directory
+        return data_directory() / "auto-rule-drafts.json"
+
+    def _rule_backup_visibility_epoch(self):
+        with self._desktop_visibility_lock:
+            if self._desktop_visible and not self._closing and webview.windows:
+                return self._desktop_visibility_epoch
+            return None
+
+    @contextmanager
+    def _rule_backup_visibility_guard(self, epoch):
+        with self._desktop_visibility_lock:
+            yield bool(self._desktop_visible and not self._closing and webview.windows
+                       and self._desktop_visibility_epoch == epoch)
+
+    @contextmanager
+    def _rule_backup_source_guard(self):
+        acquired = self._lock.acquire(blocking=False)
+        try:
+            yield acquired and not self._closing
+        finally:
+            if acquired:
+                self._lock.release()
+
+    def preview_rule_draft_backup(self, scope):
+        return self._rule_backup.review(scope)
+
+    def export_rule_draft_backup(self, review_id):
+        return self._rule_backup.export(
+            review_id, native_confirm=self._native_rule_session_confirmation,
+            native_pick=lambda: webview.windows[0].create_file_dialog(
+                webview.FileDialog.SAVE, file_types=("独立规则草稿备份 (*.json)",),
+                save_filename="PowerPlanManager.rule-drafts.json"))
 
     def move_auto_rule_draft(self, rule_id, direction, expected_revision):
         """Persist one adjacent priority change only for the displayed snapshot."""
