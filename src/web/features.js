@@ -399,60 +399,6 @@ function showHardware(data) {
     ["watts", "功耗 ", " W", "W", 1, 10000, [["power", nvidia, "NVIDIA NVML"]]],
   ];
   const gpus = Array.isArray(data.gpu) ? data.gpu : [];
-  const memoryRows = snapshot.gpu_memory;
-  const memoryContract = data.gpuMemoryContractVersion === 1 &&
-    (snapshot.status === "available" || snapshot.status === "unavailable") && Array.isArray(data.gpu) &&
-    gpus.length <= 32 && Number.isSafeInteger(observed) && observed >= 0 && data.expiresAt === observed + 5000;
-  const unknownMemory = ["显存 ", "— · 读数不可用，来源未核实"];
-  const unverifiedMemory = ["显存 ", "— · 无法核对读数"];
-  const noMemory = memoryContract &&
-    (memoryRows === undefined || Array.isArray(memoryRows) && memoryRows.length === 0)
-    ? ["显存 ", "— · 当前没有 NVIDIA NVML 显存读数"] : unknownMemory;
-  const memoryErrors = new Map([
-    ["unsupported", "当前设备或驱动未提供显存读数"],
-    ["permission_denied", "当前权限无法读取显存"],
-    ["read_failed", "本次显存读取失败"],
-    ["ambiguous_device", "无法核对 GPU 身份"],
-    ["invalid_memory_info", "无法核对读数"],
-  ]);
-  function gpuMemory(gpu, slot) {
-    if (!memoryContract) return unknownMemory;
-    const raw = gpu.vram;
-    const evidence = Array.isArray(memoryRows) && memoryRows.length <= 32
-      ? memoryRows.filter(row => row?.target === "gpu.observation." + slot) : [];
-    if (raw === undefined && gpu.sources?.vram === undefined && !evidence.length) return noMemory;
-    if (raw === null && !evidence.length) return unknownMemory;
-    const row = evidence.length === 1 ? evidence[0] : null;
-    const rawDuplicate = gpu.possibleDuplicate;
-    if (!row || !raw || typeof raw !== "object" || Array.isArray(raw) ||
-        (rawDuplicate !== undefined && typeof rawDuplicate !== "boolean") ||
-        // Native slots omit the flag when false. The per-slot projection
-        // must always state the same boolean; absence is not evidence.
-        row.possible_duplicate !== (rawDuplicate === true) ||
-        (row.reason === "ambiguous_device" && rawDuplicate !== true) ||
-        gpu.sources?.vram !== nvidia || row.source !== nvidia || row.unit !== "B" ||
-        row.memory_scope !== "device_framebuffer" || row.used_includes_reserved !== true ||
-        row.free_is_application_budget !== false || row.observed_at_ms !== observed ||
-        row.time_basis !== "snapshot_read_start" || row.identity_scope !== "snapshot_only" ||
-        row.status !== raw.status || row.reason !== raw.reason) return unverifiedMemory;
-    if (row.status === "unavailable" && [row.total_bytes, row.used_bytes, row.free_bytes,
-        raw.total_bytes, raw.used_bytes, raw.free_bytes].every(value => value === null)) {
-      const reason = memoryErrors.get(row.reason);
-      return reason ? ["显存 ", "— · " + reason, "", 0, "", "NVIDIA NVML"] : unverifiedMemory;
-    }
-    const {total_bytes: total, used_bytes: used, free_bytes: free} = row;
-    if (snapshot.status !== "available" || row.status !== "available" || row.reason !== null ||
-        ![total, used, free].every(value => Number.isSafeInteger(value) && value >= 0) ||
-        total <= 0 || free !== total - used || total !== raw.total_bytes ||
-        used !== raw.used_bytes || free !== raw.free_bytes) return unverifiedMemory;
-    const inGiB = total >= 2 ** 30;
-    const unit = inGiB ? " GiB" : " MiB";
-    const scale = inGiB ? 2 ** 30 : 2 ** 20;
-    const size = bytes => bytes > 0 && bytes / scale < 0.01
-      ? "< 0.01" + unit : (bytes / scale).toFixed(2) + unit;
-    return ["显存 ", "已用 " + size(used) + " / 总计 " + size(total) + " · 可用 " + size(free), "", 0, "",
-      "NVIDIA NVML（已用含保留；可用不是应用配额）"];
-  }
   gpus.forEach((gpu, i) => {
     if (!gpu || typeof gpu !== "object") return;
     // The target is a slot in this sample only, not a stable hardware ID.
@@ -474,11 +420,9 @@ function showHardware(data) {
     });
     const duplicate = gpu.possibleDuplicate === true || group.some(row => row.possible_duplicate === true);
     const note = gpu.note || (duplicate ? "此批 GPU 读数可能重复" : null);
-    line(gpu.name || "GPU " + i, [...readings, gpuMemory(gpu, i + 1),
-      ["", note, "", 0, "hardware-note"]], "hardware-gpu");
+    line(gpu.name || "GPU " + i, [...readings, ["", note, "", 0, "hardware-note"]], "hardware-gpu");
   });
-  if (!gpus.length || data.gpuNote) line("GPU", [["", data.gpuNote || missing],
-    ...(!gpus.length ? [noMemory] : [])]);
+  if (!gpus.length || data.gpuNote) line("GPU", [["", data.gpuNote || missing]]);
   const zone = value("system.thermal_zone", "temperature");
   const cpuTemperature = value("cpu.package", "temperature");
   line("系统热区", [["", zone, " ℃", 1], ["", zone == null ? data.thermalNote || missing : "Windows 系统热区"]]);

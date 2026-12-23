@@ -6,9 +6,9 @@ import os
 import re
 import threading
 import time
-from collections import Counter, defaultdict
+from collections import defaultdict
 
-from core.gpu_observations import NVML, PDH_GPU_ENGINE, nvml_memory_values, source_values
+from core.gpu_observations import NVML, PDH_GPU_ENGINE, source_values
 from core.system_power import PowerStatus, classify
 
 UINT = ct.c_uint32
@@ -155,15 +155,9 @@ class Counters:
             self.query = HANDLE()
 
 
-class _NvmlMemoryV1(ct.Structure):
-    # NVIDIA nvmlMemory_t v1, not the versioned v2 layout or BAR1.
-    _fields_ = [(name, ct.c_ulonglong) for name in ("total", "free", "used")]
-
-
 class Nvidia:
     # https://github.com/NVIDIA/gpu-monitoring-tools/blob/master/bindings/go/nvml/nvml.h
     NO_PERMISSION = 4
-    NOT_SUPPORTED = 3
 
     def _success(self, status):
         if status == self.NO_PERMISSION:
@@ -173,25 +167,16 @@ class Nvidia:
     def __init__(self):
         self.denied = False
         self.devices = []
-        self._memory_info = None
         self.dll = ct.CDLL("nvml.dll", winmode=0x800)  # system driver only
         if not self._success(self.dll.nvmlInit_v2()):
             self.dll = None
             return
-        try:
-            read_memory = getattr(self.dll, "nvmlDeviceGetMemoryInfo", None)
-            if read_memory is not None:
-                read_memory.argtypes = [HANDLE, ct.POINTER(_NvmlMemoryV1)]
-                read_memory.restype = ct.c_int
-                self._memory_info = read_memory
-        except (AttributeError, OSError):
-            pass  # Older/missing export: keep the existing metrics usable.
         count = UINT()
         try:
             if self._success(self.dll.nvmlDeviceGetCount_v2(ref(count))):
                 for index in range(count.value):
                     handle = HANDLE()
-                    if self._success(self.dll.nvmlDeviceGetHandleByIndex_v2(index, ref(handle))) and handle:
+                    if self._success(self.dll.nvmlDeviceGetHandleByIndex_v2(index, ref(handle))):
                         self.devices.append((handle, self._identity(handle)))
         except (OSError, AttributeError):
             self.close()
@@ -216,48 +201,15 @@ class Nvidia:
                                  pci.bus_id)
             if match:
                 domain, bus, slot, function = (int(part, 16) for part in match.groups())
-                if (domain == pci.domain and bus == pci.bus <= 255 and slot == pci.device <= 31):
-                    complete = (domain, bus, slot, function)
-                    # The full key is private to the NVML enumeration. KMT
-                    # reports no domain, so nonzero domains must never join PDH.
-                    identity["_nvml_pci"] = complete
-                    if domain == 0:
-                        identity["_pci"] = complete
+                # KMT reports no PCI domain. Do not associate other domains by guesswork.
+                if (domain == pci.domain == 0 and bus == pci.bus <= 255 and
+                        slot == pci.device <= 31):
+                    identity["_pci"] = (domain, bus, slot, function)
         return identity
-
-    def _read_memory(self, device):
-        def unavailable(reason):
-            return {"status": "unavailable", "reason": reason}
-
-        if self._memory_info is None:
-            return unavailable("unsupported")
-        if not self.dll or not device:
-            return unavailable("read_failed")
-        # Distinguish an unwritten field from a real zero. Use the exact same
-        # device handle as the other readings, once per existing monitor sample.
-        sentinel = 2**64 - 1
-        info = _NvmlMemoryV1(sentinel, sentinel, sentinel)
-        try:
-            result = self._memory_info(device, ref(info))
-        except OSError:
-            return unavailable("read_failed")
-        if result != 0:
-            return unavailable({self.NO_PERMISSION: "permission_denied",
-                                self.NOT_SUPPORTED: "unsupported"}.get(result, "read_failed"))
-        return nvml_memory_values({"status": "available", "total_bytes": info.total,
-                                   "free_bytes": info.free, "used_bytes": info.used}) or unavailable("invalid_memory_info")
 
     def read(self):
         readings = []
-        handles = Counter(device.value for device, _ in self.devices if device)
-        # Prove identity against every enumerated handle, not just the ones
-        # which successfully return another metric. A denied or unreadable
-        # member of a known duplicate cannot make the other member unique.
-        addresses = Counter(identity["_nvml_pci"] for _, identity in self.devices
-                            if identity.get("_nvml_pci") is not None)
         for device, identity in self.devices:
-            ambiguous = ((bool(device) and handles[device.value] > 1)
-                         or addresses[identity.get("_nvml_pci")] > 1)
             data = {}
             for key, name, args in (
                 ("temperature", "Temperature", (0,)), ("clock", "ClockInfo", (0,)),
@@ -270,22 +222,14 @@ class Nvidia:
                         data[key] = values[0] / 1000 if key == "watts" else values[0]
                 except OSError:
                     continue
-            memory = ({"status": "unavailable", "reason": "ambiguous_device"}
-                      if ambiguous else self._read_memory(device))
-            # A non-null enumerated handle is a device observation even if
-            # every metric is unavailable. Preserve the memory reason for
-            # this slot without inventing values or a slot for a null handle.
-            row = dict(identity, **data, vram=memory)
-            if ambiguous:
-                row["_nvml_duplicate"] = True
-            readings.append(row)
+            if data:
+                readings.append(dict(identity, **data))
         return readings
 
     def close(self):
         if self.dll:
             self.dll.nvmlShutdown()
             self.dll = None
-        self._memory_info = None
         self.devices.clear()
 
 
@@ -316,26 +260,14 @@ def merge_gpus(nvidia, windows, addresses=None):
         result = []
         for gpu in readings:
             values = source_values(gpu, source)
-            memory = nvml_memory_values(gpu.get("vram")) if source == NVML else None
-            if memory is not None:
-                values["vram"] = memory
             if values:
                 identity = {key: gpu[key] for key in identity_fields if key in gpu}
                 result.append({**identity, **values, "sources": dict.fromkeys(values, source)})
         return result
 
-    native = with_sources(nvidia, NVML, ("_pci", "_nvml_duplicate", "name"))
-    for gpu in native:
-        if gpu.get("_nvml_duplicate") is True:
-            mark_duplicate(gpu, "NVIDIA 设备身份重复，无法核对显存")
+    native = with_sources(nvidia, NVML, ("_pci", "name"))
     counters = with_sources(windows, PDH_GPU_ENGINE, ("_adapter",))
-    # A newly retained failure-only slot is not a reason to open a KMT
-    # adapter for PCI association. Leave it separate from the PDH readings
-    # unless the existing valid/duplicate NVML observations already allow it.
-    if addresses and any(
-        gpu.get("_nvml_duplicate") is True or gpu.get("vram", {}).get("status") == "available"
-        or any(field != "vram" for field in gpu["sources"]) for gpu in native
-    ):
+    if native and addresses:
         for gpu in counters:
             try:
                 gpu["_pci"] = addresses.get(gpu["_adapter"])
@@ -355,7 +287,7 @@ def merge_gpus(nvidia, windows, addresses=None):
     paired = {}
     for pci in groups[0].keys() & groups[1].keys():
         left, right = groups[0][pci], groups[1][pci]
-        if len(left) == len(right) == 1 and native[left[0]].get("_nvml_duplicate") is not True:
+        if len(left) == len(right) == 1:
             paired[left[0]] = right[0]
     unused = [index for index in range(len(counters)) if index not in paired.values()]
 
@@ -366,10 +298,6 @@ def merge_gpus(nvidia, windows, addresses=None):
     results = []
     for index, gpu in enumerate(native):
         gpu.setdefault("name", "NVIDIA GPU " + str(index))
-        if (gpu.get("_nvml_duplicate") is True or len(groups[0].get(gpu.get("_pci"), ())) > 1) and "vram" in gpu:
-            # Do not assign distinct memory balances to repeated identities
-            # from one provider. Unpaired PDH never supplies memory.
-            gpu["vram"] = nvml_memory_values({"status": "unavailable", "reason": "ambiguous_device"})
         match = paired.get(index)
         if match is not None:
             if gpu.get("usage") is None:
