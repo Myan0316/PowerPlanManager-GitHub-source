@@ -14,4 +14,14 @@
 
 ## 验证
 
-`python -m unittest discover -s tests/python -p test_process_priority.py` 使用模拟优先级值核对原值、条件写和读回，数量精确到调用和改值次数，覆盖恢复期间改值、身份替换、防重放、受保护、未知读回和本机确认时效。实际启动的无害临时子进程只验证原持有对象真实退出后不尝试恢复；没有调用 Windows 原生写接口，也不代表调度收益、Windows 权限或真实进程控制得到验证。
+`python -m unittest discover -s tests/python -p test_process_priority.py` 使用模拟优先级值核对原值、条件写和读回，数量精确到调用和改值次数，覆盖恢复期间改值、身份替换、防重放、受保护、未知读回和本机确认时效。该控制器套件中的实际子进程只验证原持有对象真实退出后不尝试恢复，不调用 Windows 原生写接口。
+
+### 单独的 Windows CI 原生测试
+
+`test_process_priority_windows.py` 随现有构建的 `test_*.py` 发现。原生写入用例默认跳过，即使在 [GitHub 托管 Windows x64](https://docs.github.com/en/actions/reference/workflows-and-actions/variables) 也需要该构建步骤显式设置 `PPM_CI_OWNED_PRIORITY_TEST=1`，同时满足托管标签和 64 位 Python 等条件。这些环境标记是显式测试开关，不是运行环境的安全认证。没有修改 workflow 或启用桌面功能。
+
+测试用 [`CreateProcessW`](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw) 启动一个 `Normal` Python 空闲子进程，由 [`PROC_THREAD_ATTRIBUTE_JOB_LIST`](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute) 在创建时纳入匿名、不可继承、活动进程最多一个的 [关闭即终止 Job](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_limit_information)。[另行确认 Job 成员身份](https://learn.microsoft.com/en-us/windows/win32/api/jobapi/nf-jobapi-isprocessinjob)，再验证本次随机启动标记和子进程 PID。若 runner 原有 Job 不允许此约束，失败并不降级到无约束启动。
+
+只在未更换的启动句柄上核对存活、PID、创建时间、原生 `Normal`、改写后 `BelowNormal` 和恢复后 `Normal`。[GetPriorityClass](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getpriorityclass) / [SetPriorityClass](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setpriorityclass) 不请求提权，也不按 PID 打开。失败时不盲目恢复。即使直接终止失败，仍尝试关闭唯一 Job 句柄，然后有限等待 5 秒，超时才在同一进程句柄再等 35 秒；只有确认退出才显式释放进程句柄。若子进程执行了 Python 代码，它也会在空闲 30 秒后自行退出，但验收不依赖计时器一定启动。关闭 Job 失败、持续超时或无法确认句柄信号都不能报通过。
+
+这个原生测试控制的是唯一协作写入方，**不是外部竞争、PID 复用、标准用户审批或正式产品写入的原生证据**。Linux 运行只验证启动证明、测试边界和模拟读回。现有构建不逐个打印用例状态，以准确提交的 Windows 构建日志中的 `PPM_NATIVE_PRIORITY_CI_PASS` 为准；只有读回两次且子进程退出、句柄关闭后才打印，不把 `skipped` 当作通过。
