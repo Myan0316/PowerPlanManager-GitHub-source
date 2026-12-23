@@ -1,11 +1,11 @@
 """Decision logic for injected samples of an app directory on the system volume.
 
 This module performs no Windows API calls. It is neither an ABA/administrator
-fence nor ownership, token, consent or authorization evidence. No GUI or
-startup path uses it. Native ports exist only in the isolated hosted test.
+fence nor ownership, token, consent or authorization evidence. Callers retain and close the exact native directory objects in this walk.
+No result alone grants write authority.
 """
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 import re
@@ -33,6 +33,10 @@ class SuppliedPathSample:
 class _Rejected(Exception):
     def __init__(self, status):
         self.status = status
+
+
+class _CloseRejected(_Rejected):
+    """A tracked handle could not be confirmed closed."""
 
 
 @dataclass(frozen=True)
@@ -107,8 +111,12 @@ def _tracked_open(ports, retained, stack, parent, name, optional=False):
         raise _Rejected(SystemPathStatus.UNAVAILABLE)
 
     def close():
-        if not ports.close(handle):
-            raise _Rejected(SystemPathStatus.UNAVAILABLE)
+        try:
+            closed = ports.close(handle)
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
+            raise _CloseRejected(SystemPathStatus.UNAVAILABLE) from error
+        if not closed:
+            raise _CloseRejected(SystemPathStatus.UNAVAILABLE)
 
     stack.callback(close)
     if completed is not True:
@@ -116,7 +124,17 @@ def _tracked_open(ports, retained, stack, parent, name, optional=False):
     return handle
 
 
-def _walk(ports):
+@dataclass(frozen=True, repr=False)
+class _PinnedPath:
+    """Only valid while inside _pin_system_path, with its handles held."""
+    status: SystemPathStatus
+    handles: tuple
+    identities: tuple
+    verify: object
+
+
+@contextmanager
+def _pin_system_path(ports, *, open_owner=None):
     inputs = _inputs(ports)
     _, _, device, parts = inputs
     retained = {}
@@ -129,7 +147,12 @@ def _walk(ports):
         volume, _, serial, root_id, _ = root_value
         ids, names, parent, absent = {root_id}, (), root, False
         for index, part in enumerate(parts):
-            handle = _tracked_open(ports, retained, stack, parent, part, optional=index == len(parts) - 1)
+            access = ports
+            if open_owner is not None and index >= len(parts) - 2:
+                # Only the two app-profile leaves need READ_CONTROL.
+                access = _Ports(ports.known, ports.configured, ports.mapped_system_dll, ports.dos_target,
+                                open_owner, ports.root_nt_name, ports.fixed_ntfs, ports.directory, ports.close)
+            handle = _tracked_open(access, retained, stack, parent, part, optional=index == len(parts) - 1)
             if handle is None:
                 absent = True
                 break
@@ -146,10 +169,19 @@ def _walk(ports):
         # A newly opened object is closed by the stack without being inspected.
         if absent and _tracked_open(ports, retained, stack, parent, _APP, optional=True) is not None:
             raise _Rejected(SystemPathStatus.CHANGED)
-        if (_inputs(ports) != inputs or not _root_agrees(ports, root, device)
-                or any(_inspect(ports, handle) != value for handle, value in retained.items())):
-            raise _Rejected(SystemPathStatus.CHANGED)
-        return SystemPathStatus.PARENT_ONLY if absent else SystemPathStatus.OBSERVED_DIRECTORY
+        def verify():
+            if (_inputs(ports) != inputs or not _root_agrees(ports, root, device)
+                    or any(_inspect(ports, handle) != value for handle, value in retained.items())):
+                raise _Rejected(SystemPathStatus.CHANGED)
+
+        verify()
+        yield _PinnedPath(SystemPathStatus.PARENT_ONLY if absent else SystemPathStatus.OBSERVED_DIRECTORY,
+                          tuple(retained), tuple(retained.values()), verify)
+
+
+def _walk(ports):
+    with _pin_system_path(ports) as pinned:
+        return pinned.status
 
 
 def _root_agrees(ports, root, device):
