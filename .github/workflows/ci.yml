@@ -91,6 +91,8 @@ jobs:
           node tests/web/cpu-topology.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test and build portable ZIP
+        env:
+          PPM_CI_OWNED_PRIORITY_TEST: '1'
         run: |
           python -X utf8 scripts/build-python.py --dist "$env:RUNNER_TEMP/ppm-dist" --work "$env:RUNNER_TEMP/ppm-work"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
