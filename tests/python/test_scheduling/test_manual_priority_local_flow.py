@@ -346,6 +346,155 @@ class ManualAffinityLocalFlowTests(unittest.TestCase):
                 self.assertEqual(self.native._set_mask.call_args_list,
                                  [call(1001, self.subset), call(1001, self.original)])
 
+    def test_exact_bound_policy_auto_applies_again_after_exit_and_recovers_held_process(self):
+        from contextlib import nullcontext
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from threading import Lock
+        from types import SimpleNamespace
+
+        from core.scheduling import cpu_topology
+        from core.scheduling.scheduling_presets import SchedulingPresetStore, topology_key
+        from desktop.scheduling import bound_affinity_policy as policy
+        from desktop.scheduling import local_scheduling_presets as presets
+        from desktop.scheduling import scheduling_application_identity as binding
+
+        numbers = [0, 2, 63]
+        self.topology = cpu_topology._response(groups=[{"group_id": 0, "logical_processor_count": 3,
+                                                        "processor_numbers": numbers}])
+        evidence = {"status": "available", "app": "app.exe", "priority": "normal", "allowed": numbers,
+                    "topology": topology_key(self.topology)[0], "executable": "b" * 64, "native_path": self.path}
+        switcher = Mock()
+        switcher.auxiliary_available.return_value = True
+        confirm = Mock(return_value=True)
+        scope_events = Mock(return_value=False)
+        owner = SimpleNamespace(_priority_inspector=self.inspect, _switcher=switcher,
+                                _tray=SimpleNamespace(scheduling_scope_observed=scope_events),
+                                _priority_view_gate=lambda: (self.scope, self.allowed),
+                                _priority_visible=self.allowed, _local_rule_requires_stop=lambda: False,
+                                _session_writer_lease=SimpleNamespace(machine_wide=True, operation=lambda: nullcontext(True)),
+                                _owned_rule_guard=lambda **kw: nullcontext(True),
+                                _desktop_visibility_lock=Lock(), _native_rule_session_confirmation=confirm)
+        pinned = Mock(fingerprint=evidence["executable"])
+        pinned.verify.return_value = pinned.close.return_value = True
+        row = {"id": "a" * 32, "name": "自动调度", "kind": "affinity", "processors": [0, 63],
+               "app": evidence["app"], "topology": evidence["topology"], "executable": evidence["executable"]}
+        windows = []
+        controller = policy.BoundAffinityPolicy(owner, clock=lambda: self.now, enumerate_windows=lambda **kw: windows[:])
+        self.addCleanup(controller.close)
+        self.native.identity.side_effect = lambda handle, row: (row[2], 1234)
+        self.native.open.side_effect = lambda flags, inherit, pid: 1001 if flags == manual._WRITE_ACCESS else pid + 100
+        self.native.wait.return_value = 0x102
+        with TemporaryDirectory() as directory:
+            store = SchedulingPresetStore(Path(directory) / "PowerPlanManager")
+            session = presets.SchedulingPresets(owner, store=lambda: store, ordinary=lambda: True)
+            revision = store.save(None, [row], publish_guard=nullcontext)["revision"]
+            with (patch.object(policy, "_ENABLE_POLICY", True),
+                  patch.object(policy, "SchedulingPresets", return_value=session),
+                  patch.object(self.inspect, "observe_scheduling_preset_target", return_value=evidence),
+                  patch.object(policy, "observe_selected_application", return_value=(evidence["executable"], self.path)) as proof,
+                  patch.object(binding, "ApplicationImage", return_value=pinned)):
+                with patch.object(policy, "_ENABLE_POLICY", False):
+                    self.assertEqual(controller.enable(self.view, 0, row["id"], revision)["status"], "unavailable")
+                # Missing native lock/suspend event coverage is not a usable
+                # session, even when every other product gate is enabled.
+                self.assertEqual(controller.enable(self.view, 0, row["id"], revision)["status"], "unavailable")
+                confirm.assert_not_called()
+                scope_events.return_value = True
+                self.assertEqual(controller.enable(self.view, 0, row["id"], revision)["status"], "waiting")
+                confirm.assert_called_once()
+                switcher.start.assert_called_once()
+                self.native._set_mask.assert_not_called()
+                controller.tick()
+                windows.extend(ROWS)
+                controller.tick()
+                self.assertEqual(controller.status()["status"], "ambiguous")
+                self.native._set_mask.assert_not_called()
+                windows[:] = [ROWS[0]]
+                proof.return_value = ("c" * 64, self.path)
+                controller.tick()
+                self.assertEqual(controller.status()["status"], "different_application")
+                self.native._set_mask.assert_not_called()
+
+                # A later exact matching instance is automatically handled
+                # by the shared native writer, without any renderer request.
+                windows[:] = [ROWS[1]]
+                proof.return_value = (evidence["executable"], self.path)
+                controller.tick()
+                self.assertEqual(controller.status()["status"], "applied")
+                self.assertTrue(manual._NATIVE_ROUND.locked())
+                self.native._set_mask.assert_called_once_with(1001, self.subset)
+                self.native.ask_affinity.assert_not_called()
+                controller.tick()
+                self.native._set_mask.assert_called_once()
+
+                windows.clear()
+                self.native.wait.return_value = 0
+                controller.tick()
+                self.assertEqual(controller.status()["status"], "waiting")
+                self.assertFalse(manual._NATIVE_ROUND.locked())
+
+                self.native.wait.return_value = 0x102
+                self.current = self.original
+                windows[:] = [ROWS[0]]
+                controller.tick()
+                self.assertEqual(controller.status()["status"], "applied")
+                store.save(store.read()[0], [], publish_guard=nullcontext)
+                controller.tick()
+                self.assertEqual(controller.status()["status"], "source_changed")
+                self.assertEqual(controller.stop(True)["status"], "restored")
+                self.assertEqual(self.native._set_mask.call_args_list,
+                                 [call(1001, self.subset), call(1001, self.subset), call(1001, self.original)])
+                self.native.ask_affinity.assert_called_once()
+                self.assertFalse(manual._NATIVE_ROUND.locked())
+
+                # A later external mask override must not be fought by the
+                # policy, and its old restore value must not be forced back.
+                revision = store.save(store.read()[0], [row], publish_guard=nullcontext)["revision"]
+                self.assertEqual(controller.enable(self.view, 0, row["id"], revision)["status"], "waiting")
+                controller.tick()
+                self.assertEqual(controller.status()["status"], "applied")
+                self.current = 4
+                controller.tick()
+                self.assertEqual(controller.status()["status"], "changed_or_unavailable")
+                self.assertFalse(controller.active)
+                controller.tick()
+                self.assertEqual(self.native._set_mask.call_count, 4)
+                self.assertEqual(self.current, 4)
+                self.assertFalse(manual._NATIVE_ROUND.locked())
+
+                # Revoke while the worker owns the visibility guard and is
+                # doing the actual final native port observation. A fast
+                # lock/unlock cannot preserve the old grant.
+                self.current = self.original
+                self.assertEqual(controller.enable(self.view, 0, row["id"], revision)["status"], "waiting")
+                def revoke_during_final_read(_):
+                    if self.native.snapshot.call_count == snapshot_start + 5:
+                        self.assertTrue(owner._desktop_visibility_lock.locked())
+                        controller.revoke()
+                    return (self.current, self.original, dict(self.topology))
+                snapshot_start = self.native.snapshot.call_count
+                self.native.snapshot.side_effect = revoke_during_final_read
+                controller.tick()
+                self.assertEqual(self.native._set_mask.call_count, 4)
+                self.assertFalse(controller.active)
+                self.assertFalse(manual._NATIVE_ROUND.locked())
+
+                # Another matching window appears during the final slow
+                # process/image/topology proof, after first discovery.
+                self.assertEqual(controller.enable(self.view, 0, row["id"], revision)["status"], "waiting")
+                def duplicate_during_final_read(_):
+                    if self.native.snapshot.call_count == snapshot_start + 5:
+                        windows.append(ROWS[1])
+                    return (self.current, self.original, dict(self.topology))
+                snapshot_start = self.native.snapshot.call_count
+                self.native.snapshot.side_effect = duplicate_during_final_read
+                controller.tick()
+                self.assertEqual(controller.status()["status"], "changed_or_unavailable")
+                self.assertEqual(self.native._set_mask.call_count, 4)
+                self.assertFalse(controller.active)
+                self.assertFalse(manual._NATIVE_ROUND.locked())
+
     def test_invalid_or_stale_selection_and_identity_during_confirm_never_write(self):
         for value in ((), (0, 2, 63), (0, 1), (True,), (63, 63)):
             self.assertEqual(self.act(value), {"status": "unavailable"})

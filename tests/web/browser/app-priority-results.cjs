@@ -390,6 +390,42 @@ function fixture(affinityEnabled) {
       ["restrict","view4",0,[0,7,63],[63],{id:"a".repeat(32),revision:"2".repeat(64)}],
       ["restore","view4",0],
     ]);
+    // New automatic policy has its own truthful release gate and explicit
+    // local enable/stop controls. No renderer timer or manual write dispatch.
+    await enabled.evaluate(() => {
+      const api = window.pywebview.api, audit = priorityResultsAudit;
+      audit.policyCalls = [];
+      audit.policyState = {status:"disabled", available:false, active:false, restore:false};
+      api.cpu_scheduling_policy_status_locally = async () => audit.policyState;
+      api.enable_cpu_scheduling_policy_locally = async (...args) => {
+        audit.policyCalls.push(["enable", ...args]);
+        return audit.policyState = {status:"waiting", available:true, active:true, restore:false};
+      };
+      api.stop_cpu_scheduling_policy_locally = async restore => {
+        audit.policyCalls.push(["stop", restore]);
+        return audit.policyState = {status:"restored", available:true, active:false, restore:false};
+      };
+    });
+    await presets.getByRole("button", {name:"查看已存预设"}).click();
+    await presets.getByText(/当前版本尚未开放自动调度/).waitFor();
+    const activatePolicy = presets.getByRole("button", {name:"启用本次自动调度 后台编译"});
+    assert.equal(await activatePolicy.isDisabled(), true);
+    await enabled.evaluate(() => { priorityResultsAudit.policyState.available = true; });
+    await local.getByRole("button", {name:"重新扫描窗口"}).click();
+    await local.locator("#priority-app").selectOption("0");
+    await presets.getByRole("button", {name:"查看自动调度状态"}).click();
+    await activatePolicy.click();
+    await presets.getByText(/已启用，等待唯一匹配/).waitFor();
+    assert.equal(await activatePolicy.isDisabled(), true);
+    await enabled.evaluate(() => { Object.assign(priorityResultsAudit.policyState, {status:"applied", restore:true}); });
+    await presets.getByRole("button", {name:"查看自动调度状态"}).click();
+    await presets.getByText(/已核对自动应用成功/).waitFor();
+    await presets.getByRole("button", {name:"停止并恢复原进程掩码"}).click();
+    await presets.getByText(/已核对恢复并停止/).waitFor();
+    assert.deepEqual(await enabled.evaluate(() => priorityResultsAudit.policyCalls), [
+      ["enable","view5",0,"a".repeat(32),"2".repeat(64)], ["stop",true],
+    ]);
+    assert.equal(await enabled.evaluate(() => priorityResultsAudit.calls.length), 9);
     assert.deepEqual(errors, []);
     await enabled.close();
     console.log("Independent process reads and separately gated hard-affinity UI passed");

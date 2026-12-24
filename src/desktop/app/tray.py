@@ -18,6 +18,7 @@ class Tray:
         self.locked = False
         self.suspended = False
         self.events = None
+        self._scope_events_ready = False
         self.exiting = False
         self._hide_prompt_open = False
         self.visible = None
@@ -43,6 +44,7 @@ class Tray:
             self.events = SystemEvents
             self.events.SessionSwitch += self._session
             self.events.PowerModeChanged += self._power
+            self._scope_events_ready = True
         except Exception:
             # Without session events, never offer a long-lived authorization.
             self._unsubscribe()
@@ -92,6 +94,8 @@ class Tray:
         reason = str(args.Reason)
         if reason in ("SessionLock", "SessionLogoff", "RemoteDisconnect", "ConsoleDisconnect"):
             self.locked = True
+            if (revoke := getattr(self.api, "_revoke_scheduling_policy", None)):
+                revoke()
         elif reason in ("SessionUnlock", "RemoteConnect", "ConsoleConnect"):
             self.locked = False
         else:
@@ -102,13 +106,26 @@ class Tray:
         mode = str(args.Mode)
         if mode == "Suspend":
             self.suspended = True
+            if (revoke := getattr(self.api, "_revoke_scheduling_policy", None)):
+                revoke()
             self._dispatch(self._visibility)
         elif mode == "Resume":
             self.suspended = False
             self.post({"type": "wake"})
             self._dispatch(self._visibility)
 
+    def scheduling_scope_observed(self):
+        # Positive evidence of both subscriptions, and current native
+        # visible/interactive state, without a cross-thread WinForms call.
+        return (self.attached is True and self._scope_events_ready is True
+                and self.events is not None and self.visible is True
+                and self.locked is False and self.suspended is False)
+
     def _unsubscribe(self):
+        # Invalidate before deregistration (which can itself block or fail).
+        self._scope_events_ready = False
+        if (revoke := getattr(self.api, "_revoke_scheduling_policy", None)):
+            revoke()
         if self.events:
             try:
                 self.events.SessionSwitch -= self._session

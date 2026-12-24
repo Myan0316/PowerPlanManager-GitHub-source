@@ -41,6 +41,34 @@ class WorkspaceTests(unittest.TestCase):
                           {"name": "工作", "active": False, "id": C}]
         self.enterContext(patch.object(power_plans, "list_plans", return_value=self.inventory))
 
+    def test_native_scope_events_revoke_before_slow_visibility_guard(self):
+        from threading import Event, Thread
+        from desktop.app.tray import Tray
+
+        tray = Tray(None, self.api)
+        tray.attached, tray.visible, tray.events = True, True, object()
+        self.assertFalse(tray.scheduling_scope_observed())  # partial subscription is insufficient
+        tray._scope_events_ready = True
+        self.assertTrue(tray.scheduling_scope_observed())
+        tray.locked = True
+        self.assertFalse(tray.scheduling_scope_observed())
+
+        policy = self.api._bound_affinity_policy
+        for deliver in (self.api._revoke_scheduling_policy, lambda: self.api._display_changed(False)):
+            revoked = Event()
+            original = policy.revoke
+            def latch():
+                original()
+                revoked.set()
+            with patch.object(policy, "revoke", side_effect=latch):
+                with self.api._desktop_visibility_lock:
+                    thread = Thread(target=deliver, daemon=True)
+                    thread.start()
+                    early = revoked.wait(1)
+                thread.join(2)
+                self.assertFalse(thread.is_alive())
+                self.assertTrue(early, "event must latch before visibility lock is released")
+
     def write(self, key):
         self.writes.append(key)
         self.current = key

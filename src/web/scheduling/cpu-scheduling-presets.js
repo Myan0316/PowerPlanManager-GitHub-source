@@ -1,4 +1,4 @@
-/* Local saved preferences only. This module never dispatches a process write. */
+/* Local saved preferences and explicit native-confirmed rule session controls. */
 window.attachSchedulingPresets = function ({dialog, anchor, api, visible, selection, focusPriority, loadAffinityChoice}) {
   const el = (tag, text) => {
     const node = document.createElement(tag);
@@ -40,7 +40,7 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
   const panel = el("details");
   panel.id = "cpu-scheduling-presets";
   panel.append(el("summary", "CPU 调度预设（仅本机）"),
-    el("p", "预设可与这一个本机程序绑定，方便之后再次使用。绑定不自动启动或调整进程；应用规则仍需选中当前程序并本机确认。"));
+    el("p", "预设可与这一个本机程序绑定。绑定本身不会调整进程；可以手动载入，或在系统验证支持后单独启用本次自动调度。"));
   const status = el("p");
   status.id = "cpu-scheduling-preset-status";
   status.setAttribute("role", "status");
@@ -74,6 +74,57 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
   const refresh = button("查看已存预设", () => run(async (valid) => load(valid)));
   const add = button("为所选应用新建预设", () => openEditor(null));
   let revision, target, editing, editorRevision, editorInvalid = false, busy = false, generation = 0;
+  let policy;
+  const policySupported = () => ["cpu_scheduling_policy_status_locally", "enable_cpu_scheduling_policy_locally",
+    "stop_cpu_scheduling_policy_locally"].every(k => typeof api()?.[k] === "function");
+  const policyNote = el("p", "自动调度需要单独确认。最多监测 30 分钟，仅在可见专业模式内运行。");
+  policyNote.setAttribute("role", "status");
+  const inspectPolicy = button("查看自动调度状态", () => run(async valid => updatePolicy(await api().cpu_scheduling_policy_status_locally(), valid)));
+  const keepPolicy = button("停止并保留当前掩码", () => stopPolicy(false));
+  const restorePolicy = button("停止并恢复原进程掩码", () => stopPolicy(true));
+  const policyState = {
+    disabled: "未启用。", waiting: "已启用，等待唯一匹配的本机程序。",
+    applied: "已核对自动应用成功，可选择保留或恢复原掩码。",
+    ambiguous: "存在多个候选窗口或扫描不完整，未调整。",
+    already_matching: "已核对匹配程序当前掩码，无需调整。",
+    different_application: "同名程序的本机文件不匹配，未调整。",
+    source_changed: "预设已修改，停止后续应用；仍可确认恢复已调整的进程。",
+    restored: "已核对恢复并停止。", stopped_keep: "已停止，未恢复掩码。",
+    scope_lost: "本次自动规则已结束，未自动恢复掩码。",
+    changed_or_unavailable: "程序、拓扑、配置或当前状态有变化，已停止，未强制写入。",
+    unavailable: "当前不能启用或继续自动调度。",
+    cancelled: "已取消本次操作。", busy: "自动调度操作正在进行，请查看状态。",
+    write_unconfirmed: "写入结果未确认，已停止且不会重试。请先核对进程状态。",
+    write_cleanup_unconfirmed: "写入或清理未确认，已停止，不会重试。",
+    cleanup_unconfirmed: "句柄清理未确认，已停止，请退出后核对进程。"
+  };
+  function updatePolicy(result, valid) {
+    if (!valid()) return;
+    if (typeof result?.active === "boolean" && typeof result?.available === "boolean") policy = result;
+    policyNote.textContent = !policy?.available && !policy?.active && result?.status === "disabled"
+      ? "当前版本尚未开放自动调度（须通过 Windows 实机验证）。"
+      : policyState[result?.status] || "自动调度状态未确认，请查看状态。";
+    flags();
+  }
+  function enablePolicy(row) {
+    run(async (valid, context) => {
+      try {
+        updatePolicy(await api().enable_cpu_scheduling_policy_locally(context.view, context.index, row.id, revision), valid);
+      } catch {
+        policy = undefined;
+        if (valid()) policyNote.textContent = "启用结果未确认，请先查看自动调度状态，不要重复启用。";
+      }
+    }, true);
+  }
+  function stopPolicy(restore) {
+    run(async valid => {
+      try { updatePolicy(await api().stop_cpu_scheduling_policy_locally(restore), valid); }
+      catch {
+        policy = undefined;
+        if (valid()) policyNote.textContent = "停止结果未确认，请先查看自动调度状态，不要重复操作。";
+      }
+    });
+  }
 
   function invalidateEditor(message) {
     if (!target) return;
@@ -100,10 +151,15 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
     const available = supported() && visible() && panel.open;
     add.disabled = busy || !available || !selection() || typeof revision !== "string";
     refresh.disabled = busy || !available;
+    for (const control of [inspectPolicy, keepPolicy, restorePolicy, policyNote]) control.hidden = !policySupported();
+    inspectPolicy.disabled = busy || !available;
+    keepPolicy.disabled = busy || !available || policy?.active !== true;
+    restorePolicy.disabled = busy || !available || policy?.restore !== true;
     for (const row of rows.querySelectorAll("li")) {
       for (const control of row.querySelectorAll("button")) {
         control.disabled = busy || !available || typeof revision !== "string" ||
-          (control.dataset.needsTarget === "true" && !selection());
+          (control.dataset.needsTarget === "true" && !selection()) ||
+          (control.dataset.policy === "true" && (policy?.available !== true || policy?.active === true));
       }
     }
     for (const control of edit.querySelectorAll("input,select,button")) control.disabled = busy;
@@ -153,7 +209,9 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
       const bind = row.kind === "affinity" && typeof api()?.bind_cpu_scheduling_preset_application_locally === "function"
         ? button(bound ? "解除程序绑定" : "绑定所选程序", () => bindRow(row, !bound)) : null;
       if (bind) bind.dataset.needsTarget = bound ? "false" : "true";
-      for (const control of [review, change, bind, remove].filter(Boolean)) {
+      const activate = bound && policySupported() ? button("启用本次自动调度", () => enablePolicy(row)) : null;
+      if (activate) { activate.dataset.needsTarget = "true"; activate.dataset.policy = "true"; }
+      for (const control of [review, change, bind, activate, remove].filter(Boolean)) {
         control.setAttribute("aria-label", control.textContent + " " + row.name);
         item.append(control);
       }
@@ -173,6 +231,7 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
     revision = result.revision;
     render(result.items);
     status.textContent = result.items.length ? "已读取本机预设。" : "尚未保存 CPU 调度预设。";
+    if (policySupported()) updatePolicy(await api().cpu_scheduling_policy_status_locally(), valid);
     if (target && editorRevision !== revision) {
       invalidateEditor("已存预设与打开编辑时的版本不同。");
       status.textContent = supportNote.textContent;
@@ -307,7 +366,7 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
     }
   }, true, true));
   edit.append(save, button("取消编辑", () => { closeEditor(); flags(); }));
-  panel.append(refresh, add, rows, preview, edit, status);
+  panel.append(refresh, add, rows, preview, edit, status, policyNote, inspectPolicy, keepPolicy, restorePolicy);
   anchor.before(panel);
   panel.addEventListener("toggle", () => {
     if (!panel.open) invalidate();
@@ -317,6 +376,7 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
   dialog.addEventListener("close", () => {
     panel.open = false;
     revision = undefined;
+    policy = undefined;
     rows.replaceChildren();
     status.textContent = "";
     invalidate();

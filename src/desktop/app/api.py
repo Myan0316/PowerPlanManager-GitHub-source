@@ -109,7 +109,10 @@ class PlanApi:
         self._priority_inspector = PriorityInspector()
         self._priority_epoch = object()
         self._grant = None
-        self._switcher = AutoSwitcher(guard=self._background_guard, notify=self._notify)
+        from desktop.scheduling.bound_affinity_policy import BoundAffinityPolicy
+        self._bound_affinity_policy = BoundAffinityPolicy(self)
+        self._switcher = AutoSwitcher(guard=self._background_guard, notify=self._notify,
+                                      auxiliary=self._bound_affinity_policy)
         self._switcher.configure(self._settings["AutoSwitch"])
         self._tray = None
         self._closing = False
@@ -170,7 +173,7 @@ class PlanApi:
                 and elevation.helper_drain_confirmed()):
             self._switcher.resume()
             self._switcher.start()
-        elif not config["Enabled"]:
+        elif not config["Enabled"] and not self._scheduling_policy_active():
             self._switcher.stop()
 
     def _shutdown(self):
@@ -180,6 +183,8 @@ class PlanApi:
             self._closing = True
         multi_drained = self._local_rule_session is None or self._local_rule_session.shutdown() is True
         drained = self._switcher.stop()
+        policy = getattr(self, "_bound_affinity_policy", None)
+        scheduling_drained = drained is True and (policy is None or policy.close() is True)
         self._priority_inspector.close()
         if (migration := getattr(self, "_personal_preset_rebase", None)):
             migration.clear()
@@ -189,7 +194,7 @@ class PlanApi:
             self._close_monitor()
         # Any helper whose exit wasn't proved during a write keeps its exact
         # handle. Closing the widget must not grant an affirmative drain.
-        return multi_drained and drained is True and elevation.helper_drain_confirmed()
+        return multi_drained and scheduling_drained and elevation.helper_drain_confirmed()
 
     def _drop_monitor_comparison(self):
         self._monitor_comparison.leave(self._monitor_epoch)
@@ -202,6 +207,12 @@ class PlanApi:
             self._monitor = None
 
     def _display_changed(self, visible):
+        if not visible:
+            # Latch on arrival even if an automatic native check is holding
+            # the visibility lock. Its final dispatch rechecks the latch.
+            policy = getattr(self, "_bound_affinity_policy", None)
+            if policy is not None:
+                policy.revoke()
         with self._desktop_visibility_lock:
             if not visible:
                 self._priority_epoch = object()
@@ -366,11 +377,24 @@ class PlanApi:
         return epoch, lambda: self._priority_visible() and self._priority_epoch is epoch
 
     def _adopt_workspace(self, workspace):
-        if workspace != self._workspace:
+        if workspace != "pro" and workspace != self._workspace:
+            if (policy := getattr(self, "_bound_affinity_policy", None)):
+                policy.revoke()
+        with self._desktop_visibility_lock:
+            if workspace == self._workspace:
+                return
             self._priority_epoch = object()
             self._workspace = workspace
-            if workspace != "pro":
-                self._priority_inspector.close()
+        if workspace != "pro":
+            self._priority_inspector.close()
+
+    def _revoke_scheduling_policy(self):
+        # Native session events may be queued to the UI after a fast
+        # lock/unlock or disconnect/reconnect. Invalidate at the event itself.
+        # Never wait behind the worker's visibility/readback lock. revoke()
+        # advances the scope generation first, and retires only if not busy.
+        if (policy := getattr(self, "_bound_affinity_policy", None)):
+            policy.revoke()
 
     def prepare_priority_scan(self):
         return self._priority_inspector.prepare(allowed=self._priority_visible)
@@ -469,6 +493,19 @@ class PlanApi:
     def save_cpu_scheduling_preset_locally(self, view, index, revision, request):
         from desktop.scheduling.local_scheduling_presets import call
         return call(self, "save", view, index, revision, request)
+
+    def _scheduling_policy_active(self):
+        policy = getattr(self, "_bound_affinity_policy", None)
+        return policy is not None and policy.active
+
+    def cpu_scheduling_policy_status_locally(self):
+        return self._bound_affinity_policy.status()
+
+    def enable_cpu_scheduling_policy_locally(self, view, index, key, revision):
+        return self._bound_affinity_policy.enable(view, index, key, revision)
+
+    def stop_cpu_scheduling_policy_locally(self, restore):
+        return self._bound_affinity_policy.stop(restore)
 
     def bind_cpu_scheduling_preset_application_locally(self, view, index, key, revision, enabled):
         from desktop.scheduling.local_scheduling_presets import call
@@ -1553,10 +1590,12 @@ class PlanApi:
                 "activation_available": False, "keep_current_available": False}
 
     @contextmanager
-    def _owned_rule_guard(self):
+    def _owned_rule_guard(self, *, scheduling=False):
         acquired = self._lock.acquire(blocking=False)
         try:
             if (not acquired or not self._ready or self._closing or self._config_issue
+                    or (not scheduling and self._scheduling_policy_active())
+                    or (scheduling and self._local_rule_requires_stop())
                     or self._unknown_state is not False or self._pending_recovery is not None
                     or not elevation.helper_drain_confirmed()):
                 yield False
@@ -2088,7 +2127,7 @@ class PlanApi:
         # The attached WinForms close hook shows the exact retry reason.
         # Before attachment, fail closed as a fallback without pumping UI.
         if not getattr(self._tray, "attached", False):
-            if self._local_rule_requires_stop():
+            if self._local_rule_requires_stop() or self._scheduling_policy_active():
                 return False
             try:
                 self._require_helper_close_ready()
@@ -2104,6 +2143,8 @@ class PlanApi:
             self._require_helper_close_ready()
             if self._local_rule_requires_stop():
                 raise HelperCloseBlocked(LOCAL_RULE_STOP_MESSAGE)
+            if self._scheduling_policy_active():
+                raise HelperCloseBlocked("请先在 CPU 调度预设中停止自动调度规则，选择保留或恢复。")
             status = self._switcher.status()
             if self._unknown_state or (status["engaged"] and not status["overridden"]):
                 decision = choose(self._unknown_state) if choose else None

@@ -113,7 +113,7 @@ def _always_free():
 
 class AutoSwitcher:
     def __init__(self, *, list_processes=None, get_active=None, set_active=None,
-                 notify=None, clock=None, guard=None, read_supply=None):
+                 notify=None, clock=None, guard=None, read_supply=None, auxiliary=None):
         if list_processes is None:
             from core.scheduling import processes
             list_processes = processes.process_names
@@ -121,6 +121,7 @@ class AutoSwitcher:
         self._get_active = get_active or power_plans.get_active_plan_id
         self._set_active = set_active
         self._notify = notify
+        self._auxiliary = auxiliary
         self._read_supply = read_supply or system_power.read
         self._clock = clock or time.monotonic
         self._guard = guard or _always_free
@@ -646,6 +647,11 @@ class AutoSwitcher:
                     and self._thread is None)
 
     # ---------------------------------------------------------------- thread
+    def auxiliary_available(self):
+        with self._lock:
+            return (not self._handed_off and not
+                    (self._stop.is_set() and self._thread is not None and self._thread.is_alive()))
+
     def start(self):
         with self._lock:
             if self._handed_off or (self._thread is not None and self._thread.is_alive()):
@@ -657,8 +663,16 @@ class AutoSwitcher:
 
     def _run(self):
         while not self._stop.is_set():
+            if self._auxiliary is not None and self._auxiliary.active:
+                self._auxiliary.tick()
             self.tick()
             with self._lock:
+                if (self._auxiliary is not None and not self._auxiliary.active
+                        and not self._config["Enabled"] and not self._stop.is_set()):
+                    # Publish that this worker will do no more work before
+                    # a concurrently enabled feature calls start().
+                    self._thread = None
+                    return
                 interval = self._config["IntervalSeconds"]
             if self._stop.wait(interval):
                 break

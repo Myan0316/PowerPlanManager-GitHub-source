@@ -90,6 +90,16 @@ class _HeldAffinity(manual._HeldWriter):
         before, after = (self.applied, self.original) if phase == "restore" else (self.original, self.applied)
         return self.native.ask_affinity(self._path, phase, before[0], after[0])
 
+    def still_same(self):
+        # Final short identity/caller fence after the automatic policy's
+        # source and unique-candidate recheck, using the held write handle.
+        h = self._handle
+        return (h is not None and self.native.identity(h, self._row) == self._identity
+                and self.native.caller() == self._caller)
+
+    def exited(self):
+        return self._handle is not None and self.native.wait(self._handle, 0) == 0
+
     def set_value(self, snapshot):
         return self._handle is not None and self.native._set_mask(self._handle, snapshot[0]) == 1
 
@@ -145,7 +155,7 @@ def _open_one(native, held_read, row, identity, original, chosen, allowed, *, ex
 
 
 def _prepare_native_round(held_read, row, identity, original, chosen, allowed, *, expected_topology=None,
-                          expected_image=None, apply_guard=None):
+                          expected_image=None, apply_guard=None, **round_options):
     if (not _ENABLE_MANUAL_AFFINITY or manual._NATIVE_CLEANUP_UNCONFIRMED.is_set()
             or not manual._NATIVE_ROUND.acquire(blocking=False)):
         return None
@@ -159,7 +169,7 @@ def _prepare_native_round(held_read, row, identity, original, chosen, allowed, *
             return None
         port._release_slot = manual._NATIVE_ROUND.release
         return manual._ManualRound(port, allowed, original=port.original, applied=port.applied,
-                                   apply_guard=apply_guard)
+                                   apply_guard=apply_guard, **round_options)
     except BaseException:
         if port is not None and not port.close():
             raise OSError("manual affinity handle release unconfirmed")

@@ -19,6 +19,32 @@ from desktop.rules.autoswitch import AutoSwitcher, activate_unprivileged
 from desktop.rules import rule_runtime_ports as ports
 
 
+class SharedSchedulingWorkerTests(unittest.TestCase):
+    def test_auxiliary_runs_on_existing_worker_with_legacy_power_disabled(self):
+        from threading import Event, current_thread
+
+        ran = Event()
+        workers = []
+
+        class Auxiliary:
+            active = True
+            def tick(self):
+                workers.append(current_thread().name)
+                self.active = False
+                ran.set()
+
+        read = Mock()
+        write = Mock()
+        switcher = AutoSwitcher(list_processes=read, set_active=write, auxiliary=Auxiliary())
+        self.addCleanup(switcher.stop)
+        switcher.start()
+        self.assertTrue(ran.wait(2))
+        self.assertTrue(switcher.stop(timeout=2))
+        self.assertEqual(workers, ["AutoSwitcher"])
+        read.assert_not_called()
+        write.assert_not_called()
+
+
 class RuntimePortTests(unittest.TestCase):
     def setUp(self):
         self.addCleanup(self._cleanup)

@@ -38,10 +38,13 @@ class _ManualRound:
     """At most one manual apply and one separately confirmed manual restore."""
 
     def __init__(self, port, allowed, *, clock=monotonic, timer=Timer,
-                 original=Priority.NORMAL, applied=Priority.BELOW_NORMAL, apply_guard=None):
+                 original=Priority.NORMAL, applied=Priority.BELOW_NORMAL, apply_guard=None,
+                 apply_decision=None, restore_guard=None, lifetime=_ROUND_SECONDS, final_identity=False):
         self._port, self._allowed, self._clock = port, allowed, clock
         self._original, self._applied = original, applied
-        self._apply_guard = apply_guard or nullcontext
+        self._apply_guard, self._restore_guard = apply_guard or nullcontext, restore_guard or nullcontext
+        self._apply_decision, self._lifetime = apply_decision, lifetime
+        self._final_identity = final_identity
         self._lock = Lock()
         self._phase = "apply"
         self._busy = False
@@ -49,7 +52,7 @@ class _ManualRound:
         self._opened = clock()
         if not isfinite(self._opened):
             raise ValueError("invalid manual priority clock")
-        self._timer = timer(_ROUND_SECONDS, self.close)
+        self._timer = timer(lifetime, self.close)
         self._timer.daemon = True
         self._timer.start()
 
@@ -78,7 +81,7 @@ class _ManualRound:
         if self._allowed() is not True:
             return False
         now = self._clock()
-        return isfinite(now) and self._opened <= now < self._opened + _ROUND_SECONDS
+        return isfinite(now) and self._opened <= now < self._opened + self._lifetime
 
     def _ending(self, status, *, dispatched=False):
         if self._close():
@@ -103,7 +106,8 @@ class _ManualRound:
                     return self._ending("changed_or_unavailable")
             # A dismissal or mode change can close the handle while the
             # modal dialog is active. The prompt itself owns no handle.
-            decision = self._port.confirm(phase)
+            decision = (self._apply_decision() if phase == "apply" and self._apply_decision is not None
+                        else self._port.confirm(phase))
             with self._lock:
                 if self._phase != phase or not self._live():
                     return self._ending("unavailable")
@@ -114,10 +118,12 @@ class _ManualRound:
                 # Only a saved bound application uses the source guard.
                 # Restoration is still an undo of this held process round,
                 # even if the user has since edited or deleted the preset.
-                with (self._apply_guard() if phase == "apply" else nullcontext()) as source_current:
+                with (self._apply_guard() if phase == "apply" else self._restore_guard()) as source_current:
                     if self._port.observe() != expected:
                         return self._ending("changed_or_unavailable")
                     if source_current is not None and source_current() is not True:
+                        return self._ending("changed_or_unavailable")
+                    if self._final_identity and self._port.still_same() is not True:
                         return self._ending("changed_or_unavailable")
                     if not self._live():
                         return self._ending("unavailable")
@@ -140,6 +146,20 @@ class _ManualRound:
         finally:
             with self._lock:
                 self._busy = False
+
+    def watch_applied(self):
+        """Read/prove exit or retained applied state; never repeats a write."""
+        with self._lock:
+            if self._phase != "restore" or self._busy:
+                return "unavailable"
+            try:
+                if self._port.exited() is True:
+                    return self._ending("exited")
+                if not self._live() or self._port.observe() != self._applied:
+                    return self._ending("changed_or_unavailable")
+                return "applied"
+            except Exception:
+                return self._ending("changed_or_unavailable")
 
     def apply(self):
         return self._operate("apply")
