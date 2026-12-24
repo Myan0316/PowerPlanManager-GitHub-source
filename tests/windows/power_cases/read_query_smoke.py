@@ -112,6 +112,54 @@ def ranked_rule_preview_readback(active_id):
     print("Windows ranked draft preview: real process, expected priority, unchanged profile and plans PASS")
 
 
+def agent_app_rule_preview_readback(call, active_id):
+    # Use only the already verified GUID and a synthetic executable name.
+    # Even the hypothetical target and restore plan are the same active GUID.
+    raw = json.dumps({
+        "schema_version": 1, "initial_plan_id": active_id, "apps": ["ppm-hypothetical.exe"],
+        "rules": [{"apps": [0], "target_plan_id": active_id, "restore": "previous",
+                   "restore_plan_id": None, "cooldown_seconds": 3}],
+        "steps": [{"at_seconds": 0, "running": [0], "foreground": 0, "supply": "ac"},
+                  {"at_seconds": 1, "running": [], "foreground": None, "supply": "ac"},
+                  {"at_seconds": 4, "running": [], "foreground": None, "supply": "ac"}],
+    })
+    result = call("preview_app_rules", raw)["result"]
+    check(result["status"] == "preview_ready" and result["hypothetical"] is True
+          and result["read_only"] is True and result["executed"] is False
+          and result["initial_plan_id"] == active_id,
+          "Hypothetical application preview did not verify the caller's active-plan GUID")
+    steps = result["steps"]
+    check([(row["at_seconds"], row["winner"], row["reason"]) for row in steps] ==
+          [(0, 0, "first_winner"), (1, None, "all_apps_exited"), (4, None, "already_restored")]
+          and all(row["active_before"] == row["active_after"] == row["restore_target"] == active_id
+                  and row["restore_rule"] == 0 and row["restore_basis"] == "previous"
+                  and row["cooldown_seconds"] == 3 for row in steps),
+          "Hypothetical application preview did not match the caller's start, cooldown and restore")
+    print("Windows Agent rule preview: verified inventory, synthetic start/exit/restore PASS")
+    return raw
+
+
+def agent_cpu_policy_preview_readback(call, topology):
+    # The existing native topology assertion precedes this function. Preview
+    # currently supports single-group group 0 only; do not fabricate coordinates.
+    groups = topology["groups"]
+    if (len(groups) != 1 or groups[0]["group_id"] != 0
+            or not 1 <= topology["logical_processor_count"] <= 64):
+        print("Windows Agent CPU policy preview: SKIP unsupported processor group topology")
+        return None
+    coordinate = groups[0]["processor_numbers"][0]
+    raw = json.dumps({"schema_version": 1, "kind": "affinity",
+                      "topology": topology, "processors": [coordinate]})
+    result = call("preview_cpu_policy", raw)["result"]
+    check(result == {"status": "preview_only", "reason": None, "kind": "affinity",
+                     "group_id": 0, "processors": [coordinate], "priority": None,
+                     "local_confirmation": "required", "system_write": False,
+                     "saved": False, "target_checked": False},
+          "CPU policy preview did not verify the caller's processor against fresh topology")
+    print("Windows Agent CPU policy preview: verified group-0 coordinate, no process target PASS")
+    return raw
+
+
 def main():
     if os.name != "nt":
         raise RuntimeError("This smoke check needs Windows.")
@@ -129,6 +177,11 @@ def main():
         check(denied["status"] == "denied" and not folder.exists(), "Default opt-out did not hold")
         check(call("get_cpu_topology", status=3)["status"] == "denied" and not folder.exists(),
               "Topology opt-out did not hold")
+        # Denial precedes parsing and evidence collection, even with an invalid draft.
+        for tool in ("preview_app_rules", "preview_cpu_policy"):
+            check(call(tool, "{}", status=3) ==
+                  {"status": "denied", "reason": "external_read_not_enabled"} and not folder.exists(),
+                  "Hypothetical preview opt-out did not hold: " + tool)
         folder.mkdir()
         settings = folder / "settings.json"
         granted = '{"ExternalReadOnly": true}'
@@ -175,6 +228,8 @@ def main():
         check(preview["status"] == "preview_only" and proposed["preview"] == preview
               and proposed["draft"] == json.loads(raw) and not proposed["saved"] and not proposed["system_write"],
               "Preview/proposal did not use the same verified Windows data")
+        app_raw = agent_app_rule_preview_readback(call, first["active_plan_id"])
+        cpu_raw = agent_cpu_policy_preview_readback(call, topology)
         after = call("get_power_state")["result"]
         check(after["complete"] and first["active_plan_id"] == after["active_plan_id"],
               "Active plan differed after read-only queries")
@@ -182,10 +237,16 @@ def main():
               "Draft queries changed a base setting")
         check(settings.read_text(encoding="utf-8") == granted and list(folder.iterdir()) == [settings],
               "Query wrote or created settings files")
-        settings.write_text('{"ExternalReadOnly": false}', encoding="utf-8")
+        revoked = '{"ExternalReadOnly": false}'
+        settings.write_text(revoked, encoding="utf-8")
         check(call("get_sensor_snapshot", status=3)["status"] == "denied", "Revocation did not hold")
         check(call("get_cpu_topology", status=3)["status"] == "denied", "Topology revocation did not hold")
         check(call("preview_preset", raw, status=3)["status"] == "denied", "Draft permission revocation did not hold")
+        for tool, draft in (("preview_app_rules", app_raw), ("preview_cpu_policy", cpu_raw or "{}")):
+            check(call(tool, draft, status=3) == {"status": "denied", "reason": "external_read_not_enabled"},
+                  "Hypothetical preview revocation did not hold: " + tool)
+        check(settings.read_text(encoding="utf-8") == revoked and list(folder.iterdir()) == [settings],
+              "Revoked queries wrote or created settings files")
         print("Windows read-only CLI: opt-out, verified state, single-sample semantics, unchanged plan, revocation PASS")
 
 
