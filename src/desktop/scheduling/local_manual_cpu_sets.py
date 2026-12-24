@@ -223,7 +223,7 @@ def _open_one(native, held_read, row, identity, request, allowed, *, expected_to
 
 
 def _prepare_native_round(held_read, row, identity, request, allowed, *, expected_topology=None,
-                          expected_image=None, apply_guard=None):
+                          expected_image=None, apply_guard=None, apply_final_check=None):
     # Share the single exact native write slot and process-wide cleanup fence
     # with priority and hard affinity until this retained handle is released.
     if (not _ENABLE_MANUAL_CPU_SETS or manual._NATIVE_CLEANUP_UNCONFIRMED.is_set()
@@ -240,7 +240,7 @@ def _prepare_native_round(held_read, row, identity, request, allowed, *, expecte
         port._release_slot = manual._NATIVE_ROUND.release
         return manual._ManualRound(port, allowed, original=port.original, applied=port.applied,
                                    apply_guard=apply_guard, final_identity=apply_guard is not None,
-                                   final_observe=apply_guard is not None)
+                                   final_observe=apply_guard is not None, apply_final_check=apply_final_check)
     except BaseException:
         if port is not None and not port.close():
             raise OSError("manual CPU Set handle release unconfirmed")

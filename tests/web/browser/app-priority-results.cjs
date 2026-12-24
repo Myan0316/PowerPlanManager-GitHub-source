@@ -579,6 +579,66 @@ function fixture(affinityEnabled) {
     assert.deepEqual((await enabled.evaluate(() => priorityResultsAudit.calls)).slice(-2), [
       ["lower","view7",0,{id:"f".repeat(32),revision:"8".repeat(64)}], ["restore-priority","view7",0]
     ]);
+
+    // Combination UI: release-disabled preflight cannot dispatch either
+    // domain; partial and complete native receipts remain distinguishable.
+    await enabled.keyboard.press("Escape");
+    await local.waitFor({state:"hidden"});
+    await enabled.evaluate(() => {
+      const api=window.pywebview.api,audit=priorityResultsAudit;
+      let items=[], revision="empty";
+      const chosen={id:"f".repeat(32),app:"same.exe",name:"后台优先级",kind:"priority",processors:[],application_bound:true};
+      const plans=[{id:"00000000-0000-4000-8000-000000000001",name:"日常",active:true},
+                   {id:"00000000-0000-4000-8000-000000000002",name:"游戏",active:false}];
+      audit.comboCalls=[];audit.comboAllowed=false;audit.comboPartial=true;
+      api.list_performance_combinations_locally=async()=>({status:"ready",revision,items,plans,presets:[chosen],cpu_revision:"8".repeat(64)});
+      api.save_performance_combination_locally=async (...args)=>{
+        audit.comboCalls.push(["save",...args]);
+        items=[{id:"9".repeat(32),name:args[1],plan_id:args[2],preset_id:args[3]}];
+        return {status:"saved",revision:revision="9".repeat(64)};
+      };
+      api.remove_performance_combination_locally=async()=>({status:"cancelled"});
+      api.preview_performance_combination_locally=async (...args)=>{
+        audit.comboCalls.push(["preview",...args]);
+        return {status:audit.comboAllowed?"reviewed":"blocked",available:audit.comboAllowed,
+          review_id:audit.comboAllowed?"review-token":null,power_from:"日常",power_to:"游戏",preset:chosen};
+      };
+      api.apply_performance_combination_locally=async token=>{
+        audit.comboCalls.push(["apply",token]);
+        return audit.comboReceipt=audit.comboPartial?{status:"partial",power:"verified",cpu:"cancelled"}:
+          {status:"completed",power:"already_active",cpu:"applied",kind:"priority",view:"view8",index:0,original:[],selected:[]};
+      };
+      api.latest_performance_combination_locally=async()=>audit.comboReceipt;
+    });
+    await enabled.getByRole("button",{name:"读取应用进程信息"}).click();
+    await local.locator("#priority-app").selectOption("0");
+    const combo=local.locator("#performance-combinations");
+    await combo.getByText("组合性能预设",{exact:true}).click();
+    await combo.getByRole("button",{name:"读取组合与现有计划"}).click();
+    await combo.getByLabel("组合名称").fill("游戏组合");
+    await combo.getByLabel("电源计划").selectOption("00000000-0000-4000-8000-000000000002");
+    await combo.getByLabel("CPU 调度预设").selectOption("f".repeat(32));
+    await combo.getByRole("button",{name:"保存组合",exact:true}).click();
+    await combo.getByRole("button",{name:"核对组合 游戏组合"}).click();
+    await combo.getByText(/整个组合未开放/).waitFor();
+    const combinedApply=combo.getByRole("button",{name:"依序应用组合（两次本机确认）"});
+    assert.equal(await combinedApply.isDisabled(),true);
+    await enabled.evaluate(()=>{priorityResultsAudit.comboAllowed=true;});
+    await combo.getByRole("button",{name:"核对组合 游戏组合"}).click();
+    await combinedApply.click();
+    await combo.getByText(/电源：已读回确认切换。CPU：已取消。/).waitFor();
+    assert.equal(await enabled.evaluate(()=>priorityResultsAudit.calls.length),13);
+    await enabled.evaluate(()=>{priorityResultsAudit.comboPartial=false;});
+    await combo.getByRole("button",{name:"核对组合 游戏组合"}).click();
+    await combinedApply.click();
+    await combo.getByText(/两步各自已确认/).waitFor();
+    await local.getByRole("button",{name:"恢复为正常",exact:true}).click();
+    await finish(13,{status:"restored"});
+    await local.getByText("已核对为正常。",{exact:true}).waitFor();
+    assert.deepEqual(await enabled.evaluate(()=>priorityResultsAudit.calls.at(-1)),["restore-priority","view8",0]);
+    assert.deepEqual(await enabled.evaluate(()=>priorityResultsAudit.comboCalls.filter(a=>a[0]==="apply")),[
+      ["apply","review-token"],["apply","review-token"]
+    ]);
     assert.deepEqual(errors, []);
     await enabled.close();
     console.log("Independent process reads and separately gated hard-affinity UI passed");

@@ -208,6 +208,8 @@ class PlanApi:
 
     def _display_changed(self, visible):
         if not visible:
+            if (combination := getattr(self, "_performance_combination", None)):
+                combination.revoke()
             # Latch on arrival even if an automatic native check is holding
             # the visibility lock. Its final dispatch rechecks the latch.
             policy = getattr(self, "_bound_affinity_policy", None)
@@ -378,6 +380,8 @@ class PlanApi:
 
     def _adopt_workspace(self, workspace):
         if workspace != "pro" and workspace != self._workspace:
+            if (combination := getattr(self, "_performance_combination", None)):
+                combination.revoke()
             if (policy := getattr(self, "_bound_affinity_policy", None)):
                 policy.revoke()
         with self._desktop_visibility_lock:
@@ -389,6 +393,8 @@ class PlanApi:
             self._priority_inspector.close()
 
     def _revoke_scheduling_policy(self):
+        if (combination := getattr(self, "_performance_combination", None)):
+            combination.revoke()
         # Native session events may be queued to the UI after a fast
         # lock/unlock or disconnect/reconnect. Invalidate at the event itself.
         # Never wait behind the worker's visibility/readback lock. revoke()
@@ -554,6 +560,38 @@ class PlanApi:
     def remove_cpu_scheduling_preset_locally(self, key, revision):
         from desktop.scheduling.local_scheduling_presets import call
         return call(self, "remove", key, revision)
+
+    def _combination_session(self):
+        from desktop.scheduling.performance_combination import PerformanceCombinations
+        with self._desktop_visibility_lock:
+            session = getattr(self, "_performance_combination", None)
+            if session is None:
+                session = self._performance_combination = PerformanceCombinations(self)
+            return session
+
+    def list_performance_combinations_locally(self):
+        from desktop.scheduling.performance_combination import call
+        return call(self, "list")
+
+    def save_performance_combination_locally(self, revision, name, plan, preset, cpu_revision):
+        from desktop.scheduling.performance_combination import call
+        return call(self, "save", revision, name, plan, preset, cpu_revision)
+
+    def remove_performance_combination_locally(self, revision, key):
+        from desktop.scheduling.performance_combination import call
+        return call(self, "remove", revision, key)
+
+    def preview_performance_combination_locally(self, view, index, key, revision):
+        from desktop.scheduling.performance_combination import call
+        return call(self, "preview", view, index, key, revision)
+
+    def apply_performance_combination_locally(self, token):
+        from desktop.scheduling.performance_combination import call
+        return call(self, "apply", token)
+
+    def latest_performance_combination_locally(self):
+        from desktop.scheduling.performance_combination import call
+        return call(self, "latest")
 
     def review_plan_locally(self, plan_id):
         from core.assistant.read_queries import ReadOnlyQueries

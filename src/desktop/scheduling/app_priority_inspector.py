@@ -232,23 +232,52 @@ class PriorityInspector:
                 self._drop_manual()
             return {"status": "restart_required" if self._manual_uncertain else "closed"}
 
+    def _combination_ready(self, view, index, kind, *, scope, allowed):
+        from desktop.scheduling import local_manual_priority as manual
+
+        with self._lock:
+            if not (self._manual_state(kind) == "local_confirmation" and allowed() is True
+                    and not self._cleanup_unknown and self._manual is None and self._manual_busy is None
+                    and self._view is not None and self._view[0] == view and self._view[2] is scope
+                    and self._clock() < self._view[1] and type(index) is int and 0 <= index < len(self._rows)
+                    and self._rows[index][3] is not None and self._rows[index][3] not in self._manual_used):
+                return False
+            _, handle, row, identity = self._rows[index]
+            try:
+                # Mere query access does not establish ordinary write-target
+                # eligibility. Borrow the existing read handle before the
+                # power step, without opening a CPU write handle or slot.
+                native = manual._Native()
+                caller = native.caller()
+                if (caller is None or native.identity(handle, row) != identity
+                        or not (path := native.eligible(handle, caller, identity[0]))):
+                    return False
+                return (native.caller() == caller and native.eligible(handle, caller, identity[0]) == path
+                        and native.identity(handle, row) == identity and allowed() is True
+                        and self._clock() < self._view[1]
+                        and self._manual_state(kind) == "local_confirmation")
+            except Exception:
+                return False
+
     def change_manual(self, view, index, *, restore, expected_image=None, apply_guard=None,
-                      scope=None, allowed=lambda: True):
+                      apply_final_check=None, scope=None, allowed=lambda: True):
         """One local selected-window action. The renderer supplies no PID or value."""
         from desktop.scheduling import local_manual_priority as manual
 
-        request = None if restore or apply_guard is None else (expected_image, apply_guard)
+        request = None if restore or apply_guard is None else (expected_image, apply_guard, apply_final_check)
 
         def prepare(handle, row, identity, gate):
             if request is None:
                 return manual._prepare_native_round(handle, row, identity, gate)
-            return manual._prepare_native_round(handle, row, identity, gate,
-                                                expected_image=expected_image, apply_guard=apply_guard)
+            options = {"expected_image": expected_image, "apply_guard": apply_guard}
+            if apply_final_check is not None:
+                options["apply_final_check"] = apply_final_check
+            return manual._prepare_native_round(handle, row, identity, gate, **options)
 
         return self._change_manual(view, index, restore, scope, allowed, "priority", request, prepare)
 
     def change_affinity(self, view, index, *, restore, original=None, selected=None, expected_topology=None,
-                        expected_image=None, apply_guard=None, scope=None, allowed=lambda: True):
+                        expected_image=None, apply_guard=None, apply_final_check=None, scope=None, allowed=lambda: True):
         """Consume coordinates, not a PID, raw handle, or caller-issued mask."""
         from desktop.scheduling import local_manual_affinity as affinity
 
@@ -260,7 +289,7 @@ class PriorityInspector:
                 return dict(_UNKNOWN)
             if before == after or after & ~before:
                 return dict(_UNKNOWN)
-            request = before, after, expected_topology, expected_image, apply_guard
+            request = before, after, expected_topology, expected_image, apply_guard, apply_final_check
 
         def prepare(handle, row, identity, gate):
             reviewed = {}
@@ -270,6 +299,8 @@ class PriorityInspector:
                 reviewed["expected_image"] = expected_image
             if apply_guard is not None:
                 reviewed["apply_guard"] = apply_guard
+            if apply_final_check is not None:
+                reviewed.update(apply_final_check=apply_final_check, final_observe=True, final_identity=True)
             return affinity._prepare_native_round(handle, row, identity, *request[:2], gate, **reviewed)
 
         return self._change_manual(view, index, restore, scope, allowed, "affinity", request, prepare)
@@ -292,13 +323,13 @@ class PriorityInspector:
         return self._observe(view, index, read, scope=scope, allowed=allowed)
 
     def change_cpu_sets(self, view, index, *, restore, signature=None, selected=None,
-                        expected_topology=None, expected_image=None, apply_guard=None,
+                        expected_topology=None, expected_image=None, apply_guard=None, apply_final_check=None,
                         scope=None, allowed=lambda: True):
         from desktop.scheduling import local_manual_cpu_sets as sets
 
         try:
             parsed = None if restore else sets._request(signature, selected)
-            request = None if restore else (*parsed, expected_topology, expected_image, apply_guard)
+            request = None if restore else (*parsed, expected_topology, expected_image, apply_guard, apply_final_check)
         except ValueError:
             return dict(_UNKNOWN)
 
@@ -310,6 +341,8 @@ class PriorityInspector:
                 reviewed["expected_image"] = expected_image
             if apply_guard is not None:
                 reviewed["apply_guard"] = apply_guard
+            if apply_final_check is not None:
+                reviewed["apply_final_check"] = apply_final_check
             return sets._prepare_native_round(handle, row, identity, parsed, gate, **reviewed)
 
         return self._change_manual(view, index, restore, scope, allowed, "cpu_sets", request, prepare)

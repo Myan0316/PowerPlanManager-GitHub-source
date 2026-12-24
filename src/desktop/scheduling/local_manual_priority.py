@@ -40,12 +40,13 @@ class _ManualRound:
     def __init__(self, port, allowed, *, clock=monotonic, timer=Timer,
                  original=Priority.NORMAL, applied=Priority.BELOW_NORMAL, apply_guard=None,
                  apply_decision=None, restore_guard=None, lifetime=_ROUND_SECONDS, final_identity=False,
-                 final_observe=False):
+                 final_observe=False, apply_final_check=None):
         self._port, self._allowed, self._clock = port, allowed, clock
         self._original, self._applied = original, applied
         self._apply_guard, self._restore_guard = apply_guard or nullcontext, restore_guard or nullcontext
         self._apply_decision, self._lifetime = apply_decision, lifetime
         self._final_identity, self._final_observe = final_identity, final_observe
+        self._apply_final_check = apply_final_check
         self._lock = Lock()
         self._phase = "apply"
         self._busy = False
@@ -131,7 +132,8 @@ class _ManualRound:
                         return self._ending("changed_or_unavailable")
                     if self._final_identity and self._port.still_same() is not True:
                         return self._ending("changed_or_unavailable")
-                    if not self._live():
+                    if ((phase == "apply" and self._apply_final_check is not None
+                         and self._apply_final_check() is not True) or not self._live()):
                         return self._ending("unavailable")
                     # No external atomic compare-and-set guarantee. One call only.
                     wrote_maybe = True
@@ -353,7 +355,7 @@ def _open_one(native, held_read, row, identity, allowed, *, expected_image=None,
             raise OSError("manual priority image release unconfirmed")
 
 
-def _prepare_native_round(held_read, row, identity, allowed, *, expected_image=None, apply_guard=None):
+def _prepare_native_round(held_read, row, identity, allowed, *, expected_image=None, apply_guard=None, apply_final_check=None):
     """Trusted local desktop selection; no untrusted raw handles or priority values."""
     if (not _ENABLE_MANUAL_PRIORITY or _NATIVE_CLEANUP_UNCONFIRMED.is_set()
             or not _NATIVE_ROUND.acquire(blocking=False)):
@@ -370,7 +372,7 @@ def _prepare_native_round(held_read, row, identity, allowed, *, expected_image=N
         # Timer callbacks may release this primitive Lock from another thread.
         port._release_slot = _NATIVE_ROUND.release
         return _ManualRound(port, allowed, apply_guard=apply_guard, final_identity=apply_guard is not None,
-                            final_observe=apply_guard is not None)
+                            final_observe=apply_guard is not None, apply_final_check=apply_final_check)
     except BaseException:
         if port is not None and not port.close():
             raise OSError("manual priority handle release unconfirmed")

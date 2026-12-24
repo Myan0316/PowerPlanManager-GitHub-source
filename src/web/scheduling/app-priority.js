@@ -566,8 +566,53 @@
       return true;
     },
   });
-  list.addEventListener("change", () => { priorityPreset = undefined; schedulingPresets?.invalidate(); });
-  reload.addEventListener("click", () => { schedulingPresets?.invalidate(true); refresh(); });
+  // The composition owner invokes the same native inspector round as a
+  // manual preset. Adopt only its verified receipt, so the existing restore
+  // controls and selection/close lifecycle remain authoritative.
+  async function runCombination(context, operation) {
+    if (!local() || blocked || manualBlocked || manualPending || readPending || adjustment ||
+        context.view !== currentView || context.index !== Number(list.value) || context.generation !== generation)
+      return {status:"not_executed",power:"not_executed",cpu:"not_executed"};
+    const current = () => local() && context.view === currentView && context.index === Number(list.value) &&
+      context.generation === generation;
+    manualPending++;
+    list.disabled = reload.disabled = read.disabled = readSets.disabled = readAffinity.disabled = true;
+    updateManual();
+    try {
+      const reply = await operation();
+      if (manualHazards.has(reply?.cpu) || reply?.status === "unconfirmed" && !reply?.cpu) fenceManual();
+      if (current() && reply?.cpu === "applied" && reply.view === currentView && reply.index === Number(list.value)) {
+        const kind=reply.kind, hard=kind==="affinity", soft=kind==="cpu_sets";
+        if ((!hard&&!soft&&kind!=="priority") || !Array.isArray(reply.original) || !Array.isArray(reply.selected)) {
+          fenceManual();
+          return {status:"unconfirmed",power:reply.power,cpu:"write_unconfirmed"};
+        }
+        adjustment={view:currentView,index:reply.index,kind,applied:true,ended:false,
+                    original:reply.original,selected:reply.selected};
+        const value=soft?setsResult:hard?affinityResult:priorityResult;
+        const feedback=soft?setsEditor.status:hard?affinityStatus:manualStatus;
+        feedback.textContent="组合中的 CPU 设置已确认；可在本窗口单独确认恢复。";
+        beginResult(value);
+        value.textContent=hard||soft?"组 0 · 逻辑处理器 "+reply.selected.join("、"):"低于正常";
+      }
+      return reply;
+    } catch {
+      fenceManual();
+      return {status:"unconfirmed"};
+    } finally {
+      manualPending--;
+      if(current()&&!blocked){list.disabled=list.options.length<2;reload.disabled=false;updateReadButtons();}
+      updateManual();
+    }
+  }
+  const combinations = window.attachPerformanceCombinations?.({
+    dialog:panel, anchor:panel.querySelector("form[method=dialog]"), api:bridge, visible:local,
+    selection:()=>!blocked&&!manualPending&&!readPending&&!adjustment&&currentView&&list.value!==""&&
+      !list.selectedOptions[0]?.disabled?{view:currentView,index:Number(list.value),generation}:null,
+    runCombination,
+  });
+  list.addEventListener("change", () => { priorityPreset = undefined; schedulingPresets?.invalidate(); combinations?.invalidate(); });
+  reload.addEventListener("click", () => { schedulingPresets?.invalidate(true); combinations?.invalidate(); refresh(); });
   function open(fromMenu) {
     if (!locallyVisible() || panel.open) return;
     if (fromMenu ? !menu.open : document.querySelector("dialog[open]")) return;
@@ -576,6 +621,7 @@
     closeHandled = false;
     panel.showModal();
     schedulingPresets?.refreshCapability();
+    combinations?.refreshCapability();
     el("app-priority-title").focus();
     refresh();
   }
