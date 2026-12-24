@@ -61,7 +61,9 @@ class RuleBookTests(unittest.TestCase):
         backup = parse_backup(prepare_backup(stored, "complete").payload)
         self.assertEqual(backup.book, stored)
         review = preview_migration(backup, replace(stored, rules=()), {support.PLAN_A, support.PLAN_B})
-        self.assertEqual(review["rows"][0]["issues"], ["editor_cannot_preserve_conditions"])
+        self.assertEqual(review["rows"][0]["condition"], condition)
+        self.assertEqual(review["rows"][0]["issues"], [])
+        self.assertEqual(review["can_review_count"], 1)
         for invalid in (None, {"app_match": "foreground"}, {**condition, "script": "invalid"},
                         {"app_match": "foreground", "power": "unknown"}):
             value["rules"][0]["condition"] = invalid

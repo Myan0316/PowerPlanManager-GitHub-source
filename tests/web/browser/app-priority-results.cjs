@@ -208,7 +208,18 @@ function fixture(affinityEnabled) {
     await page.evaluate(() => {
       const api = window.pywebview.api, audit = priorityResultsAudit;
       audit.presetActions = [];
-      let preset, revision = "empty";
+      let preset, imported, revision = "empty";
+      audit.presetTransfers = [];
+      api.export_cpu_scheduling_preset_file_locally = async (...args) => {
+        audit.presetTransfers.push(["export", ...args]);
+        return {status:"exported"};
+      };
+      api.import_cpu_scheduling_preset_file_locally = async (...args) => {
+        audit.presetTransfers.push(["import", ...args]);
+        imported = {id:"b".repeat(32), app:"other.exe", name:"迁入预设", kind:"cpu_sets", processors:[0]};
+        revision = "4".repeat(64);
+        return {status:"imported", revision};
+      };
       audit.externalPresetUpdate = (name, next) => { preset = {...preset, name}; revision = next; };
       const snapshot = "2".repeat(64);
       api.cpu_scheduling_preset_target_locally = async (view, index) => {
@@ -216,7 +227,7 @@ function fixture(affinityEnabled) {
         return {status:"available", app:"same.exe", allowed:[0, 63], priority:"normal", snapshot};
       };
       api.list_cpu_scheduling_presets_locally = async () =>
-        ({status:"ready", revision, items:preset ? [preset] : []});
+        ({status:"ready", revision, items:[preset, imported].filter(Boolean)});
       api.save_cpu_scheduling_preset_locally = async (view, index, seen, value) => {
         audit.presetActions.push(["save", view, index, seen, value]);
         if (seen !== revision) return {status:"changed"};
@@ -246,12 +257,23 @@ function fixture(affinityEnabled) {
         {id:null,name:"后台编译",kind:"affinity",processors:[63],snapshot:"2".repeat(64)}],
       ["review","view6",1,"a".repeat(32),"1".repeat(64)],
     ]);
+    await library.getByRole("button", {name:"导出预设文件 后台编译"}).click();
+    await library.getByText("已导出一个预设文件，未修改本机预设。", {exact:true}).waitFor();
+    await library.getByRole("button", {name:"导入 CPU 调度预设文件"}).click();
+    await library.getByText("已新增未绑定的 CPU 调度预设，没有调整进程。", {exact:true}).waitFor();
+    await library.getByText("迁入预设 · other.exe · 默认 CPU Set 0", {exact:true}).waitFor();
+    assert.equal(await library.getByRole("button", {name:"启用本次自动调度 迁入预设"}).count(), 0);
+    assert.deepEqual(await page.evaluate(() => priorityResultsAudit.presetTransfers), [
+      ["export","a".repeat(32),"1".repeat(64)], ["import","1".repeat(64)],
+    ]);
+    assert.equal(await page.evaluate(() => priorityResultsAudit.presetActions.length), 3);
     // An explicit list refresh must not upgrade a stale editor's write
     // revision, even when the same preset ID and process are still present.
     const nameField = library.getByLabel("预设名称");
     const savePreset = library.getByRole("button", {name:"保存 CPU 调度预设"});
     await library.getByRole("button", {name:"编辑预设 后台编译"}).click();
     await nameField.fill("本机未保存的修改");
+    assert.equal(await library.getByRole("button", {name:"导入 CPU 调度预设文件"}).isDisabled(), true);
     await page.evaluate(() => priorityResultsAudit.externalPresetUpdate("另一个窗口的修改", "2".repeat(64)));
     await library.getByRole("button", {name:"查看已存预设"}).click();
     await library.locator("#cpu-scheduling-preset-status").getByText(/本次输入已保留，不能保存/).waitFor();

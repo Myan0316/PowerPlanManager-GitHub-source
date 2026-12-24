@@ -2855,6 +2855,44 @@ function geometry(scale) {
         Array.from({length:3},()=>["mock-selected-batch",[1,5]]));
       assert.deepEqual(await backupPage.evaluate(()=>fixture.settings.AutoSwitch),oldState);
       assert.deepEqual(await backupPage.evaluate(()=>fixture.writes),[]);
+      await backupPage.evaluate(() => {
+        const api=pywebview.api;
+        fixture.conditionBackupSaves=[];
+        const original="00000000-0000-4000-8000-000000000901";
+        const row={order:1,state:"can_review_as_new",enabled:false,path_count:0,issues:[],
+          target_state:"verified",target_id:fixture.plans[0].id,restore_state:"previous",
+          condition:{app_match:"foreground",power:"battery"},conditional_save_available:true,
+          local_label:{name:"条件草稿",filenames:["game.exe"]}};
+        api.preview_rule_draft_backup_import=async ()=>({status:"preview_ready",read_only:true,persisted:false,
+          scope:"complete",can_review_count:1,needs_review_count:2,load_review_id:"mock-condition",
+          inventory_verified:true,local_drafts_verified:true,
+          local_mapping_plans:fixture.plans.map(({id,name})=>({id,name})),
+          rows:[row,{...row,order:2,path_count:1,state:"needs_review",issues:["paths_unverified"],conditional_save_available:false},
+            {...row,order:3,state:"needs_review",target_state:"missing",target_id:original,issues:["target_missing"],
+              condition:{app_match:"running",power:"ac"},conditional_save_available:false,conditional_mapping_available:true}]});
+        api.save_conditional_rule_draft_backup=async (...args)=>{
+          fixture.conditionBackupSaves.push(args);
+          return {status:"saved",persisted:true,activation_available:false,count:1};
+        };
+      });
+      await pick.click();
+      await migration.getByText("触发条件：应用在前台 · 仅电池",{exact:true}).first().waitFor();
+      assert.equal(await migration.getByRole("button",{name:"另存第 2 条带条件的停用草稿",exact:true}).count(),0);
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.conditionBackupSaves),[]);
+      await migration.getByRole("button",{name:"另存第 1 条带条件的停用草稿",exact:true}).click();
+      await settings.locator("#settings-note").getByText(/已原样另存一条带条件的停用草稿/).waitFor();
+      await pick.click();
+      await migration.getByText("触发条件：应用在运行 · 仅插电",{exact:true}).waitFor();
+      const conditionMap=migration.getByRole("button",{name:"按映射另存第 3 条带条件的停用草稿",exact:true});
+      assert.equal(await conditionMap.isDisabled(),true);
+      await migration.getByLabel("选择替代目标计划").selectOption(localTarget);
+      await conditionMap.click();
+      await settings.locator("#settings-note").getByText(/已按所选映射另存一条停用草稿；触发条件未变/).waitFor();
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.conditionBackupSaves),
+        [["mock-condition",1,null],["mock-condition",3,{target:localTarget}]]);
+      assert.equal(await draftName.inputValue(),"保留尚未另存的规则名称");
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.settings.AutoSwitch),oldState);
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.writes),[]);
       await backupPage.close();
       report.checks.push("independent rule backup, explicit local mapping, stopped copy and explicitly selected batch without touching live rules");
     }

@@ -346,7 +346,8 @@ class DraftBackupSession:
                 raise MigrationAppendError("review_expired")
             yield
 
-    def save_import_batch(self, token, orders, *, native_confirm, read_inventory, inventory_allowed):
+    def save_import_batch(self, token, orders, *, native_confirm, read_inventory, inventory_allowed,
+                          conditional=False, choices=None):
         from desktop.rules.rule_draft_backup_import import append_backup_batch, blocked
 
         if not self._lock.acquire(blocking=False):
@@ -364,7 +365,7 @@ class DraftBackupSession:
                 return append_backup_batch(
                     offer, orders, visible_epoch=self._visibility, draft_source=self._source,
                     read_inventory=read_inventory, inventory_allowed=inventory_allowed, native_confirm=native_confirm,
-                    fresh_time=fresh_time,
+                    fresh_time=fresh_time, conditional=conditional, choices=choices,
                     publish_guard=lambda: self._import_publication(offer, fresh_time, inventory_allowed))
         finally:
             self._lock.release()

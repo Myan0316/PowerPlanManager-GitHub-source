@@ -22,6 +22,14 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
     invalid_store: "无法核对本机预设文件，未修改其中内容。",
     invalid_cpus: "请至少选择一个可用逻辑处理器。",
     cancelled: "已取消，未删除预设。",
+    incompatible_topology: "文件或预设的逻辑拓扑与本机不完全一致，未执行迁移。",
+    invalid_file: "这不是有效的单条 CPU 调度预设文件。",
+    invalid_selection: "所选文件或位置不受支持，未执行迁移。",
+    file_too_large: "预设文件过大，未读取。",
+    exists: "该名称已有文件，请选择新文件名，不会覆盖。",
+    outcome_unknown: "文件结果未确认，请检查所选位置，不要直接重试。",
+    cleanup_unknown: "文件关闭或清理未确认，请先核对，不要直接重试。",
+    policy_active: "请先停止本次 CPU 自动调度，再导入预设。",
   };
   function verifiedNumbers(values) {
     return Array.isArray(values) && values.length > 0 && values.length <= 64 &&
@@ -73,6 +81,10 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
   edit.append(title, label, name, kindLabel, kind, processors, supportNote);
   const refresh = button("查看已存预设", () => run(async (valid) => load(valid)));
   const add = button("为所选应用新建预设", () => openEditor(null));
+  const transferSupported = () => ["export_cpu_scheduling_preset_file_locally", "import_cpu_scheduling_preset_file_locally"]
+    .every(key => typeof api()?.[key] === "function");
+  const transferNote = el("p", "文件含预设名称、应用文件名和逻辑拓扑，不含程序路径或绑定。导入只新增未绑定预设，不调整进程。");
+  const importFile = button("导入 CPU 调度预设文件", () => transferRow(null));
   let revision, target, targetMode, previousKind, editing, editorRevision, editorInvalid = false, busy = false, generation = 0;
   let policy;
   const policySupported = () => ["cpu_scheduling_policy_status_locally", "enable_cpu_scheduling_policy_locally",
@@ -243,6 +255,8 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
     const available = supported() && visible() && panel.open;
     add.disabled = busy || !available || !selection() || typeof revision !== "string";
     refresh.disabled = busy || !available;
+    importFile.hidden = transferNote.hidden = !transferSupported();
+    importFile.disabled = busy || !available || !!target || typeof revision !== "string";
     for (const control of [inspectPolicy, keepPolicy, restorePolicy, policyNote]) control.hidden = !policySupported();
     inspectPolicy.disabled = busy || !available;
     keepPolicy.disabled = busy || !available || policy?.active !== true;
@@ -316,7 +330,8 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
       if (activate) { activate.dataset.needsTarget = "true"; activate.dataset.policy = "true"; }
       const groupAdd = bound && row.kind === "affinity" && groupSupported() ? button("加入本次多程序调度", () => queueGroup(row)) : null;
       if (groupAdd) { groupAdd.dataset.needsTarget = "true"; groupAdd.dataset.group = "true"; }
-      for (const control of [review, change, bind, activate, groupAdd, remove].filter(Boolean)) {
+      const exportFile = transferSupported() ? button("导出预设文件", () => transferRow(row)) : null;
+      for (const control of [review, change, bind, activate, groupAdd, exportFile, remove].filter(Boolean)) {
         control.setAttribute("aria-label", control.textContent + " " + row.name);
         item.append(control);
       }
@@ -463,6 +478,34 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
       }
     }, enabled, true);
   }
+  function transferRow(row) {
+    const importing = row === null;
+    run(async valid => {
+      if (!transferSupported() || typeof revision !== "string" || importing && target) return;
+      const reply = importing ? await api().import_cpu_scheduling_preset_file_locally(revision) :
+        await api().export_cpu_scheduling_preset_file_locally(row.id, revision);
+      if (!valid()) {
+        if (importing && (reply?.status === "imported" || reply?.status === "unconfirmed")) unknownWrite();
+        return;
+      }
+      if (reply?.status === "imported" && importing) {
+        await load(valid);
+        if (valid() && typeof revision === "string") status.textContent = "已新增未绑定的 CPU 调度预设，没有调整进程。";
+      } else if (reply?.status === "exported" && !importing) {
+        status.textContent = "已导出一个预设文件，未修改本机预设。";
+      } else if (reply?.status === "cancelled") {
+        status.textContent = "已取消，没有迁移预设。";
+      } else {
+        if (reply?.status === "changed") {
+          revision = undefined;
+          invalidateEditor("已存预设或所选文件与核对时不同。");
+        } else if (importing && (reply?.status === "unconfirmed" || !Object.hasOwn(labels, reply?.status))) {
+          unknownWrite();
+        }
+        report(reply, "迁移结果未确认，请先核对，不要直接重试。");
+      }
+    }, false, importing);
+  }
   function removeRow(row) {
     run(async (valid) => {
       const reply = await api().remove_cpu_scheduling_preset_locally(row.id, revision);
@@ -518,7 +561,8 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
     }
   }, true, true));
   edit.append(save, button("取消编辑", () => { closeEditor(); flags(); }));
-  panel.append(refresh, add, rows, preview, edit, status, policyNote, inspectPolicy, keepPolicy, restorePolicy, groupPanel);
+  panel.append(refresh, add, importFile, transferNote, rows, preview, edit, status,
+    policyNote, inspectPolicy, keepPolicy, restorePolicy, groupPanel);
   anchor.before(panel);
   panel.addEventListener("toggle", () => {
     if (!panel.open) invalidate(true);

@@ -120,11 +120,6 @@ def preview_migration(backup, local_book, verified_plan_ids):
             issues.append("no_application")
         if path_count:
             issues.append("paths_unverified")
-        if rule.condition is not None:
-            # The current migration editor is for filename-only legacy
-            # drafts. Keep exact conditions in the file, never drop them
-            # while reconstructing a legacy form on another machine.
-            issues.append("editor_cannot_preserve_conditions")
         if target != "verified":
             issues.append("target_" + target)
         if restore not in ("previous", "verified"):
@@ -145,13 +140,31 @@ def preview_migration(backup, local_book, verified_plan_ids):
                      "path_count": path_count, "filename_count": len(rule.matches) - path_count,
                      "target_id": rule.target, "target_state": target,
                      "restore_id": rule.restore_plan if rule.restore == "plan" else None,
-                     "restore_state": restore, "issues": issues})
+                     "restore_state": restore, "issues": issues,
+                     **({"condition": {"app_match": rule.condition.app_match,
+                                       "power": rule.condition.power}} if rule.condition is not None else {})})
     ready = sum(row["state"] == "can_review_as_new" for row in rows)
     return {"status": "preview_ready", "read_only": True, "persisted": False, "activation_available": False,
             "format_version": VERSION, "scope": backup.scope, "rule_count": len(rows), "can_review_count": ready,
             "needs_review_count": len(rows) - ready, "inventory_verified": verified_plan_ids is not None,
             "local_drafts_verified": known_local, "interval_conflict": interval_conflict,
             "capacity_conflict": capacity_conflict, "rows": rows}
+
+
+def conditional_rule_copy(backup, order, verified_plan_ids, *, reviewed_plan_replacements=None):
+    """Return the exact typed, stopped filename rule, never a legacy editor."""
+    rule = next((rule for rule in backup.book.rules if rule.order == order), None)
+    if rule is not None and reviewed_plan_replacements is not None:
+        rule = replace(rule, target=reviewed_plan_replacements.get("target", rule.target),
+                       restore_plan=reviewed_plan_replacements.get("restore_plan", rule.restore_plan))
+    if (rule is None or rule.enabled or rule.condition is None or not rule.matches
+            or any(match.path is not None or match.binding is not None for match in rule.matches)
+            or any(char in rule.name for char in "\\/:") or not verified_plan_ids
+            or rule.target not in verified_plan_ids
+            or (rule.restore == "previous" and rule.restore_plan is not None)
+            or (rule.restore == "plan" and rule.restore_plan not in verified_plan_ids)):
+        return None
+    return rule
 
 
 def single_editor_draft(backup, order, verified_plan_ids, *, reviewed_plan_replacements=None):

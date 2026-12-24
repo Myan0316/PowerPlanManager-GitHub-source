@@ -329,8 +329,9 @@ class DraftRuleStore:
         return self.append_migrations((rule,), interval, expected=expected, original_ids=(original_id,),
                                       recheck=recheck, publish_guard=publish_guard)
 
-    def append_migrations(self, rules, interval, *, expected, original_ids, recheck, publish_guard):
-        """Append all reviewed disabled rows in one publication, preserving the old bytes."""
+    def append_migrations(self, rules, interval, *, expected, original_ids, recheck, publish_guard,
+                          verify_published=False):
+        """Append reviewed disabled rows; optionally independently read back the published book."""
         if (not rules or len(rules) != len(original_ids)
                 or any(type(rule) is not Rule or rule.enabled or any(match.path is not None for match in rule.matches)
                        for rule in rules)):
@@ -370,4 +371,14 @@ class DraftRuleStore:
                 raise MigrationAppendError("drafts_unverified")
             _write_reviewed_value(self.path, value, expected, publish_guard=publish_guard, recheck=recheck,
                                   stale_error=MigrationAppendError("drafts_changed"))
+            if verify_published:
+                # Reopen the published target, not the staged bytes or the
+                # in-memory candidate, while the cooperating writer lock is
+                # still held. A failed read after publication is uncertain.
+                try:
+                    published, observed = _read(self.path)
+                    if published != value or observed != candidate:
+                        raise ValueError("published draft does not match")
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                    raise RuntimeError("draft_save_unconfirmed") from None
             return value, candidate

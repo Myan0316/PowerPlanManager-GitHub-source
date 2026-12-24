@@ -317,6 +317,146 @@ class DesktopBackupImportTests(unittest.TestCase):
         raw, stored = DraftRuleStore(self.draft).save(local, expected=None)
         return raw, stored, payload
 
+    def test_conditional_backup_requires_native_confirmation_and_preserves_exact_rule(self):
+        raw, local, payload = self.batch_fixture()
+        data = json.loads(payload)
+        original = data["drafts"]["rules"][0]
+        original.update(condition={"app_match": "foreground", "power": "battery"},
+                        target=C, restore="plan", restore_plan=B)
+        payload = json.dumps(data, ensure_ascii=False).encode()
+        self.file.write_bytes(payload)
+        expected = parse_backup(payload).book.rules[0]
+
+        def preview():
+            result = self.api.preview_rule_draft_backup_import()
+            row = result["rows"][0]
+            self.assertEqual(row["condition"], original["condition"])
+            self.assertTrue(row["conditional_mapping_available"])
+            self.assertNotIn("editor_mapping_available", row)
+            self.assertNotIn("local_label", result["rows"][1])
+            self.assertFalse(self.api._unknown_state)
+            return result["load_review_id"]
+
+        with patch.object(self.api, "_native_rule_session_confirmation", return_value=True) as confirm:
+            invalid = self.api.save_conditional_rule_draft_backup(preview(), 1, {"target": A, "restore_plan": A})
+            self.assertEqual(invalid["reason"], "mapping_unverified")
+            confirm.assert_not_called()
+        self.assertEqual(self.draft.read_bytes(), raw)
+
+        with patch.object(self.api, "_native_rule_session_confirmation", return_value=False) as confirm:
+            ticket = preview()
+            self.assertEqual(self.api.save_conditional_rule_draft_backup(ticket, 1, {"target": A})["status"],
+                             "cancelled")
+            confirm.assert_called_once()
+        self.assertEqual(self.draft.read_bytes(), raw)
+        self.assertEqual(self.api.save_conditional_rule_draft_backup(ticket, 1, {"target": A})["reason"], "review_stale")
+
+        with patch.object(self.api, "_native_rule_session_confirmation", return_value=True) as confirm:
+            saved = self.api.save_conditional_rule_draft_backup(preview(), 1, {"target": A})
+            confirm.assert_called_once()
+            self.assertIn("应用在前台，仅电池", confirm.call_args.args[1])
+            self.assertIn(f"{C} → {A}", confirm.call_args.args[1])
+        self.assertEqual(saved, {"status": "saved", "persisted": True, "activation_available": False, "count": 1})
+        value, stored = DraftRuleStore(self.draft).read()
+        self.assertEqual(stored.rules[0], local.rules[0])
+        created = stored.rules[1]
+        self.assertNotEqual(created.id, expected.id)
+        self.assertEqual(created, replace(expected, id=created.id, order=8, target=A))
+        prefix, ending = raw.rsplit(b"]", 1)
+        self.assertTrue(value.startswith(prefix) and value.endswith(b"]" + ending))
+        self.assertEqual(self.file.read_bytes(), payload)
+
+    def test_conditional_original_guid_append_rejects_lost_window_and_path_rows(self):
+        data = json.loads(self.payload)
+        data["drafts"]["rules"][0]["condition"] = {"app_match": "running", "power": "ac"}
+        data["drafts"]["rules"][1]["condition"] = {"app_match": "foreground", "power": "any"}
+        payload = json.dumps(data, ensure_ascii=False).encode()
+        self.file.write_bytes(payload)
+        result = self.api.preview_rule_draft_backup_import()
+        self.assertTrue(result["rows"][0]["conditional_save_available"])
+        self.assertNotIn("conditional_save_available", result["rows"][1])
+        self.assertEqual(self.api.save_conditional_rule_draft_backup(result["load_review_id"], 2)["reason"],
+                         "backup_rule_not_loadable")
+
+        def hide_and_show(*_):
+            self.api._display_changed(False)
+            self.api._display_changed(True)
+            return True
+
+        with patch.object(self.api, "_native_rule_session_confirmation", side_effect=hide_and_show):
+            result = self.api.preview_rule_draft_backup_import()
+            saved = self.api.save_conditional_rule_draft_backup(result["load_review_id"], 1)
+            self.assertEqual(saved["reason"], "visible_local_window_required")
+        self.assertFalse(self.draft.exists())
+        with patch.object(self.api, "_native_rule_session_confirmation", return_value=True):
+            result = self.api.preview_rule_draft_backup_import()
+            self.assertEqual(self.api.save_conditional_rule_draft_backup(result["load_review_id"], 1)["status"], "saved")
+        _, stored = DraftRuleStore(self.draft).read()
+        original = parse_backup(payload).book.rules[0]
+        self.assertEqual(stored.rules[0], replace(original, id=stored.rules[0].id))
+        self.assertEqual(self.file.read_bytes(), payload)
+
+    def test_conditional_publication_unknown_is_not_success_or_replayed(self):
+        from contextlib import contextmanager
+        from core.rules import rule_book as store_module
+
+        payload = json.loads(self.payload)
+        payload["drafts"]["rules"][0]["condition"] = {"app_match": "foreground", "power": "ac"}
+        self.file.write_bytes(json.dumps(payload).encode())
+        write = store_module._write_reviewed_value
+        read = store_module._read
+        lock = store_module._writer_lock
+
+        for failure in ("different_bytes", "unreadable"):
+            with self.subTest(failure=failure):
+                self.draft.unlink(missing_ok=True)
+                published = [False]
+                locked = [False]
+                post_reads = []
+
+                @contextmanager
+                def tracked_lock(path):
+                    with lock(path):
+                        locked[0] = True
+                        try:
+                            yield
+                        finally:
+                            locked[0] = False
+
+                def publish(path, *args, **kwargs):
+                    write(path, *args, **kwargs)
+                    published[0] = True
+                    if failure == "different_bytes":
+                        # Same book, different exact bytes: not a verified publication.
+                        path.write_bytes(path.read_bytes() + b" ")
+
+                def readback(path):
+                    if published[0]:
+                        self.assertTrue(locked[0])
+                        post_reads.append(path)
+                        if failure == "unreadable":
+                            raise OSError("fixture readback failure")
+                    return read(path)
+
+                result = self.api.preview_rule_draft_backup_import()
+                ticket = result["load_review_id"]
+                with patch.object(self.api, "_native_rule_session_confirmation", return_value=True) as confirm, \
+                        patch.object(store_module, "_writer_lock", side_effect=tracked_lock), \
+                        patch.object(store_module, "_write_reviewed_value", side_effect=publish), \
+                        patch.object(store_module, "_read", side_effect=readback):
+                    saved = self.api.save_conditional_rule_draft_backup(ticket, 1)
+                    confirm.assert_called_once()
+                    self.assertEqual(saved["reason"], "draft_save_unconfirmed")
+                    self.assertIsNone(saved["persisted"])
+                    self.assertIs(saved["read_only"], False)
+                    self.assertEqual(post_reads, [self.draft])
+                    self.assertEqual(self.api.save_conditional_rule_draft_backup(ticket, 1)["reason"], "review_stale")
+
+                _, stored = DraftRuleStore(self.draft).read()
+                self.assertEqual(len(stored.rules), 1)
+                self.assertIs(stored.rules[0].enabled, False)
+                self.assertEqual(stored.rules[0].condition.app_match, "foreground")
+
     def test_locally_confirmed_batch_appends_only_selected_exact_rules_atomically(self):
         raw, local, payload = self.batch_fixture()
         result = self.api.preview_rule_draft_backup_import()

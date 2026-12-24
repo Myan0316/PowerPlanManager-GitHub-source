@@ -9,7 +9,8 @@ from core.common.app_settings import validate_autoswitch
 from core.rules.rule_activation_review import _inventory
 from core.rules.rule_book import (MAX_RULES, DraftRuleStore, DraftScratchCleanupUnconfirmed, MigrationAppendError, RuleBook,
                             draft_book_view, migrate_legacy, parse_book, to_object)
-from core.rules.rule_draft_backup import ImportedBackup, InvalidBackup, MAX_BYTES, parse_backup, preview_migration, single_editor_draft
+from core.rules.rule_draft_backup import (ImportedBackup, InvalidBackup, MAX_BYTES, conditional_rule_copy,
+                                         parse_backup, preview_migration, single_editor_draft)
 from core.common.validation import resolve_guid
 from desktop.rules.rule_draft_backup import _local_disk
 
@@ -69,6 +70,8 @@ class LoadOffer:
     batch_orders: frozenset[int]
     batch_limit: int
     epoch: int
+    conditional_orders: frozenset[int]
+    conditional_mapped_orders: frozenset[int]
 
 
 def blocked(reason):
@@ -142,10 +145,37 @@ def preview_local_import(*, native_pick, visible_epoch, draft_source, read_inven
     plan_ids = frozenset(guid for guid, _ in inventory[0]) if inventory is not None else None
     view = preview_migration(backup, local, plan_ids)
     allowed, mapped, batch = set(), set(), set()
+    conditional, conditional_mapped = set(), set()
     batch_limit = 0
     if local is not None and (local_bytes is None or local.interval_seconds == backup.book.interval_seconds):
         batch_limit = MAX_RULES - max((row.order for row in local.rules), default=0)
     for row in view["rows"]:
+        if "condition" in row:
+            # Never load a conditional rule into the legacy editor. Offer a
+            # separate native-confirmed exact append; only reviewed GUID
+            # replacements may differ from the backup.
+            issues = set(row["issues"])
+            exact = None
+            if batch_limit >= 1 and not issues - {"capacity_conflict"}:
+                exact = conditional_rule_copy(backup, row["order"], plan_ids)
+                if exact is not None:
+                    conditional.add(row["order"])
+                    row["conditional_save_available"] = True
+            elif (batch_limit >= 1 and plan_ids and issues & {"target_missing", "restore_missing"}
+                  and not issues - {"target_missing", "restore_missing", "capacity_conflict"}):
+                originals = {row["target_id"], row["restore_id"]} - {None}
+                exact = conditional_rule_copy(backup, row["order"], plan_ids | originals)
+                if exact is not None:
+                    conditional_mapped.add(row["order"])
+                    row["conditional_mapping_available"] = True
+            if exact is not None:
+                row["local_label"] = {"name": exact.name, "filenames": [match.name for match in exact.matches]}
+            elif row["state"] == "can_review_as_new":
+                row["state"] = "needs_review"
+                row["issues"].append("editor_cannot_preserve")
+                view["can_review_count"] -= 1
+                view["needs_review_count"] += 1
+            continue
         batch_candidate = batch_limit >= 2 and not set(row["issues"]) - {"capacity_conflict"}
         projection = None
         if batch_candidate or row["state"] == "can_review_as_new":
@@ -174,17 +204,17 @@ def preview_local_import(*, native_pick, visible_epoch, draft_source, read_inven
             # excludes paths and path-like titles; export/core previews stay redacted.
             row["local_label"] = {"name": projection["draft_name"],
                                   "filenames": projection["draft"]["Processes"]}
-    if mapped:
+    if mapped or conditional_mapped:
         view["local_mapping_plans"] = [{"id": guid, "name": name} for guid, name in inventory[0]]
     if len(batch) < 2:
         batch.clear()
     if batch:
         view["batch"] = {"orders": sorted(batch), "limit": min(batch_limit, len(batch)),
                          "interval_seconds": backup.book.interval_seconds}
-    if allowed or mapped or batch:
+    if allowed or mapped or batch or conditional or conditional_mapped:
         view["load_review_id"] = retain(LoadOffer(
             path, evidence, store.path, local_bytes, inventory, backup, frozenset(allowed), frozenset(mapped),
-            frozenset(batch), batch_limit, epoch))
+            frozenset(batch), batch_limit, epoch, frozenset(conditional), frozenset(conditional_mapped)))
     return view
 
 
@@ -305,17 +335,51 @@ def append_editor_draft(offer, order, name, draft, *, visible_epoch, draft_sourc
 
 
 def append_backup_batch(offer, orders, *, visible_epoch, draft_source, read_inventory, inventory_allowed,
-                        native_confirm, fresh_time, publish_guard):
-    """Append exact selected filename-only snapshots, or publish nothing."""
-    if (type(orders) is not list or not 2 <= len(orders) <= offer.batch_limit
-            or any(type(order) is not int or order not in offer.batch_orders for order in orders)
-            or len(set(orders)) != len(orders)):
-        return blocked("backup_batch_not_loadable")
-    # The backup book is sorted by original priority. A bridge caller cannot
-    # use its selection order to change the previewed order.
-    chosen = set(orders)
-    selected = tuple(rule for rule in offer.backup.book.rules if rule.order in chosen)
+                        native_confirm, fresh_time, publish_guard, conditional=False, choices=None):
+    """Append reviewed snapshots only; a conditional row bypasses legacy editing."""
     interval = offer.backup.book.interval_seconds
+    if conditional:
+        offered = offer.conditional_orders if choices is None else offer.conditional_mapped_orders
+        if (type(orders) is not list or len(orders) != 1 or type(orders[0]) is not int
+                or orders[0] not in offered):
+            return blocked("backup_rule_not_loadable")
+        order = orders[0]
+        replacements = None
+        if choices is not None:
+            replacements = _reviewed_plan_replacements(offer, order, choices)
+            if replacements is None:
+                return blocked("mapping_unverified")
+        plan_ids = frozenset(guid for guid, _ in offer.inventory[0])
+        rule = conditional_rule_copy(offer.backup, order, plan_ids, reviewed_plan_replacements=replacements)
+        if rule is None:
+            return blocked("backup_rule_not_loadable")
+        selected = (rule,)
+        # The native dialog names the exact condition, applications and both
+        # original/mapped GUIDs, not a renderer-supplied draft.
+        original = next(row for row in offer.backup.book.rules if row.order == order)
+        trigger = {"running": "应用在运行", "foreground": "应用在前台"}[rule.condition.app_match]
+        supply = {"any": "不限供电", "ac": "仅插电", "battery": "仅电池"}[rule.condition.power]
+        names = "、".join(match.name for match in rule.matches)
+        target = original.target if rule.target == original.target else f"{original.target} → {rule.target}"
+        restore = ("恢复至本轮之前的计划" if rule.restore == "previous" else original.restore_plan
+                   if rule.restore_plan == original.restore_plan else f"{original.restore_plan} → {rule.restore_plan}")
+        title = "另存带条件的停用规则草稿"
+        prompt = (f"第 {order} 条：{rule.name}\n匹配应用：{names}\n触发条件：{trigger}，{supply}"
+                  f"\n目标计划：{target}\n恢复：{restore}\n冷却 {rule.cooldown} 秒；检查间隔 {interval} 秒。"
+                  "\n只追加一条独立停用草稿，不覆盖、启用规则或更改电源计划。是否继续？")
+    else:
+        if (choices is not None or type(orders) is not list or not 2 <= len(orders) <= offer.batch_limit
+                or any(type(order) is not int or order not in offer.batch_orders for order in orders)
+                or len(set(orders)) != len(orders)):
+            return blocked("backup_batch_not_loadable")
+        # The backup book is sorted by original priority. A bridge caller
+        # cannot change that order with its selection list.
+        chosen = set(orders)
+        selected = tuple(rule for rule in offer.backup.book.rules if rule.order in chosen)
+        order_text = "、".join(str(rule.order) for rule in selected)
+        title = "批量另存停用规则草稿"
+        prompt = (f"按备份顺序（{order_text}）追加 {len(selected)} 条停用草稿？"
+                  f"检查间隔为 {interval} 秒，名称无冲突，不会覆盖、启用规则或更改电源计划。")
     store = DraftRuleStore(offer.local_path)
 
     def recheck():
@@ -342,11 +406,8 @@ def append_backup_batch(offer, orders, *, visible_epoch, draft_source, read_inve
     except (OSError, RuntimeError, ValueError):
         return blocked("drafts_unverified")
 
-    order_text = "、".join(str(rule.order) for rule in selected)
     try:
-        if native_confirm("批量另存停用规则草稿",
-                          f"按备份顺序（{order_text}）追加 {len(selected)} 条停用草稿？"
-                          f"检查间隔为 {interval} 秒，名称无冲突，不会覆盖、启用规则或更改电源计划。") is not True:
+        if native_confirm(title, prompt) is not True:
             return {**blocked("selection_cancelled"), "status": "cancelled"}
     except (OSError, RuntimeError, AttributeError, ValueError, IndexError):
         return blocked("native_dialog_unavailable")
@@ -354,9 +415,10 @@ def append_backup_batch(offer, orders, *, visible_epoch, draft_source, read_inve
     try:
         recheck()
         new_rules = tuple(replace(rule, id=str(uuid4())) for rule in selected)
+        verification = {"verify_published": True} if conditional else {}
         store.append_migrations(new_rules, interval, expected=offer.local_bytes,
                                 original_ids=tuple(rule.id for rule in selected), recheck=recheck,
-                                publish_guard=publish_guard)
+                                publish_guard=publish_guard, **verification)
     except MigrationAppendError as error:
         return blocked(error.args[0])
     except DraftScratchCleanupUnconfirmed:

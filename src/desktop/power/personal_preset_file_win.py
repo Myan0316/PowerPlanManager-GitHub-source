@@ -24,26 +24,35 @@ _SOURCE_CLEANUP_UNKNOWN = Event()
 
 
 def _verified_path(raw, *, suffix_optional=False):
+    return _verified_preset_path(raw, SUFFIX, suffix_optional=suffix_optional)
+
+
+def _verified_preset_path(raw, suffix, *, suffix_optional=False):
     if (os.name != "nt" or type(raw) is not str or len(raw) > 32760 or
             not _supported_spelling(raw)):
         raise PersonalPresetError("invalid_selection")
     path = Path(raw)
     if suffix_optional and not path.suffix:
-        path = path.with_name(path.name + SUFFIX)
-    if not path.name.lower().endswith(SUFFIX) or not path.parent.name:
+        path = path.with_name(path.name + suffix)
+    if not path.name.lower().endswith(suffix) or not path.parent.name:
         raise PersonalPresetError("invalid_selection")
     return path
 
 
 def choose(window, *, exporting):
+    return _choose_local_preset_file(window, exporting=exporting, filters=_FILTER,
+                                     default=_DEFAULT_NAME, verify=_verified_path)
+
+
+def _choose_local_preset_file(window, *, exporting, filters, default, verify):
     paths = window.create_file_dialog(
         webview.FileDialog.SAVE if exporting else webview.FileDialog.OPEN,
-        allow_multiple=False, file_types=_FILTER, save_filename=_DEFAULT_NAME if exporting else "")
+        allow_multiple=False, file_types=filters, save_filename=default if exporting else "")
     if not paths:
         return None
     if type(paths) not in (list, tuple) or len(paths) != 1 or type(paths[0]) is not str:
         raise PersonalPresetError("invalid_selection")
-    return _verified_path(paths[0], suffix_optional=exporting)
+    return verify(paths[0], suffix_optional=exporting)
 
 
 @contextmanager
@@ -229,10 +238,14 @@ def _stage_absent(stage):
 
 
 def write(path, data, publication):
+    return _write_new_local_file(path, data, publication, maximum=MAX_BYTES, verify=_verified_path)
+
+
+def _write_new_local_file(path, data, publication, *, maximum, verify):
     """Commit one new file using same-handle non-replacing rename; never retry."""
-    if type(data) is not bytes or not 0 < len(data) <= MAX_BYTES:
+    if type(data) is not bytes or not 0 < len(data) <= maximum:
         raise PersonalPresetError("invalid_file")
-    path = _verified_path(os.fspath(path))
+    path = verify(os.fspath(path))
     attempted = False
     try:
         with pin_local_ntfs_directory(path.parent):

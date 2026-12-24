@@ -565,6 +565,14 @@ class PlanApi:
         from desktop.scheduling.local_scheduling_presets import call
         return call(self, "save", view, index, revision, request)
 
+    def export_cpu_scheduling_preset_file_locally(self, key, revision):
+        from desktop.scheduling.scheduling_preset_files import run
+        return run(self, True, key, revision)
+
+    def import_cpu_scheduling_preset_file_locally(self, revision):
+        from desktop.scheduling.scheduling_preset_files import run
+        return run(self, False, revision)
+
     def _scheduling_policy_active(self):
         policy = getattr(self, "_bound_affinity_policy", None)
         return policy is not None and policy.active
@@ -1311,6 +1319,12 @@ class PlanApi:
         """Confirm and atomically append the selected exact stopped backup rows."""
         return self._rule_backup.save_import_batch(
             review_id, orders, native_confirm=self._native_rule_session_confirmation,
+            read_inventory=power_plans.list_plans, inventory_allowed=lambda: self._unknown_state is False)
+
+    def save_conditional_rule_draft_backup(self, review_id, order, choices=None):
+        """Native confirmation for one exact stopped rule with conditions."""
+        return self._rule_backup.save_import_batch(
+            review_id, [order], conditional=True, choices=choices, native_confirm=self._native_rule_session_confirmation,
             read_inventory=power_plans.list_plans, inventory_allowed=lambda: self._unknown_state is False)
 
     def move_auto_rule_draft(self, rule_id, direction, expected_revision):
