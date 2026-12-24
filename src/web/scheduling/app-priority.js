@@ -12,7 +12,7 @@
     window.desktopVisible !== false && !document.hidden;
   const local = () => panel.open && locallyVisible();
   let generation = 0, currentView, scanning, activeTicket, blocked = false;
-  let returnFocus;
+  let returnFocus, closeHandled = false;
   const restart = "无法确认上次操作已结束。请完全退出应用后重开。";
 
   const results = document.createElement("section");
@@ -554,6 +554,7 @@
     if (fromMenu ? !menu.open : document.querySelector("dialog[open]")) return;
     returnFocus = fromMenu ? el("more-tools") : processButton;
     if (fromMenu) menu.close();
+    closeHandled = false;
     panel.showModal();
     schedulingPresets?.refreshCapability();
     el("app-priority-title").focus();
@@ -561,13 +562,24 @@
   }
   el("show-app-priority").addEventListener("click", () => open(true));
   processButton.addEventListener("click", () => open(false));
-  panel.addEventListener("close", () => {
-    if (panel.open) return;
+  function finishClose() {
+    if (closeHandled) return;
+    closeHandled = true;
     reset();
+    if (panel.open) panel.close();
     if (locallyVisible() && returnFocus?.getClientRects().length) returnFocus.focus();
+  }
+  // Native dialog close events arrive later than loss of visibility and
+  // focus restoration. Invalidate pending reads and clear their results
+  // before dismissing the dialog, including its Escape and close button.
+  panel.addEventListener("cancel", event => { event.preventDefault(); finishClose(); });
+  panel.querySelector("form[method=dialog]").addEventListener("submit", event => {
+    event.preventDefault();
+    finishClose();
   });
+  panel.addEventListener("close", () => { if (!panel.open) finishClose(); });
   function closeIfUnavailable() {
-    if (panel.open && !local()) { panel.close(); reset(); }
+    if (panel.open && !local()) finishClose();
   }
   document.addEventListener("visibilitychange", closeIfUnavailable);
   window.addEventListener("ppm-desktop-visibility", closeIfUnavailable);
