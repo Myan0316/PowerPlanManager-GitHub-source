@@ -3,7 +3,11 @@ function appendRulePathDraft(parent, api, {button, work, renderDrafts, invalidat
   const panel = element("details");
   panel.id = "rule-path-draft";
   const summary = element("summary", "按完整 EXE 路径建立草稿");
-  const timing = element("p", "只在本机保存停用草稿。当前版本不能核对或启用完整路径匹配，不会把路径改成文件名匹配。");
+  const bindingAvailable = typeof api.bind_auto_rule_path_locally === "function";
+  const restingText = bindingAvailable
+    ? "只在本机保存停用草稿，再在已存草稿中原生绑定本机程序。运行仍须通过本机授权和原生验收，不会把路径改成文件名。"
+    : "只在本机保存停用草稿。当前版本不能核对或启用完整路径匹配，不会把路径改成文件名匹配。";
+  const timing = element("p", restingText);
   panel.append(summary, timing);
   const name = field(panel, "草稿名称", element("input"));
   name.maxLength = 64;
@@ -47,7 +51,7 @@ function appendRulePathDraft(parent, api, {button, work, renderDrafts, invalidat
     summary.textContent = "按完整 EXE 路径建立草稿";
     save.textContent = "另存为完整路径草稿";
     save.disabled = false;
-    timing.textContent = "只在本机保存停用草稿。当前版本不能核对或启用完整路径匹配，不会把路径改成文件名匹配。";
+    timing.textContent = restingText;
     policy.value = "previous";
     if (application) application.value = "running";
     if (supply) supply.value = "any";

@@ -6,15 +6,9 @@ provenance, or authority to write the process.
 """
 
 import ctypes as C
-from hashlib import sha256
-import json
+from core.platform.local_executable_identity import fingerprint as file_fingerprint
 
 from desktop.scheduling import local_initial_affinity_image as image
-
-
-class _Basic(C.Structure):
-    _fields_ = [("created", C.c_int64), ("accessed", C.c_int64),
-                ("written", C.c_int64), ("changed", C.c_int64), ("attributes", C.c_uint32)]
 
 
 def _fingerprint(k, selected, process):
@@ -23,15 +17,10 @@ def _fingerprint(k, selected, process):
     image._require(k.QueryFullProcessImageNameW(process, 1, path, C.byref(size)) == 1
                    and 0 < size.value < len(path) and path[size.value] == "\0"
                    and path[:size.value] == proof.native_path)
-    stamp = _Basic()
-    image._require(k.GetFileInformationByHandleEx(selected.handles[-1], 0, C.byref(stamp), C.sizeof(stamp)) == 1
-                   and min(stamp.created, stamp.written, stamp.changed) > 0)
-    # The kernel device spelling is checked above, but may be renumbered
-    # across boots; the canonical volume GUID and file IDs are persisted.
-    value = (proof.dos, proof.volume_path,
-             tuple((volume, file_id.hex()) for volume, file_id in proof.identities),
-             (stamp.created, stamp.written, stamp.changed))
-    return sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+    try:
+        return file_fingerprint(k, selected)
+    except ValueError as error:
+        raise image._Rejected() from error
 
 
 class ApplicationImage:

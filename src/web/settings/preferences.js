@@ -981,7 +981,48 @@ const preferences = (() => {
           load.setAttribute("aria-label", (hasPath ? "载入路径副本 " : "载入为副本 ") + rule.name);
           if (hasPath) {
             load.disabled = !pathDraft;
-            item.append(element("span", " · 含完整路径，当前版本不能启用。"));
+            item.append(element("span", " · 含完整路径，需完成本机绑定和原生验收。"));
+            if (typeof api.bind_auto_rule_path_locally === "function" && validDraftRevision(book.revision)) {
+              for (const [index, match] of rule.matches.entries()) {
+                if (match.kind !== "path") continue;
+                const action = button(match.bound ? "重新核对 " + match.value.split("\\").at(-1)
+                  : "绑定 " + match.value.split("\\").at(-1), () => work(async () => {
+                  if (!draftListVisible()) return "请在可见的本机窗口重新绑定。";
+                  let changedVisibility = false, result;
+                  const invalidate = () => { changedVisibility = true; };
+                  const observer = new MutationObserver(invalidate);
+                  observer.observe(library, {attributes:true, attributeFilter:["open"]});
+                  document.addEventListener("visibilitychange", invalidate);
+                  window.addEventListener("ppm-desktop-visibility", invalidate);
+                  try { result = await api.bind_auto_rule_path_locally(rule.id, book.revision, index); }
+                  catch { /* Unknown save outcome: refresh instead of replay. */ }
+                  finally {
+                    if (observer.takeRecords().length) invalidate();
+                    observer.disconnect();
+                    document.removeEventListener("visibilitychange", invalidate);
+                    window.removeEventListener("ppm-desktop-visibility", invalidate);
+                  }
+                  if (!library.isConnected || !dialog().open) return "";
+                  if (!changedVisibility && draftListVisible()) {
+                    if (result?.status === "cancelled") return "已取消绑定，草稿未改变。";
+                    if (result?.status === "different_path") return "请选择与草稿中完整路径相同的本机 EXE。";
+                    if (result?.status === "bound" && validDraftRevision(result.book?.revision) &&
+                        result.book.rules?.find(row => row.id === rule.id)?.matches?.[index]?.bound === true) {
+                      renderDrafts(result.book);
+                      return "已保存本机程序身份。未启用规则、未修改进程或切换计划。";
+                    }
+                  }
+                  sequence?.beforeDraftEdit();
+                  clearDraftResults();
+                  drafts.replaceChildren();
+                  return "未能核对绑定结果。请先查看已存草稿，不要直接重试。";
+                }));
+                action.title = match.value;
+                action.setAttribute("aria-label", (match.bound ? "重新核对 " : "绑定 ") + match.value);
+                item.append(element("span", (match.bound ? " · 已绑定 " : " · 未绑定 ") +
+                  match.value.split("\\").at(-1)), action);
+              }
+            }
           }
           if (rule.condition && !hasPath) load.disabled = !canSaveConditions || !pathDraft;
           item.append(load);
@@ -1102,13 +1143,13 @@ const preferences = (() => {
         backup.append(element("summary", "备份已保存的独立规则草稿"),
           element("p", "只导出单独的本机 JSON，不会导入、覆盖、启用规则或切换电源计划。"));
         const scope = selector(backup, "备份范围", [["redacted", "隐私备份（推荐）"], ["complete", "完整本机备份"]], "redacted");
-        const disclosure = element("p", "隐私备份替换自定义名称，排除所有含完整路径匹配的规则，不把它们改成同名匹配。应用文件名和计划 GUID 仍会导出。");
+        const disclosure = element("p", "隐私备份替换自定义名称，排除所有含完整路径匹配的规则，不把它们改成同名匹配。应用文件名和计划 GUID 仍会导出。完整备份不携带本机绑定身份，恢复后须重新绑定。");
         backupReview = element("section");
         backupReview.setAttribute("aria-live", "polite");
         scope.onchange = () => {
           backupReview.replaceChildren();
           disclosure.textContent = scope.value === "complete" ?
-            "完整备份包含原名称、应用文件名、完整路径和计划 GUID，保存前需在本机确认。请选择不会意外同步的位置。" :
+            "完整备份包含原名称、应用文件名、完整路径和计划 GUID，不含本机绑定，恢复后须重绑。保存前需在本机确认。请选择不会意外同步的位置。" :
             "隐私备份替换自定义名称，排除所有含完整路径匹配的规则，不把它们改成同名匹配。应用文件名和计划 GUID 仍会导出。";
         };
         const reasons = {
@@ -1453,7 +1494,9 @@ const preferences = (() => {
           missing_target: "目标计划缺失或未选。",
           missing_restore: "指定恢复计划缺失或未选。",
           missing_match: "未配置匹配应用。",
-          path_matching_unavailable: "当前只读取进程文件名，不能核对完整路径，不会降级为同名匹配。",
+          path_matching_unavailable: "未完成完整路径的本机绑定，不能启用或降级为同名匹配。",
+          path_match_conflict: "同一路径绑定不一致或与较宽的同名匹配冲突，请修正草稿。",
+          too_many_bound_paths: "一次多规则会话最多核对 16 条不同完整路径。",
         };
         for (const row of rows) {
           const item = element("li");

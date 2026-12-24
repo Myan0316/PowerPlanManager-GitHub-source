@@ -237,6 +237,49 @@ class OwnedRuleRuntimeTests(TestCase):
         dispatch.assert_not_called()
         self.assertEqual(journal.observe(), pending)
 
+    def test_exact_path_dispatch_observes_readback_before_releasing_native_leases(self):
+        from contextlib import contextmanager
+        from unittest.mock import Mock
+        from desktop.rules import rule_owned_runtime as production
+
+        journal, _, _, _ = _fixture()
+        pending = journal.begin(journal.arm(journal.observe()), _B, _A)
+        owner = object.__new__(production.OwnedRuleRuntime)
+        owner._access, owner._pending = journal, pending
+        owner._ports, owner._publish_fence = Mock(), Mock()
+        owner._ports._path_decision.return_value = True
+        owner._profile = SimpleNamespace(verify_caller=lambda: True)
+        held, dispatched = [False], [False]
+        reads = []
+
+        @contextmanager
+        def hold():
+            held[0] = True
+            try:
+                yield lambda: self.assertTrue(held[0])
+            finally:
+                held[0] = False
+
+        def active():
+            reads.append(held[0])
+            if dispatched[0]:
+                self.assertTrue(held[0])
+            return _A  # Actual write/read-back did not confirm the target.
+
+        def write(*_):
+            self.assertTrue(held[0])
+            dispatched[0] = True
+
+        owner._ports._hold_final_path_evidence.side_effect = hold
+        with (patch.object(production.power_plans, "get_active_plan_id", side_effect=active),
+              patch.object(production.system, "powercfg", side_effect=write) as command,
+              self.assertRaises(ProfileUnavailable)):
+            owner._submit(_B, _A)
+        self.assertEqual(reads, [False, True, True])
+        command.assert_called_once_with("/setactive", _B)
+        self.assertFalse(held[0])
+        self.assertEqual(journal.observe(), pending)
+
     def test_process_exit_or_reentry_during_the_final_active_query_never_dispatches(self):
         from unittest.mock import Mock
         from desktop.rules import rule_owned_runtime as production

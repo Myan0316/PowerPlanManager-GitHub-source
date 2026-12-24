@@ -8,6 +8,7 @@ not a Windows-wide transaction; callers must take a fresh sample before writes.
 import ctypes
 from ctypes import wintypes as w
 from dataclasses import dataclass
+from contextlib import contextmanager
 import ntpath
 from threading import Lock
 
@@ -22,6 +23,7 @@ class RuleObservation:
     rows: tuple | None
     conditions: ConditionSnapshot | None
     focused_instance: tuple | None = None
+    path_signature: tuple | None = None
 
 
 def process_rows(names):
@@ -117,6 +119,13 @@ class RuleConditionReader:
                 else (names, "unknown", None, None))
 
     def read(self, rules, scan=None):
+        if any(match.path is not None for rule in rules for match in rule.matches):
+            try:
+                with self.hold_paths(rules) as (sample, _):
+                    return sample
+            except Exception:
+                # Exact-path uncertainty must never fall back to basename.
+                return RuleObservation(None, ConditionSnapshot())
         conditions = saved_conditions(rules)
         scan = scan or (lambda: process_rows(processes.process_names()))
         needs_supply = any(rule.power != "any" for rule in conditions.values())
@@ -144,6 +153,21 @@ class RuleConditionReader:
                 source, battery = None, None
             evidence = ConditionSnapshot(front, name, source, battery) if conditions else None
             return RuleObservation(rows, evidence, instance)
+        finally:
+            self._lock.release()
+
+    @contextmanager
+    def hold_paths(self, rules):
+        """Native exact evidence and held process/image leases for final dispatch."""
+        from desktop.rules.rule_path_observation import hold_exact_inputs
+
+        if not self._lock.acquire(blocking=False):
+            raise ValueError("Rule path observation is busy.")
+        try:
+            if self._cleanup_unconfirmed:
+                raise ValueError("Foreground observation cleanup is unconfirmed.")
+            with hold_exact_inputs(rules, self._native()) as value:
+                yield value
         finally:
             self._lock.release()
 

@@ -27,6 +27,8 @@ const localRuleSession = (() => {
     ["local_rule_session_busy", "多规则会话正在处理，请稍后核对状态。"],
     ["controller_busy", "多规则会话正在处理，请稍后核对状态。"],
     ["invalid_snapshot", "无法核对待用配置，请先另存并查看待用快照。"],
+    ["path_observation_unavailable", "无法核对完整路径、运行程序或相关权限；没有启用或切换计划。"],
+    ["snapshot_unavailable", "程序身份或条件证据暂不可用，本次不切换或恢复。"],
     ["empty_book", "没有可选择的待用规则，请先另存待用配置。"],
     ["legacy_round_engaged", "旧单规则一轮未结束，请先用原来的方式处理。"],
     ["legacy_operation_pending", "旧单规则正在处理，请等待完成后再核对。"],
@@ -47,8 +49,8 @@ const localRuleSession = (() => {
   // The native adapter can retain a stale review refusal in its latest
   // status. These reasons only authorize a fresh read-only review, never
   // another confirmation of the old token.
-  const selectReviewAgain = new Set(["selection_review_stale", "review_stale", "review_expired"]);
-  const enableReviewAgain = new Set(["enable_review_stale", "review_stale", "review_expired"]);
+  const selectReviewAgain = new Set(["selection_review_stale", "review_stale", "review_expired", "path_observation_unavailable"]);
+  const enableReviewAgain = new Set(["enable_review_stale", "review_stale", "review_expired", "path_observation_unavailable"]);
   const refusals = new Set(["blocked", "busy", "frozen", "paused", "held", "unchanged"]);
   const tokenValid = token => typeof token === "string" && /^[0-9a-f]{32}$/.test(token);
   const baseView = view => !!view && phases.has(view.phase) &&

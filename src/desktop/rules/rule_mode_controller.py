@@ -133,6 +133,10 @@ class RuleModeController:
             return SessionResult("blocked", "invalid_snapshot"), None
         if sample.legacy_pending:
             return SessionResult("blocked", "legacy_operation_pending"), sample
+        if (stage in ("select", "enable") and sample.book is not None
+                and any(m.path is not None for rule in sample.book.rules for m in rule.matches)
+                and sample.processes is None):
+            return SessionResult("blocked", "path_observation_unavailable"), sample
         mode = review_mode_change(sample.book, sample.plans, sample.live)
         if mode.observation is None:
             return SessionResult("blocked", mode.reason), sample
@@ -200,6 +204,8 @@ class RuleModeController:
                 return self._freeze("legacy_writer_not_quiescent")
             result, _ = self._capture("enable")
             if result.review is None:
+                if result.reason == "path_observation_unavailable":
+                    return result
                 return self._freeze(result.reason)
             self._review = result.review
             return result
@@ -220,6 +226,8 @@ class RuleModeController:
                 return self._freeze("legacy_writer_not_quiescent")
             fresh, _ = self._capture("enable")
             if fresh.review is None:
+                if fresh.reason == "path_observation_unavailable":
+                    return fresh
                 return self._freeze(fresh.reason)
             if fresh.review != before:
                 return SessionResult("blocked", "enable_review_stale")

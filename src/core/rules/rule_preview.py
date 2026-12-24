@@ -1,6 +1,6 @@
 """Pure, deterministic automatic-rule preview. Never reads or changes Windows."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import ntpath
 import re
 
@@ -23,11 +23,20 @@ def _path(text):
 class Match:
     name: str
     path: str | None = None
+    binding: tuple[str, str] | None = field(default=None, repr=False)
 
     @classmethod
     def exact(cls, text):
         path, name = _path(text)
         return cls(name, path)
+
+    @classmethod
+    def bound(cls, text, spelling, fingerprint):
+        path, name = _path(text)
+        if (_path(spelling) != (path, name) or type(fingerprint) is not str
+                or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)):
+            raise ValueError("完整路径的绑定身份无效。")
+        return cls(name, path, (spelling, fingerprint))
 
     @classmethod
     def filename(cls, text):

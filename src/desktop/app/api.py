@@ -1333,7 +1333,7 @@ class PlanApi:
         rules = [replace(rule, enabled=True) for rule in book.rules]
         conditions = saved_conditions(rules)
         condition_snapshot = None
-        if conditions:
+        if conditions or any(m.path is not None for rule in rules for m in rule.matches):
             plans, inputs, stable = self._rule_preview_snapshot(lambda: preview_observer.read(rules))
             observed, condition_snapshot = ((inputs.rows, inputs.conditions) if inputs is not None else (None, None))
         else:
@@ -1876,6 +1876,10 @@ class PlanApi:
                         matches.append(queue.popleft())
                 matches.extend(queues[True])
                 matches.extend(queues[False])
+                # Only unchanged path text can carry forward its prior
+                # native binding, never a renderer-supplied identity.
+                prior = {item.path: item for item in original.matches if item.path is not None}
+                matches = [prior.get(item.path, item) for item in matches]
                 edited = replace(original, name=name, matches=tuple(matches), target=settings["TargetPlan"],
                                  restore=settings["Restore"], restore_plan=settings["RestorePlan"],
                                  cooldown=settings["CooldownSeconds"],
@@ -1915,6 +1919,79 @@ class PlanApi:
             view = draft_book_view(raw, stored)
             return {"status": "updated", "updated_id": rule_id, "revision": view["revision"],
                     "draft": next(row for row in view["rules"] if row["id"] == rule_id)}
+
+    def bind_auto_rule_path_locally(self, rule_id, expected_revision, index):
+        """Native file choice + explicit local confirmation; only edit a stopped draft."""
+        from dataclasses import replace
+        from hashlib import sha256
+
+        from core.common.validation import resolve_guid
+        from core.rules.rule_book import DraftRuleStore, RuleBook, draft_book_view
+        from core.rules.rule_preview import Match
+        from desktop.rules.rule_path_binding import hold_picked_executable, _FAILURE
+
+        with self._exclusive():
+            epoch = self._rule_backup_visibility_epoch()
+            if epoch is None or self._unknown_state is not False:
+                return {"status": "blocked"}
+            try:
+                rule_id = resolve_guid(rule_id)
+                store = DraftRuleStore(self._rule_backup_source())
+                raw, book = store.read()
+                row = next((rule for rule in book.rules if rule.id == rule_id), None)
+                if (raw is None or sha256(raw).hexdigest() != expected_revision or row is None
+                        or any(rule.enabled for rule in book.rules)
+                        or type(index) is not int or not 0 <= index < len(row.matches)
+                        or row.matches[index].path is None):
+                    return {"status": "changed"}
+                original = row.matches[index]
+                paths = webview.windows[0].create_file_dialog(
+                    webview.FileDialog.OPEN, allow_multiple=False, file_types=("应用程序 (*.exe)",))
+                if not paths:
+                    return {"status": "cancelled"}
+                if (type(paths) not in (tuple, list) or len(paths) != 1
+                        or Match.exact(paths[0]).path != original.path):
+                    return {"status": "different_path"}
+                if self._rule_backup_visibility_epoch() != epoch:
+                    return {"status": "blocked"}
+                # Never hold an exclusive file handle across a user dialog.
+                with hold_picked_executable(paths[0]) as (image, live):
+                    if not live():
+                        return {"status": "blocked"}
+                    binding = Match.bound(original.path, image.path, image.fingerprint)
+                deadline = time.monotonic() + 90
+                if self._rule_backup_visibility_epoch() != epoch or not self._native_rule_session_confirmation(
+                        "绑定停用规则的本机程序",
+                        f"仅绑定当前选定的本机程序：\n{binding.binding[0]}\n文件变化后须重新核对绑定。"
+                        "\n不会启用规则、修改进程或切换电源计划。继续吗？"):
+                    return {"status": "cancelled"}
+                if (self._rule_backup_visibility_epoch() != epoch or time.monotonic() >= deadline
+                        or self._unknown_state is not False):
+                    return {"status": "blocked"}
+                with hold_picked_executable(binding.binding[0]) as (fresh, live):
+                    if fresh.fingerprint != binding.binding[1] or fresh.path != binding.binding[0]:
+                        return {"status": "changed"}
+                    revised = replace(row, matches=tuple(binding if i == index else match
+                                                         for i, match in enumerate(row.matches)))
+                    updated = RuleBook(book.interval_seconds, tuple(revised if rule.id == rule_id else rule
+                                                                    for rule in book.rules))
+
+                    @contextmanager
+                    def publication():
+                        with self._rule_backup_visibility_guard(epoch) as visible:
+                            if (not visible or self._unknown_state is not False or not live()
+                                    or time.monotonic() >= deadline):
+                                raise ValueError("本机程序或授权已变化。")
+                            yield
+
+                    if not live():
+                        return {"status": "changed"}
+                    value, saved = store.save(updated, expected=raw, publish_guard=publication)
+                return {"status": "bound", "book": draft_book_view(value, saved)}
+            except OSError:
+                return {"status": "unconfirmed"}
+            except _FAILURE:
+                return {"status": "blocked"}
 
     def _append_auto_rule_draft(self, name, candidate, matches, *, condition=None, publish_guard=nullcontext):
         from core.rules.rule_book import DraftRuleStore, MAX_RULES, draft_book_view, parse_book, to_object

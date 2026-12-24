@@ -90,7 +90,8 @@ class RuleDriver:
             if type(source) is not Snapshot:
                 raise TypeError("Invalid snapshot.")
             conditions = saved_conditions(source.rules)
-            if conditions and source.processes is None:
+            if (conditions or any(match.path is not None for rule in source.rules for match in rule.matches)) \
+                    and source.processes is None:
                 raise ValueError("Process evidence unavailable for a conditional rule.")
             decision = plan_tick(self._state, source.rules, source.plans, source.processes, source.now,
                                  conditions=conditions,

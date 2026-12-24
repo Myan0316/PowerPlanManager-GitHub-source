@@ -113,6 +113,7 @@ class LocalRuleSession:
             if reason is not None:
                 return self._view("blocked", reason)
             controller = self._controller
+            public_summary = None
             if action == "select":
                 result = controller.review_selection()
                 shown = result.review
@@ -124,6 +125,12 @@ class LocalRuleSession:
                 title = "启用本次多规则会话"
                 text = ("仅本次运行启用已核对的多规则。下一次检查可能按规则切换电源计划；"
                         "已保存的程序触发和供电条件须同时满足。重启后不会自动启用。继续吗？")
+                if shown is not None:
+                    exact = sorted({m.binding[0] for r in shown.observation.drafts.rules for m in r.matches
+                                    if m.path is not None and m.binding is not None})
+                    if exact:
+                        public_summary = text + f" 本次包含 {len(exact)} 个本机完整路径，具体路径只在原生确认窗口呈现。"
+                        text += "\n\n本机完整路径（文件替换或无法核对时停止调度）：\n" + "\n".join(exact)
             elif action == "stop_keep":
                 result = controller.review_stop()
                 shown = result.stop_review
@@ -149,7 +156,8 @@ class LocalRuleSession:
                 return self._view("blocked", "visible_local_window_required")
             token = uuid4().hex
             self._review = _Review(token, action, shown, self._clock() + 120, epoch, title, text)
-            return self._view("review_ready", result.reason, review_id=token, action=action, summary=text)
+            return self._view("review_ready", result.reason, review_id=token, action=action,
+                              summary=public_summary or text)
         finally:
             self._lock.release()
 

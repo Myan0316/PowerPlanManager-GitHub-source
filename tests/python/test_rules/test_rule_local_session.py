@@ -84,6 +84,78 @@ class LocalRuleSessionTests(unittest.TestCase):
     def arm_fixture(self):
         self.ever_armed = True
 
+    def test_native_path_binding_is_private_not_portable_or_runtime_authority(self):
+        from core.rules.rule_draft_backup import prepare_backup, parse_backup
+        from core.rules.rule_book import DraftRuleStore
+        from desktop.rules import rule_path_binding
+
+        path = r"C:\Local\Game.exe"
+        draft = {"Paths": [path], "FileNames": [], "TargetPlan": B,
+                 "Restore": "previous", "RestorePlan": None, "CooldownSeconds": 8, "IntervalSeconds": 4}
+        saved = self.api.save_auto_rule_path_draft("精确游戏", draft)
+        row = saved["rules"][0]
+        file_dialog = Mock(return_value=[path])
+        api_module.webview.windows[0].create_file_dialog = file_dialog
+        api_module.webview.FileDialog = SimpleNamespace(OPEN=1)
+        digest = ["a" * 64]
+
+        @contextmanager
+        def picked(_):
+            image = SimpleNamespace(path=path, fingerprint=digest[0])
+            yield image, lambda: True
+
+        with patch.object(rule_path_binding, "hold_picked_executable", picked):
+            before = self.api._rule_backup_source().read_bytes()
+            self.dialog.side_effect = lambda *_: False
+            result = self.api.bind_auto_rule_path_locally(row["id"], saved["revision"], 0)
+            self.assertEqual(result["status"], "cancelled")
+            self.assertEqual(self.api._rule_backup_source().read_bytes(), before)
+            def replaced(*_):
+                digest[0] = "b" * 64
+                return True
+            self.dialog.side_effect = replaced
+            result = self.api.bind_auto_rule_path_locally(row["id"], saved["revision"], 0)
+            self.assertEqual(result["status"], "changed")
+            self.assertEqual(self.api._rule_backup_source().read_bytes(), before)
+            self.dialog.side_effect = lambda *_: True
+            result = self.api.bind_auto_rule_path_locally(row["id"], saved["revision"], 0)
+            self.assertEqual(result["status"], "bound")
+            self.assertEqual(result["book"]["rules"][0]["matches"], [
+                {"kind": "path", "value": path.lower(), "bound": True}])
+            self.assertNotIn(digest[0], str(result))
+            _, stored = DraftRuleStore(self.api._rule_backup_source()).read()
+            self.assertEqual(stored.rules[0].matches[0].binding, (path, digest[0]))
+            portable = prepare_backup(stored, "complete").payload
+            self.assertIsNone(parse_backup(portable).book.rules[0].matches[0].binding)
+            self.assertNotIn(digest[0].encode(), portable)
+            review = self.api.review_saved_auto_rule_configuration(True)
+            self.assertNotIn(digest[0], str(review))
+            self.assertFalse(review["activation_available"])
+            self.commands.assert_not_called()
+
+    def test_bound_paths_in_native_enable_dialog_not_renderer_review(self):
+        from core.rules.rule_book import parse_book
+
+        path = r"C:\Local\Game.exe"
+        rule = {"id": "4dddaf3f-8031-496f-bca5-d257c66efc60", "name": "Game", "order": 1,
+                 "enabled": False, "matches": [{"kind": "path", "value": path.lower(),
+                   "binding": {"spelling": path, "fingerprint": "a"*64}}],
+                 "target": B, "restore": "previous", "restore_plan": None, "cooldown": 8}
+        book = parse_book({"version": 1, "interval_seconds": 4, "rules": [rule]})
+        controller = Mock(phase="selected_disabled")
+        controller.review_enable.return_value = SimpleNamespace(status="review_ready", reason="read_only_review",
+            review=SimpleNamespace(observation=SimpleNamespace(drafts=book)))
+        confirm = Mock(return_value=False)
+        session = LocalRuleSession(SimpleNamespace(controller=controller), admitted=lambda: True,
+                                   visible=lambda: True, native_confirm=confirm)
+        view = session.review("enable")
+        self.assertNotIn(path, str(view))
+        self.assertNotIn("a"*64, str(view))
+        self.assertEqual(session.confirm(view["review_id"])["status"], "cancelled")
+        self.assertIn(path, confirm.call_args.args[1])
+        self.assertNotIn("a"*64, confirm.call_args.args[1])
+        controller.enable_session.assert_not_called()
+
     def attach_fixture(self):
         self.api.save_auto_rule_draft("启动游戏", {"Enabled": False, "Processes": ["game.exe"],
                                                 "TargetPlan": B, "CooldownSeconds": 8})

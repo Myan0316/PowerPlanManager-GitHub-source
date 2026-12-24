@@ -130,6 +130,19 @@ class OwnedRuleRuntime:
                 and self._pending.declaration.target == target and self._pending.declaration.expected == expected)
         _needed(power_plans.get_active_plan_id() == expected)
         self._ports._verify_candidate_evidence()
+        if self._ports._path_decision() is True:
+            with self._ports._hold_final_path_evidence() as verify:
+                _needed(power_plans.get_active_plan_id() == expected)
+                _needed(self._profile.verify_caller() is True)
+                verify()
+                _needed(self._profile.verify_caller() is True)
+                self._publish_fence()
+                system.powercfg("/setactive", target)
+                # Keep the native process/image leases through the actual
+                # independent read-back. The driver's original read still
+                # separately confirms the pending durable record.
+                _needed(power_plans.get_active_plan_id() == target)
+            return
         # The external plan query and candidate re-read can be slow; only fresh matching-process
         # evidence after it may authorize entry or restore. These sequential
         # Windows observations are not an atomic compare-and-swap.
@@ -197,8 +210,7 @@ class DesktopOwnedRuleSetup:
                     candidate_store = RuleCandidateStore(data_directory() / CANDIDATE)
                     revision, candidate = candidate_store.read()
                     _needed(revision is not None and candidate is not None and
-                            review_activation(candidate, power_plans.list_plans())["status"] == "review_ready"
-                            and all(m.path is None for rule in candidate.rules for m in rule.matches))
+                            review_activation(candidate, power_plans.list_plans())["status"] == "review_ready")
                     _needed(candidate_store.read() == (revision, candidate))
             if new:
                 @contextmanager

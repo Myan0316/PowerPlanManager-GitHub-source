@@ -209,22 +209,46 @@ class NativeRuleRuntimePorts:
         self._assert_guard()
         if self._process_evidence is None:
             raise ValueError("Process membership for this decision is unavailable.")
-        watched, matched, condition, instance = self._process_evidence
         fresh = self._observe_rule_inputs(self._candidate_evidence[1])
+        self._check_process_evidence(fresh)
+
+    def _check_process_evidence(self, fresh):
+        watched, matched, condition, instance, signature = self._process_evidence
         if fresh.rows is None or watched.intersection(_observations(fresh.rows)) != matched:
             raise ValueError("Relevant process membership changed after the rule decision.")
-        if fresh.conditions != condition or fresh.focused_instance != instance:
+        if (fresh.conditions != condition or fresh.focused_instance != instance
+                or fresh.path_signature != signature):
             raise ValueError("Relevant rule conditions changed after the rule decision.")
+
+    def _path_decision(self):
+        return self._process_evidence is not None and self._process_evidence[4] is not None
+
+    @contextmanager
+    def _hold_final_path_evidence(self):
+        self._assert_guard()
+        self._verify_candidate_evidence()
+        with self._rule_observer.hold_paths(self._candidate_evidence[1].rules) as (fresh, still_valid):
+            self._check_process_evidence(fresh)
+
+            def verify():
+                self._verify_candidate_evidence()
+                if still_valid() is not True:
+                    raise ValueError("Exact executable evidence changed.")
+
+            yield verify
 
     def _verify_conditional_decision(self):
         # Ordinary focus changes should not typically produce pending recovery.
         # The post-publication check remains necessary because durability may
         # take longer than a single foreground or power transition.
-        if self._process_evidence is not None and self._process_evidence[2] is not None:
+        if self._process_evidence is not None and (self._process_evidence[2] is not None or self._path_decision()):
             self._verify_candidate_evidence()
             self._verify_process_evidence()
 
     def _submit_unprivileged(self, target, expected):
+        if self._path_decision():
+            with self._hold_final_path_evidence() as verify:
+                return activate_unprivileged(target, expected, before_submit=verify)
         if self._process_evidence is not None and self._process_evidence[2] is not None:
             return activate_unprivileged(target, expected, before_submit=self._verify_conditional_decision)
         return activate_unprivileged(target, expected)
@@ -260,14 +284,14 @@ class NativeRuleRuntimePorts:
             self._inventory_generation += 1
         # These are the exact decision rows, not a neighboring scan. The
         # controller only accepts canonical disabled drafts and turns all
-        # their rules on in-memory; exact-path rules remain unsupported.
+        # their rules on in-memory; path evidence must come from native reads.
         self._process_evidence = None
         if running is not None and book is not None:
             patterns = tuple(match for rule in book.rules for match in rule.matches)
-            if patterns and all(match.path is None for match in patterns):
+            if patterns and (all(match.path is None for match in patterns) or inputs.path_signature is not None):
                 watched = frozenset(match.name for match in patterns)
                 self._process_evidence = (watched, watched.intersection(_observations(running)),
-                                          inputs.conditions, inputs.focused_instance)
+                                          inputs.conditions, inputs.focused_instance, inputs.path_signature)
         return SessionSnapshot(revision, book, rows, LiveEvidence(
             "legacy", self._legacy_generation, self._inventory_generation, unknown, legacy_round,
         ), running, self._clock(), pending, inputs.conditions)
@@ -424,6 +448,15 @@ class JournaledRuleRuntime:
         if power_plans.get_active_plan_id() != expected_active:
             raise ValueError("Active plan changed during journal publication.")
         self._ports._verify_candidate_evidence()
+        if self._ports._path_decision():
+            with self._ports._hold_final_path_evidence() as verify:
+                if power_plans.get_active_plan_id() != expected_active:
+                    raise ValueError("Active plan changed before exact rule submission.")
+                verify()
+                system.powercfg("/setactive", target)
+                if power_plans.get_active_plan_id() != target:
+                    raise ValueError("Exact rule submission read-back did not match.")
+            return
         self._ports._verify_process_evidence()
         system.powercfg("/setactive", target)
 

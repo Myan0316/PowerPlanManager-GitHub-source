@@ -1320,7 +1320,7 @@ function geometry(scale) {
     const configOrder = settingsDialog.getByRole("list",{name:"配置审查优先顺序"});
     await configOrder.getByText(/优先级 1 · 晚间游戏/).waitFor();
     await configOrder.getByText(/优先级 2 · 备用游戏草稿/).waitFor();
-    await configOrder.getByText(/当前只读取进程文件名，不能核对完整路径/).waitFor();
+    await configOrder.getByText(/未完成完整路径的本机绑定，不能启用或降级为同名匹配/).waitFor();
     await configOrder.getByText("指定恢复计划缺失或未选。",{exact:true}).waitFor();
     assert.equal(await settingsDialog.getByText("本次快照 · 假设开启新一轮",{exact:true}).count(),1);
     assert.deepEqual(await read("configReviews"),[true]);
@@ -2828,7 +2828,19 @@ function geometry(scale) {
           return stored;
         };
         // Enables the existing independent editor, not the runtime.
-        bridge.save_auto_rule_path_draft = async () => { throw Error("not used"); };
+        bridge.save_auto_rule_path_draft = async (name,draft) => {
+          fixture.ruleDrafts.push({id:"00000000-0000-4000-8000-000000000299",order:fixture.ruleDrafts.length+1,
+            name, enabled:false, target:draft.TargetPlan, restore:draft.Restore, restore_plan:draft.RestorePlan,
+            cooldown:draft.CooldownSeconds,matches:draft.Paths.map(value=>({kind:"path",value:value.toLowerCase()}))});
+          fixture.draftRevision++;
+          return {status:"saved",activation_available:false,...await bridge.list_auto_rule_drafts()};
+        };
+        bridge.bind_auto_rule_path_locally = async (id,revision,index) => {
+          fixture.boundPathRequest = [id,revision,index];
+          fixture.ruleDrafts.find(row=>row.id===id).matches[index].bound=true;
+          fixture.draftRevision++;
+          return {status:"bound",book:await bridge.list_auto_rule_drafts()};
+        };
         bridge.update_auto_rule_draft_locally = async (id, revision, name, input) => {
           const draft = fixture.ruleDrafts.find(row => row.id === id);
           fixture.conditionEdited = structuredClone(input.Condition);
@@ -2866,6 +2878,16 @@ function geometry(scale) {
       assert.equal(await editSupply.inputValue(),"ac");
       await editor.getByRole("button",{name:"另存为独立草稿副本",exact:true}).click();
       await rows.getByText(/前台游戏 副本.*应用在前台.*仅插电/).waitFor();
+      await editor.getByText("按完整 EXE 路径建立草稿",{exact:true}).click();
+      await editor.getByRole("textbox",{name:"草稿名称",exact:true}).fill("完整路径");
+      await editor.getByRole("textbox",{name:"完整 EXE 路径（每行一个）",exact:true}).fill("C:\\Game\\game.exe");
+      await editor.getByRole("combobox",{name:"草稿目标计划",exact:true}).selectOption(
+        await conditionsPage.evaluate(()=>fixture.plans[1].id));
+      await editor.getByRole("button",{name:"另存为完整路径草稿",exact:true}).click();
+      await rows.getByText(/未绑定 game.exe/).waitFor();
+      await rows.getByRole("button",{name:"绑定 c:\\game\\game.exe",exact:true}).click();
+      await rows.getByText(/已绑定 game.exe/).waitFor();
+      assert.equal((await conditionsPage.evaluate(()=>fixture.boundPathRequest)).at(-1),0);
       assert.deepEqual(await conditionsPage.evaluate(()=>[fixture.rules,fixture.writes,fixture.settings.AutoSwitch.Enabled]),
         [[],[],false]);
       await conditionsPage.close();

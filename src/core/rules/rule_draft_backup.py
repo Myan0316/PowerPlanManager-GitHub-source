@@ -57,7 +57,7 @@ def prepare_backup(book, scope):
     data = None
     if chosen:
         wrapper = {"format": FORMAT, "version": VERSION, "scope": scope,
-                   "drafts": to_object(RuleBook(book.interval_seconds, chosen))}
+                   "drafts": to_object(RuleBook(book.interval_seconds, chosen), portable=True)}
         data = (json.dumps(wrapper, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         if len(data) > MAX_BYTES:
             raise ValueError("草稿备份超过大小限制。")
@@ -83,7 +83,8 @@ def parse_backup(raw):
         book = parse_book(wrapper["drafts"])
     except (TypeError, ValueError, RecursionError):
         raise InvalidBackup("invalid_backup") from None
-    if not book.rules or any(rule.enabled for rule in book.rules):
+    if (not book.rules or any(rule.enabled for rule in book.rules)
+            or any(match.binding is not None for rule in book.rules for match in rule.matches)):
         raise InvalidBackup("invalid_backup")
     if scope == "redacted" and any(rule.name != f"规则 {rule.order}" or any(m.path for m in rule.matches)
                                    for rule in book.rules):

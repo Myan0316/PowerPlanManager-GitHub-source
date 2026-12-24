@@ -227,6 +227,76 @@ class RuntimePortTests(unittest.TestCase):
             self.assertEqual(self.calls[-2:], [("begin", A, B), ("unknown", A)])
             self.assertEqual(self.write.call_count, 2)
 
+    def test_bound_path_foreground_uses_that_process_and_final_held_path_proof(self):
+        from core.rules.rule_book import to_object
+        from desktop.rules import rule_observations as observations
+        from desktop.rules import rule_path_observation as exact
+
+        a, b = r"C:\Game\game.exe", r"C:\Other\game.exe"
+        value = to_object(self.book)
+        value["rules"][0]["matches"] = [{"kind": "path", "value": a.lower(),
+                                         "binding": {"spelling": a, "fingerprint": "a"*64}}]
+        value["rules"][0]["condition"] = {"app_match": "foreground", "power": "ac"}
+        self.book = parse_book(value)
+        native = Mock()
+        native.current.return_value = (20, 21, 22)
+        native.open.side_effect = lambda _rights, _inherit, pid: pid + 100
+        native.pid.side_effect = lambda handle: handle - 100
+        native.wait.return_value = 0x102
+        native.close.return_value = True
+        names = {12: "game.exe", 22: "game.exe"}
+        identified = {12: a, 22: b}
+        identities = {a: "a"*64, b: "b"*64}
+        def times(handle, created, *_):
+            created._obj.dwLowDateTime = handle
+            return True
+        native.times.side_effect = times
+        native.identify.side_effect = lambda handle, hwnd, name: (*hwnd, handle)
+        self.runtime._rule_observer = observations.RuleConditionReader(lambda: native)
+        eligible = Mock()
+        eligible.path.side_effect = lambda handle, caller, pid: identified[pid]
+        def pinned(_kernel, path):
+            captured = identities[path]
+            return Mock(path=path, fingerprint=captured,
+                        matches_process=lambda handle: identities[path] == captured
+                          and identified[handle - 100] == path, close=lambda: True)
+        now = [0.0]
+        self.runtime._clock = lambda: now[0]
+        active = {"source": "ac", "battery_present": True}
+        self.write.side_effect = activate_unprivileged
+        def write(_arg, target):
+            self.active = target
+        with (patch.object(exact.token, "_windows_apis", return_value=Mock()),
+              patch.object(exact, "ordinary_caller", return_value="verified caller"),
+              patch.object(exact, "_Eligibility", return_value=eligible),
+              patch.object(exact, "PinnedLocalExecutable", side_effect=pinned),
+              patch.object(ports.processes, "_snapshot", side_effect=lambda: dict(names)),
+              patch.object(exact.system_power, "read", side_effect=lambda: dict(active)),
+              patch.object(ports.system, "powercfg", side_effect=write) as cmd):
+            self.enable()
+            # The foreground B is not the matched background A, even
+            # though both have the same executable basename.
+            self.assertEqual(self.controller.tick().status, "idle")
+            cmd.assert_not_called()
+            native.current.return_value = (10, 11, 12)
+            identified[22] = None
+            self.assertEqual(self.controller.tick().reason, "snapshot_unavailable")
+            cmd.assert_not_called()
+            identified[22] = b
+            self.assertEqual(self.controller.tick().status, "applied")
+            cmd.assert_called_once_with("/setactive", B)
+            native.current.return_value = (20, 21, 22)
+            self.assertEqual(self.controller.tick().reason, "conditions_not_met")
+            now[0] = 20.0
+            def during_active_read():
+                if self.pending:
+                    identities[a] = "c"*64
+                return self.active
+            self.read.side_effect = during_active_read
+            self.assertEqual(self.controller.tick().reason, "write_outcome_unknown")
+            cmd.assert_called_once_with("/setactive", B)
+            self.assertEqual(self.active, B)
+
     def test_bridge_uses_real_unprivileged_expected_active_path(self):
         from core.platform import system
 

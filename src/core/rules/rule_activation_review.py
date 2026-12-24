@@ -44,21 +44,36 @@ def review_activation(book, plans):
         return result
     if any(rule.enabled for rule in normalized.rules):
         return result
-    canonical = to_object(normalized)
+    canonical = to_object(normalized, public=True)
     result.update(version=canonical["version"], interval_seconds=normalized.interval_seconds)
     if not canonical["rules"]:
         return {**result, "reason": "empty_book"}
 
     inventory, active = _inventory(plans)
     reviewed = []
+    bindings = {}
+    conflicts = set()
+    for rule in normalized.rules:
+        for match in rule.matches:
+            if match.path is not None:
+                if match.path in bindings and bindings[match.path] != match.binding:
+                    conflicts.add(match.path)
+                bindings[match.path] = match.binding
     for row in canonical["rules"]:
         target = row["target"]
         restore = row["restore_plan"] if row["restore"] == "plan" else None
         findings = []
         if not row["matches"]:
             findings.append("missing_match")
-        if any(match["kind"] == "path" for match in row["matches"]):
+        if any(match["kind"] == "path" and match.get("bound") is not True for match in row["matches"]):
             findings.append("path_matching_unavailable")
+        exact = [m["value"] for m in row["matches"] if m["kind"] == "path"]
+        names = {m["value"] for m in row["matches"] if m["kind"] == "name"}
+        if (any(m.get("bound") is True for m in row["matches"]) and
+                (conflicts.intersection(exact) or any(path.rsplit("\\", 1)[-1] in names for path in exact))):
+            findings.append("path_match_conflict")
+        if exact and len(bindings) > 16:
+            findings.append("too_many_bound_paths")
         if target is None or (inventory is not None and target not in inventory):
             findings.append("missing_target")
         if row["restore"] == "plan" and (

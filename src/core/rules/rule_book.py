@@ -54,15 +54,21 @@ def _parse_rule(row):
         raise ValueError("启用状态或应用列表无效。")
     matches = []
     for match in raw:
-        if type(match) is not dict or set(match) != {"kind", "value"}:
+        if type(match) is not dict or set(match) not in ({"kind", "value"}, {"kind", "value", "binding"}):
             raise ValueError("匹配项只接受 kind 与 value。")
-        if match["kind"] == "name":
+        if match["kind"] == "name" and "binding" not in match:
             matches.append(Match.filename(match["value"]))
         elif match["kind"] == "path":
-            matches.append(Match.exact(match["value"]))
+            if "binding" in match:
+                binding = match["binding"]
+                if type(binding) is not dict or binding.keys() != {"spelling", "fingerprint"}:
+                    raise ValueError("完整路径的本机绑定字段无效。")
+                matches.append(Match.bound(match["value"], binding["spelling"], binding["fingerprint"]))
+            else:
+                matches.append(Match.exact(match["value"]))
         else:
             raise ValueError("匹配方式无效。")
-    if len(set(matches)) != len(matches):
+    if len({(match.name, match.path) for match in matches}) != len(matches):
         raise ValueError("规则含重复匹配。")
     target = _guid(row["target"], "目标计划", optional=True)
     restore_plan = _guid(row["restore_plan"], "恢复计划", optional=True)
@@ -88,11 +94,21 @@ def parse_book(data):
     return RuleBook(_integer(data["interval_seconds"], 3, 5, "扫描秒数"), rules)
 
 
-def to_object(book):
+def to_object(book, *, public=False, portable=False):
+    def serialized(match):
+        if match.path is None:
+            return {"kind": "name", "value": match.name}
+        value = {"kind": "path", "value": match.path}
+        if match.binding is not None and not portable:
+            if public:
+                value["bound"] = True
+            else:
+                value["binding"] = {"spelling": match.binding[0], "fingerprint": match.binding[1]}
+        return value
+
     return {"version": VERSION, "interval_seconds": book.interval_seconds, "rules": [
         {"id": row.id, "name": row.name, "enabled": row.enabled, "order": row.order,
-         "matches": [{"kind": "path", "value": match.path} if match.path is not None
-                     else {"kind": "name", "value": match.name} for match in row.matches],
+         "matches": [serialized(match) for match in row.matches],
          "target": row.target, "restore": row.restore, "restore_plan": row.restore_plan,
          "cooldown": row.cooldown,
          **({"condition": {"app_match": row.condition.app_match, "power": row.condition.power}}
@@ -101,7 +117,7 @@ def to_object(book):
 
 def draft_book_view(raw, book):
     """An opaque revision for edits, based on the exact document just read."""
-    return {**to_object(book), "revision": None if raw is None else sha256(raw).hexdigest()}
+    return {**to_object(book, public=True), "revision": None if raw is None else sha256(raw).hexdigest()}
 
 
 def move_draft(book, rule_id, direction):

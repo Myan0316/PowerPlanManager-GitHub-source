@@ -28,6 +28,7 @@ class ConditionSnapshot:
     foreground_name: str | None = None
     source: str | None = None
     battery_present: bool | None = None
+    foreground_path: str | None = None
 
 
 def observe_supply(snapshot):
@@ -73,7 +74,9 @@ def evaluate_condition(rule, observed, condition, evidence, match):
             elif observed is None or focus not in observed:
                 app, names = "unverified", []
             else:
-                app, names = match(rule, {focus: observed[focus]})
+                # One foreground process, never all same-name processes.
+                # A synthetic/name-only foreground sample has no path proof.
+                app, names = match(rule, {focus: [evidence.foreground_path]})
         elif app != "not_running":
             app, names = "unverified", []
     power = power_condition(condition.power, evidence)
