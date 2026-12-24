@@ -10,7 +10,6 @@ from hashlib import sha256
 import json
 
 from desktop.scheduling import local_initial_affinity_image as image
-from desktop.scheduling.local_initial_affinity_win import _bind_kernel
 
 
 class _Basic(C.Structure):
@@ -38,7 +37,7 @@ def _fingerprint(k, selected, process):
 class ApplicationImage:
     def __init__(self, native, process, path):
         self._k = native._apis.kernel
-        _bind_kernel(self._k)
+        image._bind_readonly_kernel(self._k)
         try:
             self._selected = image._open_image(self._k, path, require_close=True)
         except image._CleanupUnconfirmed:

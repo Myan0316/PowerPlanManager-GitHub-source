@@ -20,6 +20,30 @@ _OFFLINE, _RECALL_ATTRIBUTES, _RECALL_DATA = 0x1000, 0x40000, 0x400000
 _DISALLOWED_ATTRIBUTES = _REPARSE | _OFFLINE | _RECALL_ATTRIBUTES | _RECALL_DATA
 
 
+def _bind_readonly_kernel(k):
+    """Bind only the native queries needed for local executable identity.
+
+    The file handle is opened for reading; SetFilePointerEx moves that
+    handle's read position. No process creation, affinity writes, or
+    launcher-specific DLL search policy is available through this binder.
+    """
+    _W = C.c_wchar_p
+    pu = C.POINTER(_U32)
+    for name, result, args in (
+        ("CreateFileW", _P, (_W, _U32, _U32, _P, _U32, _U32, _P)),
+        ("GetFileType", _U32, (_P,)),
+        ("GetDriveTypeW", _U32, (_W,)),
+        ("GetVolumeInformationByHandleW", _BOOL, (_P, _W, _U32, pu, pu, pu, _W, _U32)),
+        ("GetFinalPathNameByHandleW", _U32, (_P, _W, _U32, _U32)),
+        ("GetFileInformationByHandleEx", _BOOL, (_P, _BOOL, _P, _U32)),
+        ("SetFilePointerEx", _BOOL, (_P, C.c_int64, C.POINTER(C.c_int64), _U32)),
+        ("ReadFile", _BOOL, (_P, _P, _U32, pu, _P)),
+        ("QueryFullProcessImageNameW", _BOOL, (_P, _U32, _W, pu)),
+    ):
+        proc = getattr(k, name)
+        proc.restype, proc.argtypes = result, args
+
+
 class _Rejected(Exception):
     """One of the required observations was unavailable or unsupported."""
 

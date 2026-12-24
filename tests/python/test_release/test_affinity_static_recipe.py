@@ -51,6 +51,7 @@ class AffinityStaticRecipeTests(unittest.TestCase):
                 "import affinity_launcher",
                 "from desktop.scheduling.local_initial_affinity_host import main",
                 "from desktop import local_initial_affinity_win",
+                "from desktop.scheduling.local_initial_affinity_win import _bind_kernel",
                 "from desktop import local_initial_affinity_selector",
                 'launch = import_module("desktop.scheduling.local_initial_affinity_host")',
                 "def run_local_initial_affinity_once(): pass",

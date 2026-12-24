@@ -75,21 +75,14 @@ def _bind(dll, name, result, *args):
 
 
 def _bind_kernel(k):
-    pu, ps, pm = C.POINTER(_U32), C.POINTER(_U16), C.POINTER(_MASK)
+    image._bind_readonly_kernel(k)
+    ps, pm = C.POINTER(_U16), C.POINTER(_MASK)
     for name, result, args in (
         ("GetActiveProcessorGroupCount", _U16, ()),
         ("GetProcessGroupAffinity", _I32, (_P, ps, ps)),
         ("GetProcessAffinityMask", _I32, (_P, pm, pm)),
         ("SetProcessAffinityMask", _I32, (_P, _MASK)),
         ("IsProcessInJob", _I32, (_P, _P, C.POINTER(_I32))),
-        ("CreateFileW", _P, (_W, _U32, _U32, _P, _U32, _U32, _P)),
-        ("GetFileType", _U32, (_P,)),
-        ("GetDriveTypeW", _U32, (_W,)),
-        ("GetVolumeInformationByHandleW", _I32, (_P, _W, _U32, pu, pu, pu, _W, _U32)),
-        ("GetFinalPathNameByHandleW", _U32, (_P, _W, _U32, _U32)),
-        ("GetFileInformationByHandleEx", _I32, (_P, _I32, _P, _U32)),
-        ("SetFilePointerEx", _I32, (_P, C.c_int64, C.POINTER(C.c_int64), _U32)),
-        ("ReadFile", _I32, (_P, _P, _U32, pu, _P)),
         ("GetSystemDirectoryW", _U32, (_W, _U32)),
         ("SetDllDirectoryW", _I32, (_W,)),
         ("CreateProcessW", _I32, (_W, _W, _P, _P, _I32, _U32, _P, _W,
@@ -97,7 +90,6 @@ def _bind_kernel(k):
         ("WaitForSingleObject", _U32, (_P, _U32)),
         ("GetProcessId", _U32, (_P,)),
         ("GetProcessTimes", _I32, (_P,) + (C.POINTER(_FileTime),) * 4),
-        ("QueryFullProcessImageNameW", _I32, (_P, _U32, _W, pu)),
     ):
         _bind(k, name, result, *args)
 
