@@ -503,6 +503,27 @@ const preferences = (() => {
       element("p", "使用与分发条款见随附的 LICENSE.txt。第三方许可见随附的 licenses 目录。", "muted"));
   }
 
+  function syncSettingsIndicator() {
+    const nav = el("settings-nav");
+    if (!nav) return;
+    let ind = nav.querySelector(".settings-nav-indicator");
+    if (!ind) {
+      ind = document.createElement("span");
+      ind.className = "settings-nav-indicator";
+      ind.setAttribute("aria-hidden", "true");
+      nav.prepend(ind);
+      nav.classList.add("has-indicator");
+    }
+    const activeBtn = nav.querySelector('button[aria-pressed="true"]');
+    if (!activeBtn || !activeBtn.offsetHeight) {
+      ind.classList.remove("ready");
+      return;
+    }
+    ind.style.height = activeBtn.offsetHeight + "px";
+    ind.style.transform = `translateY(${activeBtn.offsetTop}px)`;
+    ind.classList.add("ready");
+  }
+
   function navigate(next, force = false) {
     if (!force && (tab === next || !mayLeave())) return;
     disposeRuleViews();
@@ -510,10 +531,16 @@ const preferences = (() => {
     tab = next;
     dialog().dataset.detail = String(!!tab);
     el("settings-title").textContent = narrow.matches && tab ? titles[tab] : "设置";
-    for (const b of el("settings-nav").children) b.setAttribute("aria-pressed", String(b.dataset.tab === next));
+    for (const b of el("settings-nav").querySelectorAll("button[data-tab]")) {
+      b.setAttribute("aria-pressed", String(b.dataset.tab === next));
+    }
+    requestAnimationFrame?.(syncSettingsIndicator);
     note();
     body().replaceChildren();
     body().scrollTop = 0;
+    body().classList.remove("pref-entering");
+    void body().offsetWidth;
+    body().classList.add("pref-entering");
     actions().replaceChildren();
     el("preference-title").textContent = titles[tab] || "";
     if (!tab) return;

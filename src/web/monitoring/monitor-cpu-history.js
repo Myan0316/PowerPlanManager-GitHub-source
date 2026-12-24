@@ -79,6 +79,17 @@ window.monitorCpuHistory = (() => {
   const firstTime = document.getElementById("monitor-cpu-history-first");
   const lastTime = document.getElementById("monitor-cpu-history-last");
   const single = document.getElementById("monitor-cpu-history-single");
+  const areaPath = document.getElementById("monitor-cpu-history-area");
+  const linePath = document.getElementById("monitor-cpu-history-line");
+  const livePill = document.getElementById("monitor-cpu-history-live");
+  const kpiBox = document.getElementById("monitor-cpu-history-kpis");
+  const kpiNow = document.getElementById("cpu-kpi-now");
+  const kpiAvg = document.getElementById("cpu-kpi-avg");
+  const kpiMax = document.getElementById("cpu-kpi-max");
+  const kpiMin = document.getElementById("cpu-kpi-min");
+  const hoverLine = document.getElementById("monitor-cpu-history-hover-line");
+  const tooltip = document.getElementById("monitor-cpu-history-tooltip");
+  const plotSvg = chart?.querySelector?.("svg");
   const svg = "http://www.w3.org/2000/svg";
   const labels = {
     waiting: "等待本次打开后的有效读数。",
@@ -88,7 +99,7 @@ window.monitorCpuHistory = (() => {
     source: "无法核对单处理器组的读数来源，未保留记录。",
     unverified: "读数不一致，已清空本次记录。",
   };
-  let scope, reducer = createMonitorCpuHistory();
+  let scope, reducer = createMonitorCpuHistory(), lastPoints = [], lastCoords = [];
   const comparisonOpen = () => page.dataset.comparisonOpen === "true";
   const shown = () => !!scope && !page.hidden && !comparisonOpen() &&
     window.desktopVisible !== false && !document.hidden && document.hasFocus?.() !== false;
@@ -104,19 +115,82 @@ window.monitorCpuHistory = (() => {
     stamp.textContent = date.toLocaleTimeString();
   }
 
+  function clearHover() {
+    if (hoverLine) hoverLine.hidden = true;
+    if (tooltip) tooltip.hidden = true;
+  }
+
+  function renderKpis(points) {
+    if (!kpiBox) return;
+    if (!points.length) {
+      kpiBox.hidden = true;
+      return;
+    }
+    const latest = points.at(-1).value;
+    let sum = 0, max = -Infinity, min = Infinity;
+    for (const p of points) {
+      sum += p.value;
+      if (p.value > max) max = p.value;
+      if (p.value < min) min = p.value;
+    }
+    const avg = sum / points.length;
+    kpiBox.hidden = false;
+    if (kpiNow) kpiNow.textContent = latest.toFixed(1) + "%";
+    if (kpiAvg) kpiAvg.textContent = avg.toFixed(1) + "%";
+    if (kpiMax) kpiMax.textContent = max.toFixed(1) + "%";
+    if (kpiMin) kpiMin.textContent = min.toFixed(1) + "%";
+  }
+
   function renderChart(points) {
+    lastPoints = points;
+    const coords = projectMonitorCpuHistory(points);
+    lastCoords = coords;
     chart.hidden = !points.length;
     single.hidden = points.length !== 1;
     lastTime.hidden = points.length < 2;
     writeTime(firstTime, points[0]);
     writeTime(lastTime, points.length > 1 ? points.at(-1) : null);
-    marks.replaceChildren(...projectMonitorCpuHistory(points).map(({x, y}) => {
+    if (linePath && areaPath) {
+      if (coords.length >= 2) {
+        const lineD = coords.map((c, i) => (i ? "L" : "M") + c.x.toFixed(2) + " " + c.y.toFixed(2)).join(" ");
+        linePath.setAttribute("d", lineD);
+        areaPath.setAttribute("d", `${lineD} L${coords.at(-1).x.toFixed(2)} 53 L${coords[0].x.toFixed(2)} 53 Z`);
+      } else {
+        linePath.setAttribute("d", "");
+        areaPath.setAttribute("d", "");
+      }
+    }
+    if (!coords.length) clearHover();
+    marks.replaceChildren(...coords.map(({x, y}) => {
       const dot = document.createElementNS(svg, "path");
       dot.setAttribute("vector-effect", "non-scaling-stroke");
       // A round cap on a zero-length path stays the same size on narrow windows.
       dot.setAttribute("d", "M" + x.toFixed(2) + " " + y.toFixed(2) + "h0");
       return dot;
     }));
+  }
+
+  if (plotSvg && hoverLine && tooltip) {
+    plotSvg.addEventListener("pointermove", e => {
+      if (!lastCoords.length) return;
+      const rect = plotSvg.getBoundingClientRect();
+      if (!rect.width) return;
+      const svgX = ((e.clientX - rect.left) / rect.width) * 320;
+      let bestIdx = 0, bestDist = Infinity;
+      for (let i = 0; i < lastCoords.length; i++) {
+        const d = Math.abs(lastCoords[i].x - svgX);
+        if (d < bestDist) { bestDist = d; bestIdx = i; }
+      }
+      const c = lastCoords[bestIdx], p = lastPoints[bestIdx];
+      hoverLine.setAttribute("x1", c.x.toFixed(2));
+      hoverLine.setAttribute("x2", c.x.toFixed(2));
+      hoverLine.hidden = false;
+      const pctX = Math.max(12, Math.min(88, (c.x / 320) * 100));
+      tooltip.style.left = pctX + "%";
+      tooltip.textContent = `${new Date(p.at).toLocaleTimeString()} · ${p.value.toFixed(1)}%`;
+      tooltip.hidden = false;
+    });
+    plotSvg.addEventListener("pointerleave", clearHover);
   }
 
   function render({points, state}) {
@@ -127,15 +201,26 @@ window.monitorCpuHistory = (() => {
     status.textContent = labels[state] ?? (state === "duplicate"
       ? "尚无新样本 · 现有 " + points.length + " 条"
       : points.length + " 条 · Windows 系统计时（单处理器组）");
+    if (livePill) {
+      if (points.length && !details.hidden) {
+        livePill.textContent = points.at(-1).value.toFixed(1) + "%";
+        livePill.hidden = false;
+      } else {
+        livePill.hidden = true;
+      }
+    }
     if (details.hidden || !details.open || !points.length) {
+      renderKpis([]);
       renderChart([]);
       list.replaceChildren();
       list.hidden = true;
       return;
     }
+    renderKpis(points);
     renderChart(points);
     list.replaceChildren(...points.slice().reverse().map(point => {
       const item = document.createElement("li"), stamp = document.createElement("time");
+      item.style.setProperty("--pct", Math.min(100, Math.max(0, point.value)).toFixed(1) + "%");
       writeTime(stamp, point);
       item.append(stamp, document.createTextNode(" · " + point.value.toFixed(1) + "%"));
       return item;

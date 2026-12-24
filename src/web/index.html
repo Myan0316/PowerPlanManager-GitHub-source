@@ -3,11 +3,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>电源计划管理器</title>
+<link rel="stylesheet" href="shell/tokens.css">
 <link rel="stylesheet" href="shell/styles.css">
 <link rel="stylesheet" href="shell/workspace.css">
 <link rel="stylesheet" href="power/parameters.css">
 <link rel="stylesheet" href="settings/preferences.css">
 <link rel="stylesheet" href="scheduling/cpu-topology.css">
+<link rel="stylesheet" href="scheduling/process-allocator.css">
 <link rel="stylesheet" href="shell/navigation.css">
 <link rel="stylesheet" href="shell/normal-design.css">
 <link rel="stylesheet" href="shell/professional-design.css">
@@ -21,7 +23,7 @@
     <button id="mode-normal" aria-pressed="true">普通模式</button>
     <button id="mode-pro" aria-pressed="false">专业模式</button>
   </div>
-  <div class="utility" id="global-utility"><button id="draft-assistant" data-tool="draft-assistant" aria-haspopup="dialog" hidden>辅助定制</button><button id="settings-button" data-tool="settings" aria-haspopup="dialog"><svg class="settings-mark" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2m10-10 2-2"/></svg>设置</button><span id="professional-header-plan"></span></div>
+  <div class="utility" id="global-utility"><button id="draft-assistant" data-tool="draft-assistant" aria-haspopup="dialog" hidden>辅助定制</button><span id="professional-header-plan"></span><button id="settings-button" data-tool="settings" aria-haspopup="dialog"><svg class="settings-mark" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2m10-10 2-2"/></svg>设置</button></div>
 </header>
 <main>
   <div class="feedback">
@@ -39,7 +41,7 @@
     <button type="button" id="show-monitor" data-workspace="monitor" aria-controls="monitor-view"><svg aria-hidden="true"><use href="#icon-monitor"/></svg>硬件监控</button>
     <button type="button" data-workspace="processes" aria-controls="pro-processes"><svg aria-hidden="true"><use href="#icon-chip"/></svg>进程工具</button>
     <div id="pro-settings-slot"></div>
-    <div class="workspace-nav-note"><b>进程工具目前只读</b><span>可查优先级和默认 CPU Set</span></div>
+    <div class="workspace-nav-note"><b>进程核心分配</b><span>支持分组管理、软偏好与硬绑定</span></div>
   </nav>
   <section id="normal-view" aria-labelledby="scenario-title">
     <div class="scenario-heading">
@@ -223,17 +225,16 @@
     </div>
   </section>
   <section id="pro-processes" class="workspace-page" aria-labelledby="pro-processes-title" hidden>
-    <h1 id="pro-processes-title" tabindex="-1">进程工具</h1>
-    <p>这里只读取当前信息，不调整进程设置。</p>
-    <div class="workspace-tasks">
-      <div class="workspace-task"><h2>认识本机的 CPU 拓扑</h2><p>查看处理器组、物理核心、逻辑处理器及 SMT。</p>
-        <button type="button" id="process-cpu-topology" aria-haspopup="dialog">查看 CPU 拓扑</button></div>
-      <div class="workspace-task"><h2>检查一个正在运行的应用</h2><p>选一个可见窗口，查看优先级、默认 CPU Set 或 Windows 允许该进程使用的逻辑处理器。</p>
-        <button type="button" id="process-app-priority" aria-haspopup="dialog">读取应用进程信息</button></div>
-      <div class="workspace-task"><h2>排查睡眠问题</h2><p>先看最近何时进入睡眠和唤醒，再检查当前的睡眠条件。</p>
-        <button type="button" id="open-sleep-wake-timeline" aria-haspopup="dialog">查看睡眠和唤醒记录</button>
-        <button type="button" data-task-tool="diagnostics" aria-haspopup="dialog">浏览诊断信息</button></div>
+    <div class="pa-header">
+      <h1 id="pro-processes-title" tabindex="-1">进程核心分配</h1>
+      <div class="pa-legacy-tools" role="toolbar" aria-label="诊断与只读工具">
+        <button type="button" id="process-cpu-topology" aria-haspopup="dialog">查看 CPU 拓扑</button>
+        <button type="button" id="process-app-priority" aria-haspopup="dialog">读取应用进程信息</button>
+        <button type="button" id="open-sleep-wake-timeline" aria-haspopup="dialog">睡眠和唤醒记录</button>
+        <button type="button" data-task-tool="diagnostics" aria-haspopup="dialog">浏览诊断信息</button>
+      </div>
     </div>
+    <div id="process-allocator-root" style="display:flex;flex:1 1 0;min-height:0"></div>
   </section>
   <dialog id="sleep-wake-timeline" aria-labelledby="sleep-wake-title" aria-describedby="sleep-wake-note">
     <h2 id="sleep-wake-title" tabindex="-1" autofocus>睡眠和唤醒记录</h2>
@@ -278,16 +279,39 @@
       <span id="sample-time" class="muted"></span></div>
     <section id="monitor" aria-label="实时硬件状态" tabindex="0"></section>
     <details id="monitor-cpu-history" hidden>
-      <summary>近期 CPU 利用率</summary>
+      <summary>
+        <span class="cpu-history-summary-title">近期 CPU 利用率</span>
+        <span id="monitor-cpu-history-live" class="cpu-history-live-pill" hidden>--%</span>
+      </summary>
       <div id="monitor-cpu-history-body">
-        <p class="muted">只保留本页可见时的有效读数，近 2 分钟内最多 60 条，不保存。</p>
-        <p id="monitor-cpu-history-status"></p>
+        <div class="cpu-history-meta-row">
+          <p id="monitor-cpu-history-status"></p>
+          <p class="muted cpu-history-note">仅本页可见时采样，近 2 分钟最多 60 条，不保存</p>
+        </div>
+        <div id="monitor-cpu-history-kpis" class="cpu-history-kpis" hidden>
+          <div class="cpu-kpi primary"><span>当前</span><b id="cpu-kpi-now">--</b></div>
+          <div class="cpu-kpi"><span>平均</span><b id="cpu-kpi-avg">--</b></div>
+          <div class="cpu-kpi"><span>峰值</span><b id="cpu-kpi-max">--</b></div>
+          <div class="cpu-kpi"><span>最低</span><b id="cpu-kpi-min">--</b></div>
+        </div>
         <figure id="monitor-cpu-history-chart" aria-hidden="true" hidden>
           <div class="cpu-history-axis"><span>100%</span><span>50%</span><span>0%</span></div>
-          <svg viewBox="0 0 320 60" preserveAspectRatio="none">
-            <path class="cpu-history-grid" vector-effect="non-scaling-stroke" d="M4 7H316 M4 30H316 M4 53H316"/>
-            <g id="monitor-cpu-history-marks"></g>
-          </svg>
+          <div class="cpu-history-plot">
+            <svg viewBox="0 0 320 60" preserveAspectRatio="none">
+              <defs>
+                <linearGradient id="cpu-history-grad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="currentColor" stop-opacity="0.28"/>
+                  <stop offset="100%" stop-color="currentColor" stop-opacity="0.02"/>
+                </linearGradient>
+              </defs>
+              <path class="cpu-history-grid" vector-effect="non-scaling-stroke" d="M4 7H316 M4 18.5H316 M4 30H316 M4 41.5H316 M4 53H316 M4 7V53 M66.4 7V53 M128.8 7V53 M191.2 7V53 M253.6 7V53 M316 7V53"/>
+              <path id="monitor-cpu-history-area" class="cpu-history-area" d=""/>
+              <path id="monitor-cpu-history-line" class="cpu-history-line" vector-effect="non-scaling-stroke" d=""/>
+              <g id="monitor-cpu-history-marks"></g>
+              <line id="monitor-cpu-history-hover-line" class="cpu-history-hover-line" vector-effect="non-scaling-stroke" x1="0" y1="7" x2="0" y2="53" hidden/>
+            </svg>
+            <div id="monitor-cpu-history-tooltip" class="cpu-history-tooltip" hidden></div>
+          </div>
           <figcaption>
             <time id="monitor-cpu-history-first"></time>
             <span id="monitor-cpu-history-single" hidden>仅一条读数，暂无趋势</span>
@@ -471,5 +495,6 @@
 <script src="scheduling/cpu-scheduling-presets.js"></script>
 <script src="scheduling/performance-combinations.js"></script>
 <script src="scheduling/app-priority.js"></script>
+<script src="scheduling/process-allocator.js"></script>
 <script src="monitoring/sleep-wake-timeline.js"></script>
 </html>

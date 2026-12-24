@@ -1,20 +1,5 @@
 * { box-sizing: border-box; }
 :root {
-  --accent: #3266e8;
-  --canvas: #f4f6fa;
-  --surface: #fff;
-  --subtle: #f6f8fc;
-  --text: #192339;
-  --muted: #59687f;
-  --line: #e1e6ef;
-  --control: #8793a5;
-  --positive: #087950;
-  --positive-bg: #e3f7ee;
-  --warn: #91530c;
-  --shadow: 0 2px 5px #182e5606, 0 8px 25px #182e5605;
-  --tint: color-mix(in srgb, var(--accent) 10%, var(--surface));
-  --ink: color-mix(in srgb, var(--accent) 72%, #102040);
-  --primary: color-mix(in srgb, var(--accent) 88%, #102040);
   --icons: "Segoe Fluent Icons", "Segoe MDL2 Assets";
   color-scheme: light;
   font: 14px/1.5 system-ui, "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif;
@@ -24,27 +9,17 @@
 }
 :root[data-dark=true] {
   color-scheme: dark;
-  --canvas: #141921;
-  --surface: #1f2632;
-  --subtle: #272f3e;
-  --text: #edf2fb;
-  --muted: #b3bfd3;
-  --line: #343e50;
-  --control: #75839b;
-  --positive: #79e4b6;
-  --positive-bg: #163b34;
-  --warn: #ffcf89;
-  --shadow: 0 5px 20px #0002;
-  --tint: color-mix(in srgb, var(--accent) 23%, var(--surface));
-  --ink: color-mix(in srgb, var(--accent) 42%, white);
 }
-/* Keep bright Windows accent colours legible on light surfaces. */
+/* Keep bright accent colours legible on light surfaces while preserving crisp dark-mode accent. */
 @supports (color: oklch(from red l c h)) {
   :root {
     --primary: oklch(from var(--accent) min(l, .54) c h);
     --ink: oklch(from var(--accent) min(l, .48) c h);
   }
-  :root[data-dark=true] { --ink: oklch(from var(--accent) max(l, .84) min(c, .1) h); }
+  :root[data-dark=true] {
+    --primary: var(--accent);
+    --ink: oklch(from var(--accent) clamp(.66, l, .78) max(c, .13) h);
+  }
 }
 body, h1, h2, #state, #panel-message:empty { margin: 0; }
 h2 { font-size: 1.07rem; }
@@ -55,13 +30,13 @@ button {
   font: inherit;
   background: var(--surface);
   border: 1px solid var(--control);
-  border-radius: 7px;
+  border-radius: var(--radius-m);
   padding: 5px 13px;
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
 button:hover:enabled {
   background: var(--subtle);
   border-color: var(--muted);
-  transition: background-color .12s, border-color .12s;
 }
 button:active:enabled { background: var(--tint); }
 button:disabled { color: var(--muted); cursor: default; opacity: .73; }
@@ -145,7 +120,6 @@ aside .section { margin: 0 4px 10px 10px; }
 [data-tool=compare]::before { content: "\e89f" / ""; }
 [data-tool=diagnostics]::before { content: "\e9d9" / ""; }
 [data-tool=files]::before { content: "\e8b7" / ""; }
-[data-tool=settings]::before { content: "\e713" / ""; }
 #show-monitor::before { content: "\e9d9" / ""; }
 #more-tools::before { content: "\e712" / ""; }
 [data-tool=behavior]::before { content: "\e8ab" / ""; }
@@ -221,7 +195,7 @@ tbody button::before, .actions button::before { margin-right: 8px; }
   background: color-mix(in srgb, var(--primary) 90%, black);
 }
 :root[data-dark=true] :is(#activate, .primary):enabled {
-  background: var(--ink); color: var(--canvas);
+  background: var(--accent); color: var(--accent-ink);
 }
 #activate::before { content: "\e7e8" / ""; }
 details { font-size: .93rem; color: var(--muted); margin: 14px 0; }

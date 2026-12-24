@@ -1,0 +1,582 @@
+<!doctype html>
+<html lang="zh-CN" data-dark="true">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>托盘监控</title>
+<link rel="stylesheet" href="shell/tokens.css">
+<style>
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--surface);
+  color: var(--text);
+  font: 13px/1.4 "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  user-select: none;
+}
+.tc-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  padding: 12px 13px 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-l);
+  background: var(--surface);
+}
+.tc-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+}
+.tc-head svg {
+  width: 17px;
+  height: 17px;
+  color: var(--accent);
+  flex: none;
+}
+.tc-head b {
+  font-size: 13.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.tc-pill {
+  margin-left: auto;
+  max-width: 148px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+.tc-pin {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), border-color var(--dur-fast);
+}
+.tc-pin:hover { background: var(--surface-2); color: var(--text); }
+.tc-pin[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+
+.tc-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+  min-width: 0;
+  flex: none;
+}
+.tc-metric {
+  position: relative;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-m);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+.tc-metric .k { display: block; font-size: 11px; color: var(--muted); }
+.tc-metric .v {
+  display: block;
+  margin-top: 1px;
+  font-size: 18px;
+  font-weight: 650;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+.tc-metric .v small {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  margin-left: 2px;
+}
+.tc-metric .v.na { font-size: 13.5px; color: var(--muted); font-weight: 500; padding-top: 3px; }
+.tc-metric .src {
+  display: block;
+  margin-top: 2px;
+  font-size: 10.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tc-metric.hot .v { color: var(--warn); }
+.tc-spark {
+  position: absolute;
+  right: 6px;
+  top: 7px;
+  width: 54px;
+  height: 18px;
+}
+.tc-spark polyline {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.6;
+  vector-effect: non-scaling-stroke;
+}
+
+.tc-sec-label {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  margin-bottom: 5px;
+}
+
+/* Segmented sliding plan switcher (matches prototype) */
+.tc-plans {
+  position: relative;
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-m);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+.tc-plans .tc-thumb {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 0;
+  width: 0;
+  border-radius: calc(var(--radius-m) - 2px);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--line));
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0;
+  transition: transform var(--dur-base) var(--ease-out), width var(--dur-base) var(--ease-out), opacity var(--dur-fast);
+}
+.tc-plans .tc-thumb.ready { opacity: 1; }
+.tc-plan-btn {
+  position: relative;
+  z-index: 1;
+  flex: 1 1 0;
+  min-width: 0;
+  height: 26px;
+  padding: 0 6px;
+  border-radius: calc(var(--radius-m) - 2px);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: color var(--dur-fast) var(--ease-out);
+}
+.tc-plan-btn:hover { color: var(--text); }
+.tc-plan-btn[aria-pressed="true"] {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.tc-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 2px;
+  font-size: 12.5px;
+  flex: none;
+}
+.tc-sw {
+  position: relative;
+  width: 34px;
+  height: 19px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--control);
+  cursor: pointer;
+  transition: background-color var(--dur-base) var(--ease-out);
+}
+.tc-sw::after {
+  content: "";
+  position: absolute;
+  top: 2.5px;
+  left: 2.5px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgb(0 0 0 / .28);
+  transition: transform var(--dur-base) var(--ease-out);
+}
+.tc-sw[aria-checked="true"] { background: var(--accent); }
+.tc-sw[aria-checked="true"]::after { transform: translateX(15px); }
+
+.tc-foot {
+  margin-top: auto;
+  display: flex;
+  gap: 8px;
+  padding-top: 9px;
+  border-top: 1px solid var(--line);
+  flex: none;
+}
+.tc-btn {
+  flex: 1;
+  height: 29px;
+  border-radius: var(--radius-m);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), transform var(--dur-fast);
+}
+.tc-btn:hover { border-color: var(--control); background: var(--surface); }
+.tc-btn:active { transform: scale(.97); }
+.tc-btn.danger { color: var(--danger); }
+
+.tc-sampling {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+  flex: none;
+  padding-top: 1px;
+}
+.tc-sampling-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.tc-sampling i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.tc-sampling.on i {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 25%, transparent);
+}
+.tc-feedback {
+  color: var(--ink);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+</style>
+</head>
+<body>
+<div class="tc-wrap">
+  <div class="tc-head">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="m13 2-9 12h7l-1 8 10-12h-7z"/></svg>
+    <b>电源计划管理器</b>
+    <span class="tc-pill" id="tc-plan">正在读取…</span>
+    <button type="button" class="tc-pin" id="tc-pin" aria-pressed="false" title="固定卡片">📌</button>
+  </div>
+
+  <div class="tc-metrics">
+    <div class="tc-metric" id="tc-temp-box">
+      <span class="k">CPU 温度</span>
+      <span class="v na" id="tc-temp">不可用</span>
+      <span class="src" id="tc-temp-src">等待采样</span>
+      <svg class="tc-spark" viewBox="0 0 60 20" preserveAspectRatio="none"><polyline id="sp-temp"/></svg>
+    </div>
+    <div class="tc-metric">
+      <span class="k">CPU 频率</span>
+      <span class="v na" id="tc-freq">--</span>
+      <span class="src" id="tc-peak">峰值 --</span>
+      <svg class="tc-spark" viewBox="0 0 60 20" preserveAspectRatio="none"><polyline id="sp-freq"/></svg>
+    </div>
+    <div class="tc-metric">
+      <span class="k">CPU 占用</span>
+      <span class="v na" id="tc-cpu">--</span>
+      <span class="src">实时利用率</span>
+      <svg class="tc-spark" viewBox="0 0 60 20" preserveAspectRatio="none"><polyline id="sp-cpu"/></svg>
+    </div>
+    <div class="tc-metric">
+      <span class="k">GPU 占用</span>
+      <span class="v na" id="tc-gpu">--</span>
+      <span class="src" id="tc-gpu-src">等待采样</span>
+      <svg class="tc-spark" viewBox="0 0 60 20" preserveAspectRatio="none"><polyline id="sp-gpu"/></svg>
+    </div>
+  </div>
+
+  <div>
+    <span class="tc-sec-label">快捷切换电源计划</span>
+    <div class="tc-plans" id="tc-plans">
+      <span class="tc-thumb" id="tc-plan-thumb" aria-hidden="true"></span>
+    </div>
+  </div>
+
+  <div class="tc-row">
+    <span>按应用自动切换</span>
+    <button type="button" class="tc-sw" role="switch" aria-checked="false" id="tc-auto" aria-label="按应用自动切换"></button>
+  </div>
+
+  <div class="tc-foot">
+    <button type="button" class="tc-btn" id="tc-settings">设置</button>
+    <button type="button" class="tc-btn danger" id="tc-exit">退出</button>
+  </div>
+
+  <div class="tc-sampling" id="tc-sampling">
+    <span class="tc-sampling-left"><i></i><span id="tc-sampling-text">已暂停采样</span></span>
+    <span class="tc-feedback" id="tc-feedback"></span>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const api = () => window.pywebview?.api;
+const hist = {temp: [], freq: [], cpu: [], gpu: []};
+let timer = null;
+let activeSession = false;
+let inFlight = false;
+let switchingPlan = false;
+let pinned = false;
+let currentPlanId = null;
+let renderedPlanIds = "";
+let feedbackTimer = null;
+
+function flashFeedback(text) {
+  $("tc-feedback").textContent = text || "";
+  clearTimeout(feedbackTimer);
+  if (text) feedbackTimer = setTimeout(() => { $("tc-feedback").textContent = ""; }, 2200);
+}
+
+function syncPlanThumb() {
+  const box = $("tc-plans");
+  const thumb = $("tc-plan-thumb");
+  const active = box.querySelector('.tc-plan-btn[aria-pressed="true"]');
+  if (!active || !active.offsetWidth) {
+    thumb.classList.remove("ready");
+    return;
+  }
+  thumb.style.width = active.offsetWidth + "px";
+  thumb.style.transform = `translateX(${active.offsetLeft}px)`;
+  thumb.classList.add("ready");
+}
+
+function renderPlans(plansList, powerText) {
+  if (!Array.isArray(plansList) || !plansList.length) return;
+  const shown = plansList.slice(0, 4);
+  const sig = shown.map(p => p.id + ":" + p.name).join("|");
+  const active = shown.find(p => p.active);
+  currentPlanId = active?.id || null;
+  if (active && powerText) $("tc-plan").textContent = `${active.name} · ${powerText}`;
+
+  const box = $("tc-plans");
+  if (sig !== renderedPlanIds) {
+    renderedPlanIds = sig;
+    for (const old of [...box.querySelectorAll(".tc-plan-btn")]) old.remove();
+    for (const p of shown) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "tc-plan-btn";
+      b.dataset.id = p.id;
+      b.textContent = p.name;
+      b.title = p.name;
+      b.setAttribute("aria-pressed", String(!!p.active));
+      b.onclick = () => switchPlan(p.id, p.name);
+      box.append(b);
+    }
+  } else if (!switchingPlan) {
+    for (const b of box.querySelectorAll(".tc-plan-btn")) {
+      b.setAttribute("aria-pressed", String(b.dataset.id === currentPlanId));
+    }
+  }
+  requestAnimationFrame(syncPlanThumb);
+}
+
+async function switchPlan(planId, planName) {
+  if (switchingPlan || planId === currentPlanId) return;
+  switchingPlan = true;
+  const prevId = currentPlanId;
+  currentPlanId = planId;
+  for (const b of $("tc-plans").querySelectorAll(".tc-plan-btn")) {
+    b.setAttribute("aria-pressed", String(b.dataset.id === planId));
+  }
+  syncPlanThumb();
+  flashFeedback("正在切换…");
+  try {
+    const res = await api()?.tray_card_action?.("activate", {plan: planId, expected: prevId});
+    if (res?.ok) {
+      if (Array.isArray(res.plans)) renderPlans(res.plans);
+      const pillParts = $("tc-plan").textContent.split(" · ");
+      $("tc-plan").textContent = pillParts.length > 1 ? `${planName} · ${pillParts[1]}` : planName;
+      flashFeedback(`已切换：${planName}`);
+    } else {
+      currentPlanId = prevId;
+      for (const b of $("tc-plans").querySelectorAll(".tc-plan-btn")) {
+        b.setAttribute("aria-pressed", String(b.dataset.id === prevId));
+      }
+      syncPlanThumb();
+      flashFeedback("切换失败");
+    }
+  } catch {
+    currentPlanId = prevId;
+    syncPlanThumb();
+    flashFeedback("切换失败");
+  } finally {
+    switchingPlan = false;
+  }
+}
+
+function pushSpark(key, value, lo, hi) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return;
+  const arr = hist[key];
+  arr.push(value);
+  if (arr.length > 24) arr.shift();
+  const pts = arr.map((v, i) => {
+    const x = arr.length > 1 ? (i / (arr.length - 1)) * 60 : 60;
+    const y = 19 - Math.max(0, Math.min(1, (v - lo) / (hi - lo))) * 17;
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(" ");
+  $("sp-" + key).setAttribute("points", pts);
+}
+
+function applyDark(isDark) {
+  document.documentElement.dataset.dark = String(!!isDark);
+}
+
+async function syncTheme() {
+  const darkQuery = matchMedia("(prefers-color-scheme: dark)");
+  try {
+    const res = await api()?.operation?.("appearance", {});
+    const mode = res?.value?.Mode || "System";
+    applyDark(mode === "Dark" || (mode === "System" && darkQuery.matches));
+  } catch {
+    applyDark(darkQuery.matches);
+  }
+}
+
+async function pollOnce() {
+  if (inFlight) return;
+  const bridge = api();
+  if (!bridge?.tray_card_snapshot) return;
+  inFlight = true;
+  try {
+    const s = await bridge.tray_card_snapshot();
+    if (!activeSession) return;
+    $("tc-plan").textContent = `${s.activePlan} · ${s.power}`;
+
+    if (typeof s.thermal === "number") {
+      $("tc-temp").className = "v";
+      $("tc-temp").innerHTML = `${Math.round(s.thermal)}<small>°C</small>`;
+      $("tc-temp-src").textContent = "来源：ACPI 热区";
+      $("tc-temp-box").classList.toggle("hot", s.thermal >= 80);
+      pushSpark("temp", s.thermal, 25, 100);
+    } else {
+      $("tc-temp").className = "v na";
+      $("tc-temp").textContent = "不可用";
+      $("tc-temp-src").textContent = s.thermalNote || "系统未提供有效热区读数";
+      $("tc-temp-box").classList.remove("hot");
+    }
+
+    if (typeof s.mean === "number") {
+      $("tc-freq").className = "v";
+      $("tc-freq").innerHTML = `${s.mean.toFixed(2)}<small>GHz</small>`;
+      $("tc-peak").textContent = typeof s.peak === "number" ? `峰值 ${s.peak.toFixed(2)} GHz` : "平均频率";
+      pushSpark("freq", s.mean, 0, 6);
+    } else {
+      $("tc-freq").className = "v na";
+      $("tc-freq").textContent = "不可用";
+    }
+
+    if (typeof s.cpu === "number") {
+      $("tc-cpu").className = "v";
+      $("tc-cpu").innerHTML = `${Math.round(s.cpu)}<small>%</small>`;
+      pushSpark("cpu", s.cpu, 0, 100);
+    }
+
+    const gpu0 = Array.isArray(s.gpu) && s.gpu.length ? s.gpu[0] : null;
+    if (gpu0 && typeof gpu0.load === "number") {
+      $("tc-gpu").className = "v";
+      $("tc-gpu").innerHTML = `${Math.round(gpu0.load)}<small>%</small>`;
+      const tempPart = typeof gpu0.temperature === "number" ? ` · ${Math.round(gpu0.temperature)}°C` : "";
+      $("tc-gpu-src").textContent = (gpu0.name || "GPU") + tempPart;
+      pushSpark("gpu", gpu0.load, 0, 100);
+    } else {
+      $("tc-gpu").className = "v na";
+      $("tc-gpu").textContent = "不可用";
+      $("tc-gpu-src").textContent = gpu0?.name || "未检测到 GPU 读数";
+    }
+
+    $("tc-auto").setAttribute("aria-checked", String(!!s.autoSwitchEnabled));
+    renderPlans(s.plans, s.power);
+  } catch {} finally {
+    inFlight = false;
+    if (activeSession) {
+      clearTimeout(timer);
+      timer = setTimeout(pollOnce, 1000);
+    }
+  }
+}
+
+window.trayCardShow = function (isDark) {
+  if (typeof isDark === "boolean") applyDark(isDark);
+  else syncTheme();
+  activeSession = true;
+  clearTimeout(timer);
+  $("tc-sampling").classList.add("on");
+  $("tc-sampling-text").textContent = "采样中 · 每秒 1 次";
+  requestAnimationFrame(syncPlanThumb);
+  pollOnce();
+};
+
+window.trayCardHide = function () {
+  activeSession = false;
+  clearTimeout(timer);
+  timer = null;
+  $("tc-sampling").classList.remove("on");
+  $("tc-sampling-text").textContent = "已停止采样";
+  api()?.tray_card_stop_sampling?.();
+};
+
+$("tc-pin").onclick = () => {
+  pinned = !pinned;
+  $("tc-pin").setAttribute("aria-pressed", String(pinned));
+  api()?.tray_card_set_pinned?.(pinned);
+  flashFeedback(pinned ? "已固定卡片" : "已取消固定");
+};
+$("tc-auto").onclick = async () => {
+  try {
+    const res = await api()?.tray_card_action?.("toggle-auto");
+    if (res?.ok && typeof res.autoSwitchEnabled === "boolean") {
+      $("tc-auto").setAttribute("aria-checked", String(res.autoSwitchEnabled));
+      flashFeedback(res.autoSwitchEnabled ? "已恢复自动切换" : "已暂停自动切换");
+    }
+  } catch {}
+};
+$("tc-settings").onclick = () => api()?.tray_card_action?.("settings");
+$("tc-exit").onclick = () => api()?.tray_card_action?.("exit");
+
+document.documentElement.addEventListener("pointerenter", () => api()?.tray_card_set_hover?.(true));
+document.documentElement.addEventListener("pointerleave", () => api()?.tray_card_set_hover?.(false));
+
+window.addEventListener("pywebviewready", () => {
+  syncTheme();
+  if (!document.hidden) window.trayCardShow();
+}, {once: true});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) window.trayCardShow();
+  else window.trayCardHide();
+});
+syncTheme();
+</script>
+</body>
+</html>

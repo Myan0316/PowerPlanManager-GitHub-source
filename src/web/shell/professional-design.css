@@ -1,32 +1,51 @@
 :root[data-mode="pro"] {
-  --pro-shell: #f5f7f8;
-  --pro-rail: #eff3f4;
-  --pro-line: #d6e1ea;
-  --pro-teal: #087b68;
-  --pro-mint: #deeee8;
-  --pro-chip: #e8eef2;
+  --pro-shell: var(--canvas);
+  --pro-rail: var(--surface);
+  --pro-line: var(--line);
+  --pro-teal: var(--ink);
+  --pro-mint: var(--accent-soft);
+  --pro-chip: var(--surface-2);
   background: var(--pro-shell);
 }
 :root[data-mode="pro"][data-dark="true"] {
   --pro-shell: var(--canvas);
-  --pro-rail: #1c252e;
+  --pro-rail: var(--surface);
   --pro-line: var(--line);
-  --pro-teal: #72dbc1;
-  --pro-mint: #24483e;
-  --pro-chip: #283749;
+  --pro-teal: var(--ink);
+  --pro-mint: var(--accent-soft);
+  --pro-chip: var(--surface-2);
 }
-.professional-icons, #professional-breadcrumb, #professional-header-plan, .overview-only,
+.professional-icons, #professional-breadcrumb, .overview-only,
 .professional-brand, .workspace-nav-label, .workspace-nav-note { display: none; }
-:root[data-mode="pro"] #professional-header-plan {
-  display: inline-block;
+#professional-header-plan {
+  display: inline-flex;
+  align-items: center;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  padding: 6px 11px;
   border-radius: 999px;
   color: var(--muted);
-  background: var(--pro-chip);
-  font-size: .83rem;
+  background: var(--pro-chip, var(--surface-2));
+  font-size: .82rem;
+  font-weight: 500;
+  max-width: 0;
+  padding: 5px 0;
+  opacity: 0;
+  transform: translateX(10px) scale(.95);
+  pointer-events: none;
+  transition: opacity var(--dur-base) var(--ease-out),
+              transform var(--dur-base) var(--ease-out),
+              max-width var(--dur-base) var(--ease-out),
+              padding var(--dur-base) var(--ease-out),
+              background-color var(--dur-fast) var(--ease-out),
+              color var(--dur-fast) var(--ease-out);
+}
+:root[data-mode="pro"] #professional-header-plan:not(:empty) {
+  max-width: 220px;
+  padding: 5px 11px;
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
 }
 :root[data-mode="pro"] #professional-header-plan[data-verified="true"] {
   color: var(--pro-teal);
@@ -35,25 +54,49 @@
 #professional-header-plan::before {
   content: "";
   display: inline-block;
+  flex: none;
   width: 6px;
   height: 6px;
   margin-inline-end: 6px;
   border-radius: 50%;
   background: currentColor;
-  vertical-align: .1em;
 }
 :root[data-mode="pro"] .mode-switch button[aria-pressed="true"] { color: var(--pro-teal); }
-#workspace-nav button[aria-current="page"] {
-  color: var(--pro-teal);
-  background: var(--pro-mint);
-  box-shadow: none;
+#workspace-nav {
+  position: relative;
 }
+#workspace-nav .nav-indicator {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  top: 0;
+  height: 0;
+  border-radius: var(--radius-m);
+  background: var(--pro-mint);
+  box-shadow: inset 3px 0 var(--accent);
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0;
+  transition: transform var(--dur-base) var(--ease-out), height var(--dur-base) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+}
+#workspace-nav .nav-indicator.ready { opacity: 1; }
 #workspace-nav button {
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 10px;
   font-weight: 600;
+}
+#workspace-nav button[aria-current="page"] {
+  color: var(--pro-teal);
+  background: transparent;
+  box-shadow: none;
+}
+#workspace-nav:not(.has-indicator) button[aria-current="page"] {
+  background: var(--pro-mint);
+  box-shadow: inset 3px 0 var(--accent);
 }
 #workspace-nav button::before { content: none; }
 #workspace-nav #settings-button { width: 100%; min-height: 30px; }
@@ -233,19 +276,6 @@
 #overview-status-cards #refresh { justify-self: start; width: auto; padding: 5px; font-size: .83rem; }
 @media (min-width: 841px) {
   :root[data-mode="pro"] { --pro-nav-width: clamp(156px,16.7vw,190px); --pro-gutter: clamp(15px,2.6vw,31px); }
-  :root[data-mode="pro"] body > header {
-    min-height: 64px;
-    padding: 7px var(--pro-gutter) 7px calc(var(--pro-nav-width) + var(--pro-gutter));
-  }
-  :root[data-mode="pro"] header > strong { display: none; }
-  :root[data-mode="pro"] #professional-breadcrumb {
-    display: block;
-    font-weight: 650;
-    color: var(--muted);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
   :root[data-mode="pro"] main {
     grid-template-areas: "feedback" "content" "status";
     grid-template-columns: minmax(0,1fr);
@@ -255,10 +285,10 @@
   #workspace-nav {
     position: absolute;
     left: 0;
-    top: 0;
+    top: 56px;
     bottom: 0;
     width: var(--pro-nav-width);
-    padding: 17px 12px;
+    padding: 12px 10px;
     background: var(--pro-rail);
     border: 0;
     border-right: 1px solid var(--pro-line);
@@ -267,17 +297,9 @@
   }
   #workspace-nav button { justify-content: start; padding: 5px 10px; min-height: 37px; }
   #workspace-nav button > svg { display: block; }
-  .professional-brand {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    padding: 0 4px 11px;
-    min-height: 45px;
-    font-size: .99rem;
-    white-space: nowrap;
-  }
-  #workspace-nav .professional-mark { width: 29px; height: 29px; padding: 6px; color: var(--pro-teal); background: var(--pro-mint); border-radius: 9px; }
-  .workspace-nav-label { display: block; color: var(--muted); margin: 11px 9px 2px; font-size: .83rem; font-weight: 650; }
+  .professional-brand { display: none !important; }
+  .workspace-nav-label { display: block; color: var(--muted); margin: 10px 9px 2px; font-size: .82rem; font-weight: 650; }
+  .workspace-nav-label:first-of-type { margin-top: 2px; }
   .workspace-nav-note { display: block; flex: none; padding: 11px 4px 0; margin-top: auto; border-top: 1px solid var(--pro-line); color: var(--muted); }
   .workspace-nav-note > * { display: block; font-size: .78rem; }
   :root[data-mode="pro"][data-screen="overview"] main { row-gap: 0; padding-top: min(29px, 4vh); }
@@ -297,7 +319,6 @@
   .professional-feature, .professional-assistant { min-height: 55px; padding: 7px 10px; }
 }
 @media (max-height: 500px) and (min-width: 841px) {
-  :root[data-mode="pro"] body > header { min-height: 46px; }
   .workspace-nav-note { display: none; }
 }
 @media (forced-colors: active) {

@@ -11,14 +11,44 @@
 #settings-back { display: none; }
 .preferences-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 148px minmax(0,1fr); }
 #settings-nav {
-  display: flex; flex-direction: column; min-height: 0; overflow: auto; padding: 14px 10px; gap: 4px;
-  background: color-mix(in srgb,var(--canvas) 60%,var(--surface)); border-right: 1px solid var(--line);
+  position: relative;
+  display: flex; flex-direction: column; min-height: 0; overflow: auto; padding: 12px 10px; gap: 4px;
+  background: var(--surface); border-right: 1px solid var(--line);
+  scrollbar-width: thin;
 }
-#settings-nav button { min-height: 35px; text-align: left; padding-inline: 10px; }
-#settings-nav button[aria-pressed=true] { color: var(--ink); background: var(--tint); font-weight: 600; }
+#settings-nav .settings-nav-indicator {
+  position: absolute; left: 10px; right: 10px; top: 0; height: 0;
+  border-radius: var(--radius-m);
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 var(--accent);
+  pointer-events: none; z-index: 0; opacity: 0;
+  transition: transform var(--dur-base) var(--ease-out), height var(--dur-base) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+}
+#settings-nav .settings-nav-indicator.ready { opacity: 1; }
+#settings-nav button {
+  position: relative; z-index: 1;
+  min-height: 35px; text-align: left; padding-inline: 11px;
+  border-color: transparent; background: transparent; color: var(--muted);
+  transition: color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+}
+#settings-nav button:hover:not([aria-pressed=true]) { background: var(--surface-2); color: var(--text); }
+#settings-nav button[aria-pressed=true] { color: var(--ink); background: transparent; font-weight: 600; }
+#settings-nav:not(.has-indicator) button[aria-pressed=true] { background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent); }
 .preferences-detail { min-height: 0; display: flex; flex-direction: column; padding: 18px 20px 12px; }
-#preference-title { flex: none; margin: 0 0 6px; font-size: 16px; }
-#preferences { flex: 1; min-height: 0; overflow: auto; padding: 3px 5px 8px 3px; overflow-wrap: anywhere; }
+#preference-title { flex: none; margin: 0 0 8px; font-size: 16px; }
+#preferences {
+  flex: 1; min-height: 0; overflow: auto; padding: 3px 8px 8px 3px; overflow-wrap: anywhere;
+  scrollbar-width: thin;
+}
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  #preferences.pref-entering {
+    animation: ppm-pref-enter var(--dur-base) var(--ease-out);
+  }
+  @keyframes ppm-pref-enter {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: none; }
+  }
+}
 #preferences code { display: block; user-select: text; white-space: normal; overflow-wrap: anywhere; }
 #preferences .timings { margin-block: 16px; }
 .timings summary { color: var(--ink); cursor: pointer; }
@@ -37,14 +67,17 @@
 #preferences .swatches span { width: 26px; height: 26px; }
 #preferences .preference input[type=radio] { padding: 0; border: 0; width: 100%; margin: 0; }
 #preferences .toggle {
-  appearance: none; cursor: pointer; background: var(--subtle); border: 1px solid var(--control);
-  border-radius: 12px; width: 40px; height: 22px; padding: 3px; margin: 0;
+  appearance: none; cursor: pointer; background: var(--control); border: 0;
+  border-radius: 999px; width: 38px; height: 21px; padding: 3px; margin: 0;
+  transition: background-color var(--dur-base) var(--ease-out);
 }
 #preferences .toggle::before {
-  content: ""; display: block; width: 14px; height: 14px; background: var(--muted); border-radius: 50%;
+  content: ""; display: block; width: 15px; height: 15px; background: #fff; border-radius: 50%;
+  box-shadow: 0 1px 2px rgb(0 0 0 / .28);
+  transition: transform var(--dur-base) var(--ease-out);
 }
-#preferences .toggle:checked { background: var(--ink); border-color: var(--ink); }
-#preferences .toggle:checked::before { background: var(--surface); transform: translateX(18px); }
+#preferences .toggle:checked { background: var(--accent); }
+#preferences .toggle:checked::before { background: #fff; transform: translateX(17px); }
 #preferences .toggle:disabled { cursor: default; opacity: .6; }
 #settings-note, #settings-actions { margin: 0; flex: none; }
 #settings-note:empty, #settings-actions:empty { display: none; }

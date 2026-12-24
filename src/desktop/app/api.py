@@ -394,6 +394,153 @@ class PlanApi:
 
         return ReadOnlyQueries().get_cpu_topology()
 
+    def get_cpu_architecture(self):
+        """Read CPU vendor, model, Intel hybrid P/E cores, and AMD L3 CCD layout."""
+        from core.scheduling.cpu_architecture import get_cpu_architecture
+
+        return get_cpu_architecture()
+
+    def list_process_metrics(self):
+        """Sample live process list with CPU%, memory MB, and thread counts."""
+        from core.scheduling.process_metrics import ProcessMetricsSampler
+
+        sampler = getattr(self, "_process_metrics_sampler", None)
+        if sampler is None:
+            sampler = ProcessMetricsSampler()
+            self._process_metrics_sampler = sampler
+        return sampler.sample()
+
+    def load_process_groups(self):
+        from core.scheduling.process_metrics import load_process_groups
+
+        return load_process_groups()
+
+    def save_process_groups(self, config):
+        from core.scheduling.process_metrics import save_process_groups
+
+        return save_process_groups(config)
+
+    def apply_process_group_rules(self, targets):
+        from core.scheduling.process_metrics import apply_process_rules
+
+        return apply_process_rules(targets)
+
+    def tray_card_snapshot(self):
+        """Lightweight snapshot for the tray hover card; samples only while card is visible."""
+        import time
+        from core.monitoring import hardware
+        from core.power import power_plans
+
+        tray_monitor = getattr(self, "_tray_monitor", None)
+        if tray_monitor is None:
+            tray_monitor = hardware.Monitor()
+            self._tray_monitor = tray_monitor
+        hw = tray_monitor.sample()
+        now = time.monotonic()
+        cached_at = getattr(self, "_tray_plans_at", 0.0)
+        plans_list = getattr(self, "_tray_plans_cache", None)
+        if plans_list is None or (now - cached_at) >= 5.0:
+            try:
+                available = power_plans.list_plans()
+                plans_list = [{"id": p["id"], "name": p["name"], "active": bool(p["active"])} for p in available]
+                self._tray_plans_cache = plans_list
+                self._tray_plans_at = now
+            except Exception:
+                plans_list = plans_list or []
+        active_plan = next((p["name"] for p in plans_list if p["active"]), None)
+        status = self._switcher.status() if hasattr(self, "_switcher") else {}
+        return {
+            "activePlan": active_plan or "未确认",
+            "plans": plans_list,
+            "power": hw.get("power") or "供电未知",
+            "cpu": hw.get("cpu"),
+            "mean": hw.get("mean"),
+            "peak": hw.get("peak"),
+            "thermal": hw.get("thermal"),
+            "thermalNote": hw.get("thermalNote"),
+            "gpu": hw.get("gpu") or [],
+            "autoSwitchEnabled": bool(status.get("enabled") and not status.get("paused")),
+            "autoSwitchConfigured": bool(status.get("enabled")),
+        }
+
+    def tray_card_stop_sampling(self):
+        monitor = getattr(self, "_tray_monitor", None)
+        if monitor is not None:
+            self._tray_monitor = None
+            try:
+                monitor.close()
+            except Exception:
+                pass
+        return True
+
+    def tray_card_set_pinned(self, pinned):
+        tray = getattr(self, "_tray", None)
+        if tray is not None:
+            tray._card_pinned = bool(pinned)
+        return {"pinned": bool(pinned)}
+
+    def tray_card_set_hover(self, inside):
+        tray = getattr(self, "_tray", None)
+        if tray is not None:
+            tray._card_js_hover = bool(inside)
+            if inside:
+                tray._leave_started_at = None
+        return {"inside": bool(inside)}
+
+    def tray_card_action(self, action, payload=None):
+        import time
+        tray = getattr(self, "_tray", None)
+        if tray is None:
+            return {"ok": False}
+        tray._last_card_interact = time.monotonic()
+        if action == "show":
+            tray._dispatch(tray._show)
+            return {"ok": True}
+        if action == "settings":
+            tray._dispatch(lambda: tray._open("settings"))
+            return {"ok": True}
+        if action == "exit":
+            tray._dispatch(tray._exit)
+            return {"ok": True}
+        if action == "activate" and isinstance(payload, dict):
+            from core.power import power_plans
+            plan_id = payload.get("plan")
+            if not plan_id:
+                return {"ok": False}
+            try:
+                try:
+                    plans = self.activate(plan_id)
+                except Exception:
+                    plans = power_plans.activate(plan_id)
+                self._tray_plans_cache = [
+                    {"id": p["id"], "name": p["name"], "active": bool(p["active"])}
+                    for p in plans
+                ]
+                self._tray_plans_at = time.monotonic()
+                tray._dispatch(lambda: tray._send({"type": "available", "plan": plan_id}))
+                return {"ok": True, "plans": self._tray_plans_cache}
+            except Exception as error:
+                return {"ok": False, "error": str(error)}
+        if action == "toggle-auto":
+            status = self._switcher.status() if hasattr(self, "_switcher") else {}
+            if status.get("enabled"):
+                try:
+                    if status.get("paused"):
+                        self._switcher.resume()
+                    else:
+                        self._switcher.pause()
+                    next_status = self._switcher.status()
+                    tray._dispatch(lambda: tray._send({"type": "available"}))
+                    return {
+                        "ok": True,
+                        "autoSwitchEnabled": bool(next_status.get("enabled") and not next_status.get("paused")),
+                    }
+                except Exception as error:
+                    return {"ok": False, "error": str(error)}
+            tray._dispatch(lambda: tray._open("settings"))
+            return {"ok": True, "openedSettings": True}
+        return {"ok": False}
+
     def get_sleep_wake_timeline_locally(self):
         """Read only while the professional desktop view remains present."""
         from core.monitoring import sleep_wake_timeline

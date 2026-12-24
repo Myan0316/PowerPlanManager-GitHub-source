@@ -40,20 +40,65 @@ window.workspace = (() => {
     }
   }
 
+  function syncModeThumb() {
+    const sw = document.querySelector?.(".mode-switch");
+    if (!sw) return;
+    let thumb = sw.querySelector(".mode-thumb");
+    if (!thumb) {
+      thumb = document.createElement("span");
+      thumb.className = "mode-thumb";
+      thumb.setAttribute("aria-hidden", "true");
+      sw.prepend(thumb);
+      sw.classList.add("has-thumb");
+    }
+    const activeBtn = sw.querySelector('button[aria-pressed="true"]');
+    if (!activeBtn || !activeBtn.offsetWidth) return;
+    thumb.style.width = activeBtn.offsetWidth + "px";
+    thumb.style.transform = `translateX(${activeBtn.offsetLeft}px)`;
+  }
+
+  function syncNavIndicator() {
+    const nav = el("workspace-nav");
+    if (!nav || nav.hidden) return;
+    let ind = nav.querySelector(".nav-indicator");
+    if (!ind) {
+      ind = document.createElement("span");
+      ind.className = "nav-indicator";
+      ind.setAttribute("aria-hidden", "true");
+      nav.prepend(ind);
+      nav.classList.add("has-indicator");
+    }
+    const activeBtn = nav.querySelector('button[aria-current="page"]');
+    if (!activeBtn || !activeBtn.offsetHeight) {
+      ind.classList.remove("ready");
+      return;
+    }
+    ind.style.height = activeBtn.offsetHeight + "px";
+    ind.style.transform = `translateY(${activeBtn.offsetTop}px)`;
+    ind.classList.add("ready");
+  }
+
   function layout(animateRoute = true) {
     const pro = root.dataset.mode === "pro";
     const route = pro ? screen : "normal";
     placeAssistant();
     const settings = el("settings-button");
-    const settingsSlot = el(pro ? "pro-settings-slot" : "global-utility");
-    if (settings.parentElement !== settingsSlot) settingsSlot.prepend(settings);
+    const utility = el("global-utility");
+    if (settings && utility && settings.parentElement !== utility) utility.append(settings);
     const statusBar = el("workspace-status");
     const statusSlot = pro && screen === "overview" ? el("overview-status-cards") : el("normal-view").parentElement;
     if (statusBar.parentElement !== statusSlot) statusSlot.append(statusBar);
     const title = {overview:"概览", tasks:"高级任务", plans:"电源计划", editor:"电源计划 / 高级设置", monitor:"硬件监控",
-      rules:"应用规则", processes:"进程工具"}[screen];
+      rules:"应用规则", processes:"进程核心分配"}[screen];
     el("professional-breadcrumb").textContent = title ? "专业模式 / " + title : "";
+    const wasNavHidden = el("workspace-nav").hidden;
     el("workspace-nav").hidden = !pro;
+    if (pro && wasNavHidden && animateRoute && routeMotion.matches) {
+      const nav = el("workspace-nav");
+      nav.classList.remove("workspace-nav-entering");
+      void nav.offsetWidth;
+      nav.classList.add("workspace-nav-entering");
+    }
     for (const [name, page] of Object.entries(routePages)) el(page).hidden = route !== name;
     for (const button of el("workspace-nav").querySelectorAll("[data-workspace]")) {
       const route = screen === "editor" ? "plans" : screen === "tasks" ? "overview" : screen;
@@ -66,43 +111,55 @@ window.workspace = (() => {
     const nextPage = el(routePages[route]);
     if (nextPage !== visiblePage) {
       visiblePage?.classList.remove("workspace-route-entering");
-      if (visiblePage && animateRoute && routeMotion.matches) nextPage.classList.add("workspace-route-entering");
+      if (visiblePage && animateRoute && routeMotion.matches) {
+        void nextPage.offsetWidth;
+        nextPage.classList.add("workspace-route-entering");
+      }
       visiblePage = nextPage;
     }
+    syncModeThumb();
+    requestAnimationFrame?.(() => { syncModeThumb(); syncNavIndicator(); });
     syncMonitor();
   }
 
   async function mode(value, persist = true, resume = true) {
     if (persist && (working || busy || changingMode)) return;
+    const previous = root.dataset.mode === "pro" ? "pro" : "normal";
     const next = value === "pro" ? "pro" : "normal";
-    const entry = persist && next === "pro" && root.dataset.mode === "normal";
-    if (persist && next === root.dataset.mode) return;
+    const entry = persist && next === "pro" && previous === "normal";
+    if (persist && next === previous) return;
     parameterEditor.remember();
     cancelPreview(false);
     if (screen === "monitor") screen = "plans";
     if (!resume) screen = "plans";
     if (persist) changingMode = true;
+    const applyMode = (target, animate) => {
+      root.dataset.mode = target;
+      for (const name of ["normal", "pro"]) {
+        el("mode-" + name).setAttribute("aria-pressed", String(name === target));
+      }
+      layout(animate);
+      if (target === "pro") {
+        renderArtwork(find(selected));
+        if (screen === "editor") parameterEditor.resume();
+      }
+      renderStatus();
+    };
     try {
+      // Keep the unified top header stationary so .mode-thumb glides smoothly;
+      // only the workspace area below the header animates in.
+      applyMode(next, persist);
       let grant;
       if (persist && api?.set_workspace) {
         grant = await api.set_workspace(next);
         appearance.Workspace = next;
         parameterEditor.showGrant(grant);
       }
-      root.dataset.mode = next;
-      for (const name of ["normal", "pro"]) {
-        el("mode-" + name).setAttribute("aria-pressed", String(name === next));
-      }
-      layout(persist);
-      if (next === "pro") {
-        renderArtwork(find(selected));
-        if (screen === "editor") parameterEditor.resume();
-      }
-      renderStatus();
       if (entry && grant?.available && grant.policy === "onEntry" && !grant.expires) {
         el("entry-authorization").showModal();
       }
     } catch (error) {
+      applyMode(previous, false);
       el("message").textContent = "切换模式失败。" + text(error);
     } finally {
       changingMode = false;
@@ -130,6 +187,8 @@ window.workspace = (() => {
     }
     screen = next;
     layout();
+    window.addEventListener?.("resize", () => { syncModeThumb(); syncNavIndicator(); });
+    requestAnimationFrame?.(() => { syncModeThumb(); syncNavIndicator(); });
     renderStatus();
     const id = {overview: "pro-overview-title", tasks: "pro-tasks-title", rules: "pro-rules-title", processes: "pro-processes-title",
                 monitor: "back-monitor"}[next];
@@ -143,6 +202,8 @@ window.workspace = (() => {
     else if (previous?.screen && previous.screen !== "plans") {
       screen = previous.screen;
       layout();
+    window.addEventListener?.("resize", () => { syncModeThumb(); syncNavIndicator(); });
+    requestAnimationFrame?.(() => { syncModeThumb(); syncNavIndicator(); });
       renderStatus();
     } else showDetail(false);
     if (previous?.trigger?.getClientRects().length) previous.trigger.focus();
@@ -153,6 +214,8 @@ window.workspace = (() => {
     if (!resume) editorReturn = screen === "tasks" ? "tasks" : undefined;
     screen = "editor";
     layout();
+    window.addEventListener?.("resize", () => { syncModeThumb(); syncNavIndicator(); });
+    requestAnimationFrame?.(() => { syncModeThumb(); syncNavIndicator(); });
     renderStatus();
   }
 
@@ -160,6 +223,8 @@ window.workspace = (() => {
     screen = "plans";
     el("pro-view").dataset.pane = "detail";
     layout();
+    window.addEventListener?.("resize", () => { syncModeThumb(); syncNavIndicator(); });
+    requestAnimationFrame?.(() => { syncModeThumb(); syncNavIndicator(); });
     renderStatus();
     if (narrow.matches && focus) el("browse-plans").focus();
   }
@@ -172,6 +237,8 @@ window.workspace = (() => {
     editorReturn = undefined;
     screen = "tasks";
     layout();
+    window.addEventListener?.("resize", () => { syncModeThumb(); syncNavIndicator(); });
+    requestAnimationFrame?.(() => { syncModeThumb(); syncNavIndicator(); });
     renderStatus();
     const opener = el("task-open-editor");
     (opener.disabled ? el("pro-tasks-title") : opener).focus();
@@ -784,6 +851,8 @@ window.workspace = (() => {
     parameterEditor.init();
     preferences.init();
     layout();
+    window.addEventListener?.("resize", () => { syncModeThumb(); syncNavIndicator(); });
+    requestAnimationFrame?.(() => { syncModeThumb(); syncNavIndicator(); });
     el("workspace-search").oninput = filterTasks;
     el("mode-normal").onclick = () => mode("normal");
     el("mode-pro").onclick = () => mode("pro");
@@ -819,6 +888,8 @@ window.workspace = (() => {
     el("browse-plans").onclick = () => {
       el("pro-view").dataset.pane = "plans";
       layout();
+    window.addEventListener?.("resize", () => { syncModeThumb(); syncNavIndicator(); });
+    requestAnimationFrame?.(() => { syncModeThumb(); syncNavIndicator(); });
       el("back-to-plan").focus();
     };
     el("back-to-plan").onclick = () => showDetail();

@@ -1,21 +1,21 @@
-/* The task route uses the same professional workspace and native entry points. */
+/* The task route uses the same professional workspace and unified design tokens. */
 #pro-tasks {
-  --task-line: #e9dac4;
-  --task-tint: #f3eadb;
-  --task-wash: #fcf8f1;
-  --task-tag: #efe5d6;
-  --task-ink: #55351e;
-  --task-primary: #8b4c23;
+  --task-line: var(--line);
+  --task-tint: var(--surface);
+  --task-wash: var(--surface-2);
+  --task-tag: var(--accent-soft);
+  --task-ink: var(--ink);
+  --task-primary: var(--accent);
   container: professional-tasks / inline-size;
   padding-top: 8px;
 }
 :root[data-dark="true"] #pro-tasks {
-  --task-line: #63533f;
-  --task-tint: #322c25;
-  --task-wash: #29251e;
-  --task-tag: #493a29;
-  --task-ink: #f1d4b4;
-  --task-primary: #9e5a2c;
+  --task-line: var(--line);
+  --task-tint: var(--surface);
+  --task-wash: var(--surface-2);
+  --task-tag: var(--accent-soft);
+  --task-ink: var(--ink);
+  --task-primary: var(--accent);
 }
 .professional-task-hero {
   display: grid;

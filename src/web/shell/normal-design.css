@@ -1,43 +1,19 @@
-/* The daily workspace follows the chosen scenario-first design. */
+/* The daily workspace shares the unified Obsidian Dark / Fluent Light tokens. */
 :root[data-mode="normal"] {
-  --daily-teal: #087b68;
+  --daily-teal: var(--ink);
   --daily-ink: var(--text);
-  --daily-line: #d6e1ea;
-  --daily-selected: #f1f9f6;
-  --daily-pill: #d9f1e9;
-  --daily-shell: #f5f7f8;
+  --daily-line: var(--line);
+  --daily-selected: var(--accent-soft);
+  --daily-pill: var(--accent-soft);
+  --daily-shell: var(--canvas);
   background: var(--daily-shell);
 }
 :root[data-mode="normal"][data-dark="true"] {
-  --daily-teal: #72dbc1;
+  --daily-teal: var(--ink);
   --daily-line: var(--line);
-  --daily-selected: #1c3535;
-  --daily-pill: #24483e;
+  --daily-selected: var(--accent-soft);
+  --daily-pill: var(--accent-soft);
   --daily-shell: var(--canvas);
-}
-:root[data-mode="normal"] body > header {
-  min-height: 64px;
-  padding-inline: max(26px, calc((100vw - 1136px) / 2 + 26px));
-}
-:root[data-mode="normal"] header strong {
-  font-size: 1.03rem;
-  color: var(--daily-ink);
-}
-.app-brand-mark, .settings-mark { display: none; }
-:root[data-mode="normal"] header strong::before { content: none; }
-:root[data-mode="normal"] .app-brand-mark {
-  color: var(--daily-teal);
-  display: block;
-  padding: 7px;
-  width: 30px;
-  height: 30px;
-  flex: none;
-  background: var(--daily-pill);
-  border-radius: 9px;
-}
-:root[data-mode="normal"] .settings-mark { display: inline-block; width: 15px; margin-right: 5px; vertical-align: -.15em; }
-:root[data-mode="normal"] :is(.app-brand-mark, .settings-mark) {
-  fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round;
 }
 :root[data-mode="normal"] .mode-switch { border-color: var(--daily-line); }
 :root[data-mode="normal"] .mode-switch button[aria-pressed="true"] { color: var(--daily-teal); }
@@ -142,9 +118,9 @@
 #scenario-selected-name { font-size: .98rem; }
 #scenario-selected-note { color: var(--muted); font-size: .85rem; }
 :root[data-mode="normal"] :is(#preview-selected, #apply-preview).primary {
-  background: #087b68;
-  border-color: #087b68;
-  color: #fff;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
   min-height: 39px;
   padding: 6px 14px;
   font-weight: 650;
@@ -205,7 +181,6 @@
 :root[data-mode="normal"] #current #refresh { order: 3; }
 :root[data-mode="normal"] :is(#restore-plan, #return-drafts) { order: 4; }
 @media (max-width: 719px) {
-  :root[data-mode="normal"] body > header { min-height: 46px; padding: 4px 14px; }
   :root[data-mode="normal"] #current-supply { display: none; }
   :root[data-mode="normal"] #normal-view[data-preview="true"] { grid-template-columns: minmax(0, 1fr); }
   #normal-view[data-preview="true"] #scenarios { display: none; }
@@ -229,7 +204,6 @@
   :root[data-mode="normal"] :is(#preview-selected, #apply-preview).primary { min-height: 34px; padding: 4px 8px; }
 }
 @media (max-height: 520px) {
-  :root[data-mode="normal"] body > header { min-height: 46px; }
   :root[data-mode="normal"] #global-utility #draft-assistant { padding-inline: 4px; }
 }
 @media (max-height: 425px) {

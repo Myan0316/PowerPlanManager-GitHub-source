@@ -7,10 +7,11 @@ from core.common.version import TITLE
 
 
 class Tray:
-    def __init__(self, window, api, *, instance=None):
+    def __init__(self, window, api, *, instance=None, card_window=None):
         self.window = window
         self.api = api
         self.instance = instance
+        self.card_window = card_window
         self.icon = None
         self.menu = None
         self.attached = False
@@ -22,6 +23,17 @@ class Tray:
         self.exiting = False
         self._hide_prompt_open = False
         self.visible = None
+        self._hover_timer = None
+        self._anim_timer = None
+        self._anim_state = None
+        self._hover_origin = None
+        self._hover_started_at = None
+        self._leave_started_at = None
+        self._last_card_interact = 0.0
+        self._card_js_hover = False
+        self._card_visible = False
+        self._card_pinned = False
+        self._card_styled = False
 
     def start(self):
         # pywebview has initialised pythonnet and the form by the loaded event.
@@ -49,12 +61,19 @@ class Tray:
             # Without session events, never offer a long-lived authorization.
             self._unsubscribe()
         try:
-            self.menu = ContextMenuStrip()
-            self.menu.Opening += self._populate
             self.icon = NotifyIcon()
             self.icon.Icon = self.form.Icon
-            self.icon.Text = TITLE + "\n双击打开"
-            self.icon.ContextMenuStrip = self.menu
+            if self.card_window is not None:
+                self.icon.Text = ""
+                self.icon.ContextMenuStrip = None
+                self.icon.MouseMove += self._on_icon_hover
+                self.icon.MouseClick += self._on_icon_click
+                self._init_hover_timer()
+            else:
+                self.menu = ContextMenuStrip()
+                self.menu.Opening += self._populate
+                self.icon.Text = TITLE + "\n双击打开"
+                self.icon.ContextMenuStrip = self.menu
             self.icon.DoubleClick += self._show
             self.icon.Visible = True
             self.available = bool(self.icon.Visible and self.icon.Icon is not None and self._shell_ready())
@@ -154,10 +173,268 @@ class Tray:
 
     def _show(self, *args):
         from System.Windows.Forms import FormWindowState
+        self._hide_card()
         self.form.Show()
         if self.form.WindowState == FormWindowState.Minimized:
             self.form.WindowState = FormWindowState.Normal
         self.form.Activate()
+
+    def _init_hover_timer(self):
+        try:
+            from System.Windows.Forms import Timer
+            self._hover_timer = Timer()
+            self._hover_timer.Interval = 50
+            self._hover_timer.Tick += self._on_hover_tick
+            self._anim_timer = Timer()
+            self._anim_timer.Interval = 16
+            self._anim_timer.Tick += self._on_anim_tick
+        except Exception:
+            self._hover_timer = None
+            self._anim_timer = None
+
+    @staticmethod
+    def _cursor_pos_px():
+        import ctypes
+        from ctypes import wintypes
+        pt = wintypes.POINT()
+        if ctypes.WinDLL("user32.dll", winmode=0x800).GetCursorPos(ctypes.byref(pt)):
+            return int(pt.x), int(pt.y)
+        from System.Windows.Forms import Cursor
+        pos = Cursor.Position
+        return int(pos.X), int(pos.Y)
+
+    @staticmethod
+    def _window_rect_px(form):
+        import ctypes
+        from ctypes import wintypes
+        rc = wintypes.RECT()
+        hwnd = int(form.Handle.ToInt64())
+        if ctypes.WinDLL("user32.dll", winmode=0x800).GetWindowRect(hwnd, ctypes.byref(rc)):
+            return int(rc.left), int(rc.top), int(rc.right), int(rc.bottom)
+        b = form.Bounds
+        return int(b.Left), int(b.Top), int(b.Right), int(b.Bottom)
+
+    def _on_icon_click(self, sender, args):
+        if self.card_window is None or self.exiting or self.locked or self.suspended:
+            return
+        from System.Windows.Forms import MouseButtons
+        if args.Button == MouseButtons.Left:
+            self._show()
+            return
+        if args.Button == MouseButtons.Right:
+            cx, cy = self._cursor_pos_px()
+            self._hover_origin = (cx, cy)
+            if not self._card_visible:
+                self._show_card(cx, cy)
+            if self._hover_timer is not None and not self._hover_timer.Enabled:
+                self._hover_timer.Start()
+
+    def _on_icon_hover(self, sender, args):
+        if self.card_window is None or self.exiting or self.locked or self.suspended:
+            return
+        import time
+        cx, cy = self._cursor_pos_px()
+        self._hover_origin = (cx, cy)
+        self._leave_started_at = None
+        if not self._card_visible and self._hover_started_at is None:
+            self._hover_started_at = time.monotonic()
+        if self._hover_timer is not None and not self._hover_timer.Enabled:
+            self._hover_timer.Start()
+
+    def _on_hover_tick(self, sender, args):
+        import time
+        now = time.monotonic()
+        cx, cy = self._cursor_pos_px()
+        near_icon = False
+        if self._hover_origin is not None:
+            ox, oy = self._hover_origin
+            near_icon = abs(cx - ox) <= 32 and abs(cy - oy) <= 32
+
+        if not self._card_visible:
+            if not near_icon:
+                self._hover_started_at = None
+                if self._hover_timer is not None:
+                    self._hover_timer.Stop()
+                return
+            if self._hover_started_at is not None and (now - self._hover_started_at) >= 0.50:
+                self._hover_started_at = None
+                self._show_card(cx, cy)
+            return
+
+        if self._card_pinned:
+            self._leave_started_at = None
+            return
+
+        # Brief grace period after clicking controls inside the card.
+        if (now - self._last_card_interact) < 0.45:
+            self._leave_started_at = None
+            return
+
+        in_card = self._card_js_hover
+        card_form = getattr(self.card_window, "native", None)
+        if not in_card and card_form is not None and not card_form.IsDisposed:
+            left, top, right, bottom = self._window_rect_px(card_form)
+            in_card = (left - 16 <= cx <= right + 16 and top - 16 <= cy <= bottom + 40)
+        if near_icon or in_card:
+            self._leave_started_at = None
+        else:
+            if self._leave_started_at is None:
+                self._leave_started_at = now
+            elif (now - self._leave_started_at) >= 0.15:
+                self._hide_card(animated=True)
+
+    def _apply_card_window_chrome(self, card_form):
+        # Set WS_EX_TOOLWINDOW (no taskbar icon) + native Win11 rounded corners,
+        # without mutating ShowInTaskbar (which would recreate the handle).
+        if self._card_styled:
+            return
+        try:
+            import ctypes
+            user32 = ctypes.WinDLL("user32.dll", winmode=0x800)
+            GWL_EXSTYLE = -20
+            WS_EX_TOOLWINDOW = 0x00000080
+            WS_EX_TOPMOST = 0x00000008
+            WS_EX_APPWINDOW = 0x00040000
+            hwnd = int(card_form.Handle.ToInt64())
+            ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            new_ex = (ex & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+            if new_ex != ex:
+                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex)
+            try:
+                dwmapi = ctypes.WinDLL("dwmapi.dll", winmode=0x800)
+                DWMWA_WINDOW_CORNER_PREFERENCE = 33
+                DWMWCP_ROUND = ctypes.c_int(2)
+                dwmapi.DwmSetWindowAttribute(
+                    hwnd, DWMWA_WINDOW_CORNER_PREFERENCE,
+                    ctypes.byref(DWMWCP_ROUND), ctypes.sizeof(DWMWCP_ROUND),
+                )
+            except Exception:
+                pass
+            self._card_styled = True
+        except Exception:
+            pass
+
+    def _on_anim_tick(self, sender, args):
+        import time
+        state = self._anim_state
+        card_form = getattr(self.card_window, "native", None)
+        if state is None or card_form is None or card_form.IsDisposed:
+            if self._anim_timer is not None:
+                self._anim_timer.Stop()
+            self._anim_state = None
+            return
+        now = time.monotonic()
+        t = min(1.0, max(0.0, (now - state["start"]) / state["duration"]))
+        if state["kind"] == "show":
+            eased = 1.0 - (1.0 - t) ** 3  # cubic ease-out
+            y = int(round(state["from_y"] + (state["to_y"] - state["from_y"]) * eased))
+            card_form.Top = y
+            card_form.Opacity = max(0.01, eased)
+            if t >= 1.0:
+                card_form.Top = state["to_y"]
+                card_form.Opacity = 1.0
+                self._anim_state = None
+                self._anim_timer.Stop()
+        else:
+            eased = t * t  # quadratic ease-in
+            y = int(round(state["from_y"] + (state["to_y"] - state["from_y"]) * eased))
+            card_form.Top = y
+            card_form.Opacity = max(0.0, 1.0 - eased)
+            if t >= 1.0:
+                self._anim_state = None
+                self._anim_timer.Stop()
+                self._finish_hide_card()
+
+    def _show_card(self, anchor_x, anchor_y):
+        card_form = getattr(self.card_window, "native", None)
+        if card_form is None or card_form.IsDisposed:
+            return
+        try:
+            import time
+            from System.Drawing import Point
+            from System.Windows.Forms import FormStartPosition, Screen
+            area = Screen.FromPoint(Point(anchor_x, anchor_y)).WorkingArea
+            w = int(card_form.Width)
+            h = int(card_form.Height)
+            x = max(int(area.Left) + 8, min(anchor_x - w // 2, int(area.Right) - w - 8))
+            # Position directly ABOVE the icon (supports both bottom taskbar & Win11 overflow flyout).
+            if anchor_y < int(area.Bottom):
+                target_y = max(int(area.Top) + 8, anchor_y - h - 22)
+            else:
+                target_y = max(int(area.Top) + 8, int(area.Bottom) - h - 8)
+            start_y = target_y + 18
+
+            self._apply_card_window_chrome(card_form)
+            card_form.StartPosition = FormStartPosition.Manual
+            card_form.Opacity = 0.0
+            card_form.Location = Point(x, start_y)
+            if not card_form.Visible:
+                card_form.Show()
+            card_form.Location = Point(x, start_y)
+            card_form.BringToFront()
+            self._card_visible = True
+            self._leave_started_at = None
+
+            wv = getattr(getattr(card_form, "browser", None), "webview", None)
+            if wv is not None and getattr(wv, "CoreWebView2", None) is not None:
+                wv.ExecuteScriptAsync("window.trayCardShow?.()")
+
+            if self._anim_timer is not None:
+                self._anim_state = {
+                    "kind": "show",
+                    "start": time.monotonic(),
+                    "duration": 0.20,
+                    "from_y": start_y,
+                    "to_y": target_y,
+                }
+                self._anim_timer.Start()
+            else:
+                card_form.Location = Point(x, target_y)
+                card_form.Opacity = 1.0
+        except Exception:
+            self._card_visible = False
+
+    def _finish_hide_card(self):
+        card_form = getattr(self.card_window, "native", None)
+        if card_form is not None and not card_form.IsDisposed:
+            try:
+                wv = getattr(getattr(card_form, "browser", None), "webview", None)
+                if wv is not None and getattr(wv, "CoreWebView2", None) is not None:
+                    wv.ExecuteScriptAsync("window.trayCardHide?.()")
+            except Exception:
+                pass
+            try:
+                card_form.Hide()
+                card_form.Opacity = 1.0
+            except Exception:
+                pass
+
+    def _hide_card(self, *, animated=False):
+        self._hover_started_at = None
+        self._leave_started_at = None
+        self._card_js_hover = False
+        if self._hover_timer is not None and self._hover_timer.Enabled:
+            self._hover_timer.Stop()
+        if not self._card_visible:
+            return
+        self._card_visible = False
+        card_form = getattr(self.card_window, "native", None)
+        if animated and self._anim_timer is not None and card_form is not None and not card_form.IsDisposed:
+            import time
+            cur_y = int(card_form.Top)
+            self._anim_state = {
+                "kind": "hide",
+                "start": time.monotonic(),
+                "duration": 0.12,
+                "from_y": cur_y,
+                "to_y": cur_y + 12,
+            }
+            self._anim_timer.Start()
+            return
+        if self._anim_timer is not None and self._anim_timer.Enabled:
+            self._anim_timer.Stop()
+        self._anim_state = None
+        self._finish_hide_card()
 
     def _open(self, tool):
         self._show()
@@ -273,6 +550,25 @@ class Tray:
 
     def _closed(self, sender, args):
         self.attached = self.available = False
+        self._hide_card()
+        if self._hover_timer is not None:
+            try:
+                self._hover_timer.Dispose()
+            except Exception:
+                pass
+            self._hover_timer = None
+        if self._anim_timer is not None:
+            try:
+                self._anim_timer.Dispose()
+            except Exception:
+                pass
+            self._anim_timer = None
+        card_form = getattr(self.card_window, "native", None)
+        if card_form is not None and not card_form.IsDisposed:
+            try:
+                card_form.Close()
+            except Exception:
+                pass
         self._unsubscribe()
         if self.icon is not None:
             self.icon.Visible = False
@@ -290,6 +586,7 @@ class Tray:
 
     def _populate(self, sender, args):
         from System.Windows.Forms import ToolStripSeparator
+        self._hide_card()
         while self.menu.Items.Count:
             item = self.menu.Items[0]
             self.menu.Items.RemoveAt(0)

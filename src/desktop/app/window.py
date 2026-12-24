@@ -8,15 +8,27 @@ from core.common.version import TITLE
 
 
 def create_main_window(*, api, hidden=False, instance=None):
-    page = Path(__file__).resolve().parents[2] / "web" / "index.html"
+    web_dir = Path(__file__).resolve().parents[2] / "web"
+    page = web_dir / "index.html"
     api._allow_background = not hidden  # Also supports explicit inert test-only bridges.
     window = webview.create_window(
         TITLE, str(page), js_api=api,
-        width=940, height=620, resizable=True, min_size=(420, 460), background_color="#f4f6fa", hidden=hidden,
+        width=1020, height=660, resizable=True, min_size=(420, 460), background_color="#121418", hidden=hidden,
     )
     window.events.closing += api._can_close
     if not hidden:
-        api._tray = Tray(window, api, instance=instance)
+        card_window = None
+        tray_card_page = web_dir / "tray-card.html"
+        if tray_card_page.is_file():
+            try:
+                card_window = webview.create_window(
+                    "托盘监控", str(tray_card_page), js_api=api,
+                    width=348, height=440, frameless=True, on_top=True,
+                    resizable=False, background_color="#1a1d23", hidden=True,
+                )
+            except Exception:
+                card_window = None
+        api._tray = Tray(window, api, instance=instance, card_window=card_window)
         window.events.loaded += api._tray.start
     return window
 

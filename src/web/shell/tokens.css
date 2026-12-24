@@ -1,0 +1,217 @@
+/* Unified design tokens: Obsidian Dark (电竞深色) & Fluent Light (浅色). */
+:root {
+  /* Motion */
+  --dur-fast: 120ms;
+  --dur-base: 200ms;
+  --dur-slow: 320ms;
+  --ease-out: cubic-bezier(.2, .8, .2, 1);
+  --ease-in: cubic-bezier(.4, 0, 1, 1);
+
+  /* Typography */
+  --fs-xs: 12px;
+  --fs-s: 13px;
+  --fs-m: 14px;
+  --fs-l: 16px;
+  --fs-xl: 20px;
+  --fs-2xl: 28px;
+
+  /* Spacing (4px grid) */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+
+  /* Fluent Light palette */
+  --bg: #f3f3f3;
+  --canvas: var(--bg);
+  --surface: #ffffff;
+  --surface-2: #f6f7f9;
+  --subtle: var(--surface-2);
+  --line: #e3e5e9;
+  --control: #c5ccd6;
+  --text: #1b1b1f;
+  --muted: #5f6673;
+  --accent: #0067c0;
+  --accent-ink: #ffffff;
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, var(--surface));
+  --tint: var(--accent-soft);
+  --ink: color-mix(in srgb, var(--accent) 82%, #0d1b33);
+  --primary: color-mix(in srgb, var(--accent) 92%, #0d1b33);
+  --ok: #0f7b0f;
+  --positive: var(--ok);
+  --positive-bg: #e5f5e5;
+  --warn: #9d5d00;
+  --danger: #c42b1c;
+  --pcore: #0067c0;
+  --ecore: #8a5cd1;
+  --ccd0: #d94f26;
+  --ccd1: #0067c0;
+  --radius-s: 4px;
+  --radius-m: 8px;
+  --radius-l: 12px;
+  --shadow: 0 2px 6px rgb(20 30 50 / .05), 0 10px 28px rgb(20 30 50 / .08);
+  --shadow-lg: 0 16px 40px rgb(20 30 50 / .18);
+}
+
+:root[data-dark="true"] {
+  /* Obsidian Dark palette (电竞深色) */
+  --bg: #121418;
+  --canvas: var(--bg);
+  --surface: #1a1d23;
+  --surface-2: #22262e;
+  --subtle: var(--surface-2);
+  --line: #2c313b;
+  --control: #464e5e;
+  --text: #e7e9ee;
+  --muted: #8b92a1;
+  --accent: #3b82f6;
+  --accent-ink: #ffffff;
+  --accent-soft: color-mix(in srgb, var(--accent) 18%, var(--surface));
+  --tint: var(--accent-soft);
+  --ink: color-mix(in srgb, var(--accent) 55%, white);
+  --primary: var(--accent);
+  --ok: #22c55e;
+  --positive: var(--ok);
+  --positive-bg: rgb(34 197 94 / .15);
+  --warn: #f59e0b;
+  --danger: #ef4444;
+  --pcore: #3b82f6;
+  --ecore: #a78bfa;
+  --ccd0: #f97316;
+  --ccd1: #3b82f6;
+  --radius-s: 4px;
+  --radius-m: 6px;
+  --radius-l: 10px;
+  --shadow: 0 6px 24px rgb(0 0 0 / .32);
+  --shadow-lg: 0 16px 48px rgb(0 0 0 / .48);
+}
+
+/* Custom animated checkbox across the app (excludes toggle switches). */
+input[type="checkbox"]:not(.toggle) {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  margin: 0;
+  border: 1.5px solid var(--control);
+  border-radius: var(--radius-s);
+  background: var(--surface-2);
+  cursor: pointer;
+  vertical-align: middle;
+  transition: background-color var(--dur-fast) var(--ease-out),
+              border-color var(--dur-fast) var(--ease-out),
+              transform var(--dur-fast) var(--ease-out);
+}
+input[type="checkbox"]:not(.toggle):hover:not(:disabled) {
+  border-color: var(--accent);
+}
+input[type="checkbox"]:not(.toggle):active:not(:disabled) {
+  transform: scale(.9);
+}
+input[type="checkbox"]:not(.toggle)::after {
+  content: "";
+  width: 9px;
+  height: 5px;
+  border-left: 2px solid var(--accent-ink);
+  border-bottom: 2px solid var(--accent-ink);
+  transform: translateY(-1px) rotate(-45deg) scale(0);
+  opacity: 0;
+  transition: transform var(--dur-base) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+}
+input[type="checkbox"]:not(.toggle):checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+input[type="checkbox"]:not(.toggle):checked::after {
+  transform: translateY(-1px) rotate(-45deg) scale(1);
+  opacity: 1;
+}
+input[type="checkbox"]:not(.toggle):indeterminate {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+input[type="checkbox"]:not(.toggle):indeterminate::after {
+  width: 9px;
+  height: 0;
+  border-left: 0;
+  border-bottom: 2px solid var(--accent-ink);
+  transform: none;
+  opacity: 1;
+}
+input[type="checkbox"]:not(.toggle):disabled {
+  opacity: .45;
+  cursor: default;
+}
+@media (forced-colors: active) {
+  input[type="checkbox"]:not(.toggle) {
+    appearance: auto;
+    -webkit-appearance: auto;
+  }
+  input[type="checkbox"]:not(.toggle)::after { display: none; }
+}
+
+/* Smooth View Transitions for Normal <-> Pro mode switches. */
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  ::view-transition-old(root) {
+    animation: var(--dur-fast) var(--ease-in) both ppm-vt-out;
+  }
+  ::view-transition-new(root) {
+    animation: var(--dur-slow) var(--ease-out) both ppm-vt-in;
+  }
+  @keyframes ppm-vt-out {
+    to { opacity: 0; transform: translateY(-4px); }
+  }
+  @keyframes ppm-vt-in {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: none; }
+  }
+
+  /* Dialog enter + exit transitions (allow-discrete + @starting-style). */
+  dialog {
+    opacity: 0;
+    transform: scale(.97) translateY(6px);
+    transition: opacity var(--dur-fast) var(--ease-in),
+                transform var(--dur-fast) var(--ease-in),
+                overlay var(--dur-fast) allow-discrete,
+                display var(--dur-fast) allow-discrete;
+  }
+  dialog[open] {
+    opacity: 1;
+    transform: none;
+    transition-duration: var(--dur-base);
+    transition-timing-function: var(--ease-out);
+  }
+  @starting-style {
+    dialog[open] {
+      opacity: 0;
+      transform: scale(.97) translateY(6px);
+    }
+  }
+  dialog::backdrop {
+    background: rgb(0 0 0 / 0);
+    transition: background-color var(--dur-base) var(--ease-out),
+                overlay var(--dur-base) allow-discrete,
+                display var(--dur-base) allow-discrete;
+  }
+  dialog[open]::backdrop {
+    background: rgb(10 14 24 / .46);
+  }
+  @starting-style {
+    dialog[open]::backdrop {
+      background: rgb(0 0 0 / 0);
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce), (forced-colors: active) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+}
