@@ -73,10 +73,11 @@ class PlanApi:
         self._rule_archive_generation = 0
         self._rule_archive_review = None
         self._session_writer_lease = None
-        # The released app cannot yet establish durable multi-rule ownership.
-        # A future trusted composition root, never the renderer, may bind an
-        # already admitted LocalRuleSession under the common writer guard.
+        # Only the real desktop lifecycle can attach a release-admitted
+        # owner setup; a renderer or background caller cannot bind a session.
         self._local_rule_session = None
+        self._owned_rule_setup = None
+        self._owned_rule_setup_lock = threading.Lock()
         self._allow_background = False
         self._desktop_visibility_lock = threading.Lock()
         self._desktop_visibility_epoch = 0
@@ -1551,9 +1552,73 @@ class PlanApi:
         return {"status": "blocked", "reason": "runtime_not_admitted", "phase": "unavailable",
                 "activation_available": False, "keep_current_available": False}
 
+    @contextmanager
+    def _owned_rule_guard(self):
+        acquired = self._lock.acquire(blocking=False)
+        try:
+            if (not acquired or not self._ready or self._closing or self._config_issue
+                    or self._unknown_state is not False or self._pending_recovery is not None
+                    or not elevation.helper_drain_confirmed()):
+                yield False
+                return
+            prior = self._rule_startup_blocker
+            owned = rule_startup_guard.OWNED_REVIEW
+            if prior not in (None, owned):
+                yield False
+                return
+            current = rule_startup_guard.read_startup_status()
+            if prior == owned and current == rule_startup_guard.CLEAR:
+                self._rule_startup_blocker = rule_startup_guard.OWNER_UNVERIFIED
+                yield False
+                return
+            if current != rule_startup_guard.CLEAR:
+                self._rule_startup_blocker = current
+            yield current in (rule_startup_guard.CLEAR, owned)
+        finally:
+            if acquired:
+                self._lock.release()
+
+    def _connect_owned_rule_setup(self):
+        from desktop.rules.rule_owned_runtime import DesktopOwnedRuleSetup
+        if self._owned_rule_setup is not None or self._local_rule_session is not None:
+            raise RuntimeError("本机多规则会话已经连接。")
+        self._owned_rule_setup = DesktopOwnedRuleSetup(
+            lease=self._session_writer_lease, app_guard=self._owned_rule_guard, legacy=self._switcher,
+            visibility=self._rule_backup_visibility_epoch, confirm=self._native_rule_session_confirmation,
+            mark_unknown=lambda target: self._mark_unknown({"kind": "multi_rule", "plan": target}),
+        )
+
     def local_rule_session_status(self):
         session = self._local_rule_session
-        return session.status() if session is not None else self._local_rule_unavailable()
+        if session is not None:
+            return session.status()
+        result = self._local_rule_unavailable()
+        if self._owned_rule_setup is not None and self._ready and self._rule_backup_visibility_epoch() is not None:
+            result.update(reason="explicit_owner_preparation_required", preparation_available=True)
+        return result
+
+    def prepare_local_rule_session(self):
+        """Visible native Windows consent only; no JS confirmation or plan change."""
+        result = self._local_rule_unavailable()
+        if self._owned_rule_setup is None:
+            return result
+        if not self._owned_rule_setup_lock.acquire(blocking=False):
+            return {**result, "status": "busy", "reason": "local_rule_session_busy"}
+        try:
+            if self._local_rule_session is not None:
+                return self._local_rule_session.status()
+            status, session = self._owned_rule_setup.prepare()
+            if status != "prepared" or session is None:
+                return {**result, "status": status, "reason": "owner_preparation_" + status}
+            # Cannot publish a local session after shutdown reserved the
+            # close; no native plan action has happened in preparation.
+            with self._lock:
+                if self._closing:
+                    return result
+                self._local_rule_session = session
+            return session.status()
+        finally:
+            self._owned_rule_setup_lock.release()
 
     def review_local_rule_session(self, action):
         session = self._local_rule_session
@@ -2101,8 +2166,10 @@ class PlanApi:
         if self._unknown_state:
             if not elevation.helper_drain_confirmed():
                 raise RuntimeError(HELPER_DRAIN_MESSAGE)
+            target = self._pending_recovery
+            if type(target) is dict and target.get("kind") == "multi_rule":
+                raise RuntimeError("多规则写入结果待核对。请停止或重启后在“本机多规则会话”中核对；普通刷新不会继续写入。")
             try:
-                target = self._pending_recovery
                 result = recovery.verify(target, plans)
                 if target.get("kind") == "draft_copy":
                     present = any(row["id"] == target["plan"] for row in plans)

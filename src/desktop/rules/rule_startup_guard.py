@@ -1,10 +1,8 @@
-"""Read-only startup tripwire for experimental rule write history.
+"""Read-only desktop startup interlock for multi-rule write history.
 
-The released legacy-only installation creates neither file. A future arming
-path must persist a separate ever-armed marker before the first native write,
-outside the settings/reset lifecycle. This startup guard does not create,
-repair, or clear either file. Removal of both files by another actor is not
-detectable here and must not be treated as recovery in a future arming path.
+Legacy journals remain fenced by their original files. A v2-enabled desktop
+checks the independent owner key even when both files are absent. This guard
+never enrolls, repairs, replays, or releases any power writer.
 """
 import stat
 
@@ -15,6 +13,8 @@ from core.rules.rule_write_journal import FILENAME, RuleWriteJournal
 # write history as a clean installation. There is no arming writer in this app.
 PROVENANCE_FILENAME = "rule-write-ever-armed.json"
 CLEAR = "no_rule_write_artifacts"
+OWNED_REVIEW = "v2_owned_write_history_review_required"
+OWNER_UNVERIFIED = "v2_rule_ownership_unverified"
 
 BLOCKED_MESSAGE = (
     "多规则写入记录需要在本机单独核对。已暂停自动切换和本应用的电源写入；"
@@ -29,9 +29,28 @@ def _entry(path):
         return None
 
 
+
+def _independent_owner():
+    # A production role cannot be accepted merely from a named file. The
+    # closed v2 release does not alter existing startup behavior.
+    from desktop.rules.rule_owner_enrollment import release_admitted
+    if not release_admitted():
+        return None
+    from desktop.rules.rule_native_anchor_write import NativeRuleStartupAnchor
+    from desktop.rules.rule_owner_anchor import AnchorStatus, read_anchor
+    result = read_anchor(NativeRuleStartupAnchor())
+    if result.status is AnchorStatus.PRESENT:
+        return OWNED_REVIEW
+    if result.status is AnchorStatus.MISSING:
+        return None
+    return OWNER_UNVERIFIED
+
 def read_startup_status():
     """Allow legacy when neither artifact exists; otherwise fail closed."""
     try:
+        independent = _independent_owner()
+        if independent is not None:
+            return independent
         root = data_directory()
         parent = _entry(root)
         if parent is not None and (not stat.S_ISDIR(parent.st_mode)
@@ -44,7 +63,8 @@ def read_startup_status():
         if (before is None) != (after is None):
             return "rule_write_provenance_changed"
         if result.status == "uninitialized":
-            return CLEAR
+            # Bracket absence, including first creation during the file read.
+            return _independent_owner() or CLEAR
         return result.status
     except (OSError, RuntimeError, ValueError):
         return "unreadable_rule_write_directory"

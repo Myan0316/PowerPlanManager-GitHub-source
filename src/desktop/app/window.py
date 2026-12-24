@@ -27,10 +27,12 @@ def run(*, instance=None, started=None, timings=None):
     # Claim before constructing a live PlanApi, for both manual and login
     # launches. Only cooperating builds in this Windows session share it.
     # The helper is a bound child of a writer, not a second desktop writer.
+    from desktop.rules.rule_owner_enrollment import release_admitted
     from desktop.rules.rule_runtime_ports import DesktopWriterLease
 
+    owned_v2 = release_admitted()
     try:
-        lease = DesktopWriterLease.acquire()
+        lease = DesktopWriterLease.acquire(machine_wide=True) if owned_v2 else DesktopWriterLease.acquire()
     except OSError as error:
         raise RuntimeError("无法确认写入租约，未启动此实例或自动规则。") from error
     if lease is None:
@@ -48,6 +50,8 @@ def run(*, instance=None, started=None, timings=None):
 
         api = PlanApi()
         api._session_writer_lease = lease
+        if owned_v2:
+            api._connect_owned_rule_setup()
         api._startup.update(timings or {})
         mark("imports")
         window = create_main_window(api=api, instance=instance)

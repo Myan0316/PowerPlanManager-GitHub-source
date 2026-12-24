@@ -287,6 +287,17 @@ class _HeldProfile:
         self._require_live()
         return self.snapshot.known_folder.child.path
 
+    def verify_caller(self):
+        """Fresh native identity and input desktop; any loss is sticky."""
+        try:
+            self._require_live()
+            current, sample = _caller()
+            _needed(current == self.caller and sample == self.snapshot.token)
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError, token._Rejected, C.ArgumentError) as error:
+            self.live = False
+            raise ProfileUnavailable("无法再次核对当前 Windows 用户和输入桌面。") from error
+        return True
+
     def verify(self):
         try:
             self._require_live()

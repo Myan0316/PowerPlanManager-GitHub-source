@@ -6,6 +6,7 @@ must revalidate those conditions within each operation, including timer ticks.
 This module never establishes provenance, prepares a journal or substitutes
 for that guard; there is deliberately no production runtime factory here.
 """
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from threading import Event, Lock, Thread
 from time import monotonic
@@ -25,6 +26,7 @@ class _Review:
     action: str
     reviewed: object = field(repr=False)
     expires: float
+    visibility_epoch: int
     title: str
     text: str
 
@@ -32,10 +34,13 @@ class _Review:
 class LocalRuleSession:
     """Serialize renderer requests, local confirmations and a single worker."""
 
-    def __init__(self, runtime, *, admitted, visible, native_confirm, clock=monotonic, thread_factory=Thread):
+    def __init__(self, runtime, *, admitted, visible, native_confirm, clock=monotonic, thread_factory=Thread,
+                 visibility_epoch=None):
         self._controller = runtime.controller
+        self._trusted_confirmation = getattr(runtime, "confirmation_scope", lambda *_: nullcontext())
         self._admitted, self._visible, self._native_confirm = admitted, visible, native_confirm
         self._clock, self._thread_factory = clock, thread_factory
+        self._visible_epoch = visibility_epoch or (lambda: 0)
         self._lock, self._end, self._closed = Lock(), Event(), Event()
         self._review = self._worker = self._suspended = self._last = None
 
@@ -138,8 +143,11 @@ class LocalRuleSession:
                     self._last = result.status, result.reason
                     self._end.set()
                 return self._view(result.status, result.reason)
+            epoch = self._visible_epoch()
+            if type(epoch) is not int:
+                return self._view("blocked", "visible_local_window_required")
             token = uuid4().hex
-            self._review = _Review(token, action, shown, self._clock() + 120, title, text)
+            self._review = _Review(token, action, shown, self._clock() + 120, epoch, title, text)
             return self._view("review_ready", result.reason, review_id=token, action=action, summary=text)
         finally:
             self._lock.release()
@@ -166,33 +174,34 @@ class LocalRuleSession:
             if self._clock() >= shown.expires:
                 return self._view("blocked", "review_expired")
             reason = self._available(shown.action)
-            if reason is not None:
-                return self._view("blocked", reason)
+            if reason is not None or self._visible_epoch() != shown.visibility_epoch:
+                return self._view("blocked", reason or "review_stale")
             if not self._yes(lambda: self._native_confirm(shown.title, shown.text)):
                 return self._view("cancelled", "no_power_change")
             if self._clock() >= shown.expires:
                 return self._view("blocked", "review_expired")
             reason = self._available(shown.action)
-            if reason is not None:
-                return self._view("blocked", reason)
+            if reason is not None or self._visible_epoch() != shown.visibility_epoch:
+                return self._view("blocked", reason or "review_stale")
 
             controller = self._controller
-            if shown.action == "select":
-                result = controller.select_staged(shown.reviewed, local_choice=LocalChoice.SWITCH_IDLE)
-            elif shown.action == "enable":
-                result = controller.enable_session(shown.reviewed, local_choice=EnableChoice.ENABLE_THIS_SESSION)
-                if result.status == "enabled_session":
-                    interval = shown.reviewed.observation.drafts.interval_seconds
-                    try:
-                        self._worker = self._thread_factory(target=self._run, args=(interval,),
-                                                            name="PPMLocalRuleSession", daemon=True)
-                        self._worker.start()
-                    except Exception:
-                        self._suspend("runtime_worker_unavailable")
-                        return self._view("paused", self._suspended)
-            else:
-                choice = StopChoice.KEEP_CURRENT if shown.action == "stop_keep" else StopChoice.RESTORE_ROUND
-                result = controller.stop_session(shown.reviewed, local_choice=choice)
+            with self._trusted_confirmation(shown.visibility_epoch, shown.expires):
+                if shown.action == "select":
+                    result = controller.select_staged(shown.reviewed, local_choice=LocalChoice.SWITCH_IDLE)
+                elif shown.action == "enable":
+                    result = controller.enable_session(shown.reviewed, local_choice=EnableChoice.ENABLE_THIS_SESSION)
+                    if result.status == "enabled_session":
+                        interval = shown.reviewed.observation.drafts.interval_seconds
+                        try:
+                            self._worker = self._thread_factory(target=self._run, args=(interval,),
+                                                                name="PPMLocalRuleSession", daemon=True)
+                            self._worker.start()
+                        except Exception:
+                            self._suspend("runtime_worker_unavailable")
+                            return self._view("paused", self._suspended)
+                else:
+                    choice = StopChoice.KEEP_CURRENT if shown.action == "stop_keep" else StopChoice.RESTORE_ROUND
+                    result = controller.stop_session(shown.reviewed, local_choice=choice)
             if controller.phase in ("paused", "frozen", "stopped", "stopped_recovery_required"):
                 self._end.set()
             if controller.phase in ("stopped", "stopped_recovery_required"):

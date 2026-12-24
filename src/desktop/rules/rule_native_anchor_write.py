@@ -6,8 +6,12 @@ existing anchor for writing and never deletes, repairs, or changes ACLs.
 
 from contextlib import ExitStack, contextmanager
 import ctypes as C
+from types import SimpleNamespace
 
-from desktop.rules.rule_native_profile import _ObjectAttributes, _UnicodeString, _UTF16, _bind, _complete, _needed
+from desktop.rules import rule_profile_win_token as token
+
+from core.rules.rule_v2_evidence import MAX_JOURNAL_BYTES
+from desktop.rules.rule_native_profile import _ObjectAttributes, _UnicodeString, _UTF16, _Windows, _bind, _complete, _needed
 from desktop.rules.rule_owner_anchor import AnchorStatus, Phase, _MAX_BYTES, _ANCHOR_VALUE, read_anchor
 
 
@@ -16,6 +20,10 @@ _QUERY, _SET, _CREATE, _ENUMERATE, _READ_CONTROL = 1, 2, 4, 8, 0x20000
 _OPEN_LINK = 8
 _NOT_FOUND, _CREATED_NEW_KEY, _OPENED_EXISTING_KEY = 2, 1, 2
 _NAMES = ("Software", "PowerPlanManager", "RuleJournalOwnershipV2")
+OWNED_HEAD = "JournalHeadV2"
+OWNED_SLOTS = ("JournalSlotAV2", "JournalSlotBV2")
+_VALUE_LIMITS = {_ANCHOR_VALUE: _MAX_BYTES, OWNED_HEAD: _MAX_BYTES,
+                 **dict.fromkeys(OWNED_SLOTS, MAX_JOURNAL_BYTES)}
 
 
 class _FixedRecord:
@@ -95,20 +103,21 @@ class NativeEnrollmentAnchor:
         _needed(disposition.value in (_CREATED_NEW_KEY, _OPENED_EXISTING_KEY))
         return key, disposition.value == _CREATED_NEW_KEY
 
-    def _value(self, handle):
-        raw, length, kind = C.create_string_buffer(_MAX_BYTES), _U32(_MAX_BYTES), _U32()
-        rc = self._get(handle, _ANCHOR_VALUE, None, C.byref(kind), raw, C.byref(length))
+    def _value(self, handle, field=_ANCHOR_VALUE):
+        limit = _VALUE_LIMITS[field]
+        raw, length, kind = C.create_string_buffer(limit), _U32(limit), _U32()
+        rc = self._get(handle, field, None, C.byref(kind), raw, C.byref(length))
         if rc == _NOT_FOUND:
             return None
-        _needed(rc == 0 and kind.value == 3 and 0 < length.value <= _MAX_BYTES)  # REG_BINARY
+        _needed(rc == 0 and kind.value == 3 and 0 < length.value <= limit)  # REG_BINARY
         return raw.raw[:length.value]
 
-    def _locate(self, stack):
+    def _locate(self, stack, *, writable=False):
         key, name = self._root_key(stack), self.root
         for index, component in enumerate(_NAMES):
             owner_checked = index > 0
             key = self._subkey(stack, key, component, _QUERY | (_ENUMERATE if index < 2 else 0)
-                               | (_READ_CONTROL if owner_checked else 0))
+                               | (_READ_CONTROL if owner_checked else 0) | (_SET if writable and index == 2 else 0))
             if key is None:
                 return None
             name += "\\" + component
@@ -130,6 +139,54 @@ class NativeEnrollmentAnchor:
             raw = self._value(key)
             _needed(raw is not None)
             return raw
+
+    @contextmanager
+    def open_owned_values(self, before_publication):
+        """Existing key only; no key creation, repair, deletion or arbitrary values."""
+        with ExitStack() as stack:
+            key = self._locate(stack, writable=True)
+            _needed(key is not None)
+            key_name = self.root + "\\" + "\\".join(_NAMES)
+            security = self.profile.windows.descriptor(key, self.profile.caller.sid, registry=True)
+            active = True
+
+            def check():
+                _needed(active)
+                self._verify(key, key_name)
+                _needed(self.profile.windows.descriptor(key, self.profile.caller.sid, registry=True) == security)
+
+            def get(field):
+                _needed(field in _VALUE_LIMITS)
+                check()
+                raw = self._value(key, field)
+                check()
+                return raw
+
+            def set_exact(field, expected, raw):
+                _needed(field in _VALUE_LIMITS and type(raw) is bytes and 0 < len(raw) <= _VALUE_LIMITS[field])
+                _needed(get(field) == expected)
+                if field == _ANCHOR_VALUE:
+                    prior = read_anchor(_FixedRecord(expected))._record
+                    new = read_anchor(_FixedRecord(raw))._record
+                    _needed(prior is not None and new is not None and prior.phase is Phase.ENROLLED_UNARMED
+                            and new.phase is Phase.EVER_ELIGIBLE
+                            and (prior.owner_id, prior.profile_binding, prior.genesis_revision) ==
+                                (new.owner_id, new.profile_binding, new.genesis_revision)
+                            and new.profile_binding == self.profile.binding)
+                wire = C.create_string_buffer(raw)
+                before_publication(field)
+                _needed(self._set(key, field, 0, 3, wire, len(raw)) == 0)
+                _needed(self._flush(key) == 0)
+                _needed(get(field) == raw)
+                with ExitStack() as reader:
+                    opened = self._locate(reader)
+                    _needed(opened is not None and self._value(opened, field) == raw)
+                check()
+
+            try:
+                yield get, set_exact
+            finally:
+                active = False
 
     @contextmanager
     def create_new(self, still_consented):
@@ -195,3 +252,37 @@ class NativeEnrollmentAnchor:
                 yield put
             finally:
                 live = False
+
+
+def _process_sid():
+    # Readonly startup interlock needs only the actual process SID, regardless
+    # of whether this owner can arm (elevated profiles never arm). Do not use
+    # environment, predefined HKCU, renderer evidence or impersonation.
+    api = token._windows_apis()
+    process, thread = api.kernel.GetCurrentProcess(), api.kernel.GetCurrentThread()
+    _needed(process and thread)
+    borrowed = process, thread
+    token._require_no_thread_token(api, thread, borrowed)
+    handle = token._HANDLE()
+    _needed(api.advapi.OpenProcessToken(process, token._TOKEN_QUERY, C.byref(handle)) == 1)
+    token._owned(handle, borrowed)
+    try:
+        user = token._read_sid(api, handle, token._TOKEN_USER)
+    finally:
+        token._close(api, handle)
+    token._require_no_thread_token(api, thread, borrowed)
+    return user
+
+
+class NativeRuleStartupAnchor:
+    """Read the independent key without requiring either history file."""
+
+    def read_value(self):
+        try:
+            sid = _process_sid()
+            root = SimpleNamespace(caller=SimpleNamespace(sid=sid), windows=_Windows(), verify=lambda: True)
+            raw = NativeEnrollmentAnchor(root).read_value()
+            _needed(_process_sid() == sid)
+            return raw
+        except token._Rejected as error:
+            raise RuntimeError("无法核对本机规则所有权记录。") from error

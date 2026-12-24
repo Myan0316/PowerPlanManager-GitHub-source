@@ -74,10 +74,11 @@ class SessionResult:
 class RuleModeController:
     _STOPPABLE = {"selected_disabled", "enabled_session", "paused", "frozen"}
 
-    def __init__(self, *, guard, source, stop_legacy, legacy_is_quiescent, read_active, write_active):
+    def __init__(self, *, guard, source, stop_legacy, legacy_is_quiescent, read_active, write_active,
+                 before_enable=None):
         self._guard, self._source = guard, source
         self._stop_legacy, self._quiescent = stop_legacy, legacy_is_quiescent
-        self._read, self._write = read_active, write_active
+        self._read, self._write, self._before_enable = read_active, write_active, before_enable
         self._lock = Lock()
         self._phase = "legacy"
         self._selection = self._review = self._arm_review = self._driver = self._halt = None
@@ -220,6 +221,8 @@ class RuleModeController:
                 return self._freeze(fresh.reason)
             if fresh.review != before:
                 return SessionResult("blocked", "enable_review_stale")
+            if self._before_enable is not None and self._before_enable(fresh.review) is not True:
+                return self._freeze("owned_write_history_unconfirmed")
             self._driver = RuleDriver(source=self._driver_source, read_active=self._read,
                                       write_active=self._driver_write, guard=self._guard)
             self._arm_review = fresh.review

@@ -24,6 +24,7 @@ from desktop.rules.autoswitch import activate_unprivileged
 from desktop.rules.rule_mode_controller import RuleModeController, SessionSnapshot
 
 _LEASE_NAME = r"Local\PowerPlanManager.DesktopWriter.v1"
+_MACHINE_LEASE_NAME = r"Global\PowerPlanManager.DesktopWriter.v2"
 _ALREADY_EXISTS = 183
 
 
@@ -47,21 +48,48 @@ class DesktopWriterLease:
         self._api, self._handle = api, handle
         self._lock = Lock()
         self._bound = False
+        self._machine = None
 
-    @classmethod
-    def acquire(cls):
-        api = _kernel32()
+    @staticmethod
+    def _acquire_one(api, name):
         ctypes.set_last_error(0)
-        handle = api.CreateEventW(None, False, False, _LEASE_NAME)
+        handle = api.CreateEventW(None, False, False, name)
         error = ctypes.get_last_error()
         if not handle:
             raise OSError(error, "Cannot verify the desktop writer lease.")
         if error != 0:
-            api.CloseHandle(handle)
+            if not api.CloseHandle(handle):
+                raise OSError("Cannot verify contested writer handle closure.")
             if error == _ALREADY_EXISTS:
                 return None
             raise OSError(error, "Cannot verify exclusive desktop ownership.")
-        return cls(api, handle)
+        return handle
+
+    @classmethod
+    def acquire(cls, *, machine_wide=False):
+        api = _kernel32()
+        # Machine claim first, then original local claim, with no wait.
+        # The original claim also excludes older cooperating clients in
+        # this Windows session; neither excludes external tools/older work
+        # in other sessions. The OS applies the ordinary creator default ACL.
+        machine = cls._acquire_one(api, _MACHINE_LEASE_NAME) if machine_wide is True else None
+        if machine_wide is True and machine is None:
+            return None
+        try:
+            handle = cls._acquire_one(api, _LEASE_NAME)
+            if handle is None:
+                return None
+            result = cls(api, handle)
+            result._machine = machine
+            machine = None
+            return result
+        finally:
+            if machine is not None and not api.CloseHandle(machine):
+                raise OSError("Cannot confirm provisional machine writer handle closure.")
+
+    @property
+    def machine_wide(self):
+        return self._machine is not None and self._handle is not None
 
     def bind(self):
         # One controller for this startup claim; not reset/rearm authority.
@@ -88,6 +116,10 @@ class DesktopWriterLease:
                 if not self._api.CloseHandle(self._handle):
                     raise OSError("Desktop writer lease closure failed.")
                 self._handle = None
+            if self._machine is not None:
+                if not self._api.CloseHandle(self._machine):
+                    raise OSError("Machine writer lease closure failed.")
+                self._machine = None
         finally:
             self._lock.release()
 
@@ -105,7 +137,7 @@ class NativeRuleRuntimePorts:
     An unfinished intent must be found on restart before allowing any writer.
     """
     def __init__(self, *, lease, app_guard, legacy, read_candidate, read_interlock,
-                 begin, confirmed, unknown, clock=time.monotonic, submit=None):
+                 begin, confirmed, unknown, clock=time.monotonic, submit=None, before_enable=None):
         lease.bind()
         self._lease, self._app_guard, self._legacy = lease, app_guard, legacy
         self._candidate, self._interlock, self._clock = read_candidate, read_interlock, clock
@@ -113,7 +145,7 @@ class NativeRuleRuntimePorts:
         self._submit = submit or (lambda target, expected: activate_unprivileged(target, expected))
         self._operation_owner = None
         self._readback_target = None
-        self._process_evidence = None
+        self._process_evidence = self._candidate_evidence = None
         self._fault = False
         self._fingerprint = None
         self._inventory_generation = 0
@@ -122,7 +154,7 @@ class NativeRuleRuntimePorts:
         self.controller = RuleModeController(
             guard=self._guard, source=self._source, stop_legacy=self._stop_legacy,
             legacy_is_quiescent=legacy.handoff_quiescent, read_active=self._read_active,
-            write_active=self._write_active,
+            write_active=self._write_active, before_enable=before_enable,
         )
 
     @contextmanager
@@ -140,7 +172,7 @@ class NativeRuleRuntimePorts:
                     yield True
                 finally:
                     self._operation_owner = None
-                    self._process_evidence = None
+                    self._process_evidence = self._candidate_evidence = None
 
     def _assert_guard(self):
         if self._operation_owner != get_ident():
@@ -179,10 +211,16 @@ class NativeRuleRuntimePorts:
         if watched.intersection(_observations(self._process_rows())) != matched:
             raise ValueError("Relevant process membership changed after the rule decision.")
 
+    def _verify_candidate_evidence(self):
+        self._assert_guard()
+        if self._candidate_evidence is None or self._candidate() != self._candidate_evidence:
+            raise ValueError("Selected staged rule revision changed after the rule decision.")
+
     def _source(self):
         self._assert_guard()
         pending, unknown = self._flags()
         revision, book = self._candidate()
+        self._candidate_evidence = (revision, book)
         cfg, seq, engaged, target, restore, overridden = self._legacy.handoff_evidence()
         legacy_revision = cfg, seq
         if self._legacy_revision != legacy_revision:

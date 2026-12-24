@@ -7,6 +7,11 @@ const localRuleSession = (() => {
     ["stop_restore", "恢复本轮计划并停止"],
   ]);
   const reasons = new Map([
+    ["explicit_owner_preparation_required", "使用多规则前，先在 Windows 本机确认并建立或核对恢复记录。准备不会启用规则，也不会切换计划。"],
+    ["owner_preparation_blocked", "本机恢复记录或运行条件无法核对，未启用多规则。"],
+    ["owner_preparation_cancelled", "已取消准备，未启用规则或切换计划。"],
+    ["owner_preparation_enrollment_unconfirmed", "本机恢复记录写入未确认。不会自动重试、启用规则或切换计划。"],
+    ["owned_write_history_unconfirmed", "无法确认本机恢复记录，未启用多规则。"],
     ["runtime_not_admitted", "当前版本暂不可启用本机多规则。待用配置和顺序预演仍可使用，旧单规则不受影响。"],
     ["runtime_admission_unverified", "暂无法核对本机运行条件，不能启用。"],
     ["runtime_admission_lost", "本机会话已失去写入条件，不能恢复或再次启用。"],
@@ -164,6 +169,11 @@ const localRuleSession = (() => {
         for (const button of buttons.children) button.disabled = true;
         return;
       }
+      if (snapshot?.phase === "unavailable" && snapshot.preparation_available === true &&
+          typeof bridge.prepare_local_rule_session === "function" && !writesHeld) {
+        buttons.replaceChildren(control("准备本机多规则", prepareOwner));
+        return;
+      }
       buttons.replaceChildren(...[...titles].filter(([action]) => allowed(action)).map(([action, title]) =>
         control(title, () => beginReview(action))));
     }
@@ -210,6 +220,29 @@ const localRuleSession = (() => {
           busy = false;
           render();
         }
+      }
+    }
+
+    async function prepareOwner() {
+      if (!visible() || busy || nativeJob || writesHeld || snapshot?.preparation_available !== true) return;
+      const job = nativeJob = {}, stamp = ++epoch;
+      busy = true;
+      notice.textContent = "请在 Windows 本机确认。准备不会启用规则或切换计划。";
+      render();
+      let view;
+      try { view = await bridge.prepare_local_rule_session(); }
+      catch { /* Do not retry a request with an uncertain outcome. */ }
+      if (nativeJob !== job) return;
+      nativeJob = undefined;
+      if (!baseView(view) || view.status === "enrollment_unconfirmed") writesHeld = true;
+      if (current(stamp)) {
+        busy = false;
+        notice.textContent = view?.phase === "legacy" ?
+          "本机恢复记录已准备；还未选择、启用或切换计划。" :
+          reasons.get(view?.reason) || "未收到可核对的结果，没有重试。";
+        await inspect(true);
+      } else if (activePane?.visible()) {
+        await activePane.inspect();
       }
     }
 

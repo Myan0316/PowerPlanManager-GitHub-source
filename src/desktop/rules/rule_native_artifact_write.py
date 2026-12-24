@@ -109,13 +109,13 @@ class NativeGenesisFiles:
         return identity
 
     @contextmanager
-    def hold_verified(self, leaves):
+    def hold_verified(self, leaves=None):
         """Independently reopen both exact objects and deny writes/deletes."""
         with self._open_file(MARKER) as marker, self._open_file(JOURNAL) as journal:
             _needed(marker is not None and journal is not None and marker != journal)
             m, m_raw = self._read_exact(MARKER, marker)
             j, j_raw = self._read_exact(JOURNAL, journal)
-            _needed(m[0] != j[0] and (m, j) == leaves)
+            _needed(m[0] != j[0] and (leaves is None or (m, j) == leaves))
             yield NativeGenesisRead(m_raw, j_raw)
             _needed(self._read_exact(MARKER, marker) == (m, m_raw)
                     and self._read_exact(JOURNAL, journal) == (j, j_raw))

@@ -25,6 +25,10 @@ _RELEASE_ADMITTED = False
 _MAX_CONFIRMATION_AGE = 90
 
 
+def release_admitted():
+    return _RELEASE_ADMITTED is True
+
+
 def _wire(**fields):
     return (json.dumps({"version": 2, **fields}, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
 
