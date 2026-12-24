@@ -870,7 +870,6 @@ class Acceptance:
     def draft_copy_case(self):
         from types import SimpleNamespace
         from unittest.mock import patch
-        from core.power.draft_copy_apply import create_inactive
         from desktop.app import api as desktop_api
 
         base = self.original_active
@@ -882,45 +881,48 @@ class Acceptance:
         raw = json.dumps({"schema_version": 1, "plan_id": base, "supply": "ac", "changes": [{
             "group_id": group, "setting_id": setting_id, "value": target, "unit": "s",
         }]})
-        name, identifier = "PPM 辅助副本 " + uuid.uuid4().hex[:8], str(uuid.uuid4())
-        preflight = self.api._copy_preflight
-        checked = preflight.preview(raw, name)
-        ticket = checked["review_id"]
-        calls = []
+        name = "PPM 辅助副本 " + uuid.uuid4().hex[:8]
 
-        def apply(review):
-            calls.append(review)
-            return create_inactive(review, identifier, recheck=lambda: preflight.recheck(ticket))
-
-        initial_ids = self.list_ids()
-        result = preflight.execute_once(ticket, apply)
-        require(result["status"] == "verified" and result["plan_id"] == identifier,
-                "Reviewed copy creation was not verified: " + str(result))
-        require(preflight.execute_once(ticket, apply) == result and len(calls) == 1,
-                "Repeated review ID executed twice or lost its receipt.")
-        require(identifier in self.owned and self.list_ids() - initial_ids == {identifier},
-                "The local draft did not create exactly one registered copy.")
-        require(self.power.get_active_plan_id() == base and self.power._read_plan_name(identifier) == name,
-                "Reviewed copy changed the active plan or lost its exact name.")
-        require(snapshot_values(self.settings.snapshot(base, True)) == original,
-                "The assistant draft modified the original base.")
-        expected = copy.deepcopy(original)
-        expected[key][0] = target
-        values_hash = self.verify_values(identifier, expected, [key])
-        backup = Path(result["backup_path"])
-        require(backup.is_file() and backup.stat().st_size, "No baseline backup was saved before the reviewed copy.")
-        self.plans.assert_plan_file(backup)
-        backup_hash = digest(backup.read_bytes())
-
-        # Exercise the production desktop route and actual Windows writes on
-        # registered plans. The dialog response is a test seam, not UI/UAC evidence.
+        # Model only the existing visible-window/dialog seam. The actual
+        # production review, one-use confirmation and plan I/O remain intact.
+        # This does not validate real GUI visibility or native dialog/UAC.
+        decisions = iter((("仅创建副本，不启用", True),
+                          ("启用已核对的副本", False),
+                          ("启用已核对的副本", True)))
         consent = []
+
         def confirm(title, _text):
+            expected_title, answer = next(decisions, (None, False))
+            require(title == expected_title, "Unexpected native confirmation in the draft fixture.")
             consent.append(title)
-            return len(consent) > 1
+            return answer
 
         window = SimpleNamespace(create_confirmation_dialog=confirm)
         with patch.object(desktop_api.webview, "windows", [window]):
+            checked = self.api.review_draft_copy_locally(raw, name)
+            require(checked["status"] == "review_only", "The local draft did not return a read-only review.")
+            ticket = checked["review_id"]
+            initial_ids = self.list_ids()
+            result = self.api.create_local_draft_copy(ticket)
+            require(result["status"] == "verified" and result.get("plan_id"),
+                    "Reviewed copy creation was not verified: " + str(result))
+            identifier = result["plan_id"]
+            require(self.api.create_local_draft_copy(ticket) == result and len(consent) == 1,
+                    "Repeated review ID executed twice, asked again or lost its receipt.")
+            require(identifier in self.owned and self.list_ids() - initial_ids == {identifier},
+                    "The local draft did not create exactly one registered copy.")
+            require(self.power.get_active_plan_id() == base and self.power._read_plan_name(identifier) == name,
+                    "Reviewed copy changed the active plan or lost its exact name.")
+            require(snapshot_values(self.settings.snapshot(base, True)) == original,
+                    "The assistant draft modified the original base.")
+            expected = copy.deepcopy(original)
+            expected[key][0] = target
+            values_hash = self.verify_values(identifier, expected, [key])
+            backup = Path(result["backup_path"])
+            require(backup.is_file() and backup.stat().st_size, "No baseline backup was saved before the reviewed copy.")
+            self.plans.assert_plan_file(backup)
+            backup_hash = digest(backup.read_bytes())
+
             cancelled = self.api.activate_local_draft_copy(ticket)
             require(cancelled["status"] == "cancelled" and self.power.get_active_plan_id() == base,
                     "Declining the separate activation changed the active plan.")
@@ -930,6 +932,7 @@ class Acceptance:
                     "Separately confirmed activation did not read back the expected copy.")
             require(self.api.local_draft_copy_result(ticket).get("activation") == "verified",
                     "The activation was not recorded on the original receipt.")
+            require(len(consent) == 3, "Creation and separate activation confirmations were not distinguished.")
             self.api.restore_previous(identifier, base)
             require(self.power.get_active_plan_id() == base and self.verify_values(identifier, expected, [key]) == values_hash,
                     "Restoration did not preserve the independent copy.")
