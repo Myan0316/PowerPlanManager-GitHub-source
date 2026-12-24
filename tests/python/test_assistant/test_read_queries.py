@@ -32,10 +32,22 @@ class ReadQueryTests(unittest.TestCase):
         caps = self.reader.get_capabilities()
         self.assertEqual(set(caps["queries"]), {
             "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings", "review_plan",
-            "explain_setting", "preview_preset", "propose_preset", "get_cpu_topology"})
+            "explain_setting", "preview_preset", "propose_preset", "get_cpu_topology",
+            "preview_app_rules", "preview_cpu_policy"})
         self.assertEqual(caps["permission"], "read_only")
         self.assertEqual(caps["external_access"], "not_enabled")
         self.inventory.assert_not_called()
+        self.sample.assert_not_called()
+
+    def test_rule_preview_inventory_only_projects_complete_unique_evidence(self):
+        rows = self.inventory.return_value.rows
+        self.assertEqual(self.reader.read_rule_preview_inventory(), (
+            {"id": ACTIVE, "active": True}, {"id": INACTIVE, "active": False}))
+        self.inventory.assert_called_once_with()
+        self.inventory.return_value = PlanInventory(rows, False)
+        self.assertIsNone(self.reader.read_rule_preview_inventory())
+        self.inventory.return_value = PlanInventory((rows[0], {**rows[1], "id": ACTIVE}), True)
+        self.assertIsNone(self.reader.read_rule_preview_inventory())
         self.sample.assert_not_called()
 
     def test_topology_uses_only_the_validating_collector(self):

@@ -3,7 +3,9 @@
 import json
 import sys
 
-from query_cli import DRAFT_QUERIES, PLAN_QUERIES, execute
+from query_cli import JSON_QUERIES, PLAN_QUERIES, execute
+from core.assistant.agent_cpu_preview import CPU_POLICY_INPUT_SCHEMA
+from core.assistant.agent_rule_preview import APP_RULES_INPUT_SCHEMA
 from core.common.validation import GUID_TEXT, resolve_guid
 
 
@@ -22,6 +24,8 @@ def build_server(run_query=execute):
         "explain_setting": "Explain one allowlisted power setting; general guidance only, no local values.",
         "preview_preset": "Validate a single supply-side draft against current Windows values; does not apply or save.",
         "propose_preset": "Prepare a pasteable, checked draft from explicit proposals; never applies, saves or grants permission.",
+        "preview_app_rules": "Simulate only the supplied application rules and timeline; never inspect running apps, save rules or switch plans.",
+        "preview_cpu_policy": "Compare a hypothetical CPU draft with fresh topology; never read a target process, bind, save or apply.",
     }
     empty_schema = {"type": "object", "properties": {}, "additionalProperties": False}
     guid_schema = {"type": "string", "pattern": "^" + GUID_TEXT.replace("a-f", "a-fA-F") + "$"}
@@ -56,6 +60,10 @@ def build_server(run_query=execute):
             return draft_schema
         if name == "propose_preset":
             return proposal_schema
+        if name == "preview_app_rules":
+            return APP_RULES_INPUT_SCHEMA
+        if name == "preview_cpu_policy":
+            return CPU_POLICY_INPUT_SCHEMA
         return empty_schema if name in descriptions else None
 
     annotations = ToolAnnotations(readOnlyHint=True, destructiveHint=False,
@@ -71,8 +79,8 @@ def build_server(run_query=execute):
     async def call_tool(context, params):
         args = [params.name]
         options = params.arguments
-        valid = params.name in descriptions and params.name not in {"explain_setting", *DRAFT_QUERIES} and options in (None, {})
-        if (params.name in DRAFT_QUERIES and type(options) is dict
+        valid = params.name in descriptions and params.name not in {"explain_setting", *JSON_QUERIES} and options in (None, {})
+        if (params.name in JSON_QUERIES and type(options) is dict
                 and set(options) == set(schema(params.name)["required"])):
             try:
                 args.append(json.dumps(options, allow_nan=False, ensure_ascii=False, separators=(",", ":")))

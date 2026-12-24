@@ -167,7 +167,39 @@ class QueryCliTests(unittest.TestCase):
         self.assertEqual(len(out.getvalue().splitlines()), 1)
         self.assertEqual(set(json.loads(out.getvalue())["queries"]), {
             "get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings", "review_plan",
-            "explain_setting", "preview_preset", "propose_preset", "get_cpu_topology"})
+            "explain_setting", "preview_preset", "propose_preset", "get_cpu_topology",
+            "preview_app_rules", "preview_cpu_policy"})
+
+    def test_hypothetical_payload_rejection_stays_before_provider_reads(self):
+        provider = Mock()
+        denied = (3, {"status": "denied", "reason": "external_read_not_enabled"})
+        for name, reason in (("preview_app_rules", "invalid_app_rule_draft"),
+                             ("preview_cpu_policy", "invalid_cpu_policy_draft")):
+            with self.subTest(name=name):
+                raw = '{"confirmed":true}'
+                self.assertEqual(query_cli.execute([name, raw], allowed=lambda: False,
+                                                   make_queries=provider), denied)
+                self.assertEqual(query_cli.execute([name, raw], allowed=lambda: True,
+                                                   make_queries=provider),
+                                 (2, {"status": "error", "reason": reason}))
+                permitted = Mock()
+                self.assertEqual(query_cli.execute([name], allowed=permitted,
+                                                   make_queries=provider)[0], 2)
+                permitted.assert_not_called()
+        provider.assert_not_called()
+
+    def test_revocation_during_hypothetical_rule_read_discards_preview(self):
+        plan = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        raw = json.dumps({"schema_version": 1, "initial_plan_id": plan, "apps": ["test.exe"],
+                          "rules": [{"apps": [0], "target_plan_id": plan, "restore": "previous",
+                                     "restore_plan_id": None, "cooldown_seconds": 3}],
+                          "steps": [{"at_seconds": 0, "running": [0], "foreground": None, "supply": "ac"}]})
+        provider = Mock()
+        provider.return_value.read_rule_preview_inventory.return_value = ({"id": plan, "active": True},)
+        permitted = Mock(side_effect=[True, False])
+        self.assertEqual(query_cli.execute(["preview_app_rules", raw], allowed=permitted, make_queries=provider),
+                         (3, {"status": "denied", "reason": "external_read_not_enabled"}))
+        provider.return_value.read_rule_preview_inventory.assert_called_once_with()
 
     def test_draft_adapter_is_permission_gated_and_opening_no_writer(self):
         plan_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"

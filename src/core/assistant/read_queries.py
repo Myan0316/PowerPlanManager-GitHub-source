@@ -1,4 +1,4 @@
-"""First read-only query slice. No desktop controller or client transport."""
+"""Read-only evidence projections. No desktop controller or client transport."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -13,7 +13,8 @@ from core.common.validation import resolve_guid
 
 
 QUERY_NAMES = ("get_capabilities", "get_power_state", "get_sensor_snapshot", "list_power_settings",
-               "review_plan", "explain_setting", "preview_preset", "propose_preset", "get_cpu_topology")
+               "review_plan", "explain_setting", "preview_preset", "propose_preset", "get_cpu_topology",
+               "preview_app_rules", "preview_cpu_policy")
 _STATIC_QUERIES = ("get_capabilities", "explain_setting")
 
 
@@ -127,6 +128,23 @@ class ReadOnlyQueries:
         if len(set(ids)) != len(ids):
             return "ambiguous_inventory"
         return None if plan_id in ids else "plan_not_found"
+
+    def read_rule_preview_inventory(self):
+        """Read one complete plan inventory; strip everything but ID and flag."""
+        if not self._supported:
+            return None
+        try:
+            data = self._read_inventory()
+            if not isinstance(data, PlanInventory) or data.complete is not True:
+                return None
+            rows = tuple({"id": resolve_guid(row["id"]), "active": row["active"]} for row in data.rows)
+            if (len({row["id"] for row in rows}) != len(rows)
+                    or any(type(row["active"]) is not bool for row in rows)
+                    or sum(row["active"] for row in rows) != 1):
+                return None
+            return rows
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            return None
 
     def list_power_settings(self, base_plan_id=None):
         scope = "active_plan_allowlist" if base_plan_id is None else "selected_plan_allowlist"
