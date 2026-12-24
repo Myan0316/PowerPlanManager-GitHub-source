@@ -8,6 +8,8 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[3]
 with patch.object(sys, "path", [str(ROOT / "src"), str(ROOT / "tests" / "windows"), *sys.path]):
+    from core.common import appearance as appearance_module
+    from core.power import power_plans
     from desktop.app import smoke
     import native_ci
 
@@ -32,9 +34,9 @@ class SmokeRefreshTests(unittest.TestCase):
                                   guilib=SimpleNamespace(renderer="edgechromium"))
         create = Mock(return_value=window)
         with patch.dict(sys.modules, {"webview": webview,
-                                     "core": SimpleNamespace(power_plans=api),
                                      "core.common.version": SimpleNamespace(TITLE="PPM"),
                                      "desktop.app.window": SimpleNamespace(create_main_window=create)}), \
+             patch.object(power_plans, "list_plans", api.list_plans), \
              patch.object(smoke, "diagnose", return_value={"passed": True}), \
              patch.object(smoke, "save_report") as save:
             code = smoke.run(Path("unused-report.json"))
@@ -73,7 +75,11 @@ class SmokeRefreshTests(unittest.TestCase):
         power = SimpleNamespace(list_plans=Mock(return_value=rows), activate=Mock())
         appearance = SimpleNamespace(read_appearance=Mock(return_value=theme),
                                      system_accent=Mock(return_value="#16805d"), save_appearance=Mock())
-        with patch.dict(sys.modules, {"core": SimpleNamespace(power_plans=power, appearance=appearance)}):
+        with patch.object(power_plans, "list_plans", power.list_plans), \
+             patch.object(power_plans, "activate", power.activate), \
+             patch.object(appearance_module, "read_appearance", appearance.read_appearance), \
+             patch.object(appearance_module, "system_accent", appearance.system_accent), \
+             patch.object(appearance_module, "save_appearance", appearance.save_appearance):
             self.assertEqual(bridge.operation("appearance", {}), {"value": theme, "backup": None})
             self.assertEqual(bridge.system_accent(), "#16805d")
             self.assertEqual(bridge.plan_overview()["plans"], rows)

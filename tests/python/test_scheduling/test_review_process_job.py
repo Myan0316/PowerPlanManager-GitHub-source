@@ -129,7 +129,8 @@ import ctypes, json, sys
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
-from core import process_job, system
+from core.platform import system
+from core.scheduling import process_job
 process_job.contain_current_process()
 kernel32 = process_job._kernel32()
 kernel32.GetHandleInformation.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
