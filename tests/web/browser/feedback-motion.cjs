@@ -14,7 +14,7 @@ function installBridge() {
   const fixture = window.fixture = {
     plans: [plan(1, "日常计划", true), plan(2, "备用计划")],
     row: {GroupId: key(12), SettingId: key(13), Name: "参数夹具", GroupName: "测试参数",
-      AcValue: 20, DcValue: 10, Min: 0, Max: 100, Increment: 1, Choices: []},
+      AcValue: 20, DcValue: 10, Min: 0, Max: 100, Increment: 5, Unit: "%", Choices: []},
     calls: [], animations: [], transitions: [], gates: {},
   };
   const copy = value => structuredClone(value);
@@ -159,6 +159,34 @@ function installBridge() {
       await p.waitForFunction(() => !el("setting-list").hasAttribute("aria-busy"));
       const ac = p.locator("#setting-list input[data-side=ac]");
       const dc = p.locator("#setting-list input[data-side=dc]");
+      const ranges = p.locator("#setting-list input[type=range]");
+      assert.equal(await ranges.count(), 0);
+      await press("#setting-list .parameter-name");
+      const acSlider = ranges.nth(0), dcSlider = ranges.nth(1);
+      assert.equal(await acSlider.inputValue(), "20");
+      assert.equal(await dcSlider.inputValue(), "10");
+      await acSlider.press("End");
+      assert.equal(await ac.inputValue(), "100");
+      await acSlider.press("ArrowLeft");
+      assert.equal(await ac.inputValue(), "95");
+      await ac.fill("101");
+      assert.equal(await ac.inputValue(), "101");
+      assert.equal(await acSlider.isDisabled(), true);
+      assert.equal(await acSlider.isVisible(), false);
+      assert.equal(await dc.inputValue(), "10");
+      await ac.fill("25");
+      assert.equal(await acSlider.inputValue(), "25");
+      await acSlider.scrollIntoViewIfNeeded();
+      const box = await acSlider.boundingBox();
+      const y = box.y + box.height / 2;
+      await p.mouse.move(box.x + box.width * .25, y);
+      await p.mouse.down();
+      await p.mouse.move(box.x + box.width * .75, y, {steps:6});
+      assert.equal(await ac.inputValue(), await acSlider.inputValue());
+      assert.ok(Number(await ac.inputValue()) > 60);
+      assert.equal(await dc.inputValue(), "10");
+      assert.ok(!(await actions()).includes("saveBatch"));
+      await p.mouse.up();
       await ac.fill("25");
       await dc.fill("15");
       await press("#save-all");

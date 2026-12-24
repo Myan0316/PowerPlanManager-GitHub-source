@@ -366,11 +366,17 @@ const preferences = (() => {
   }
 
   async function permission() {
-    const grant = await api.authorization_status();
+    let grant = {};
+    try {
+      grant = await api.authorization_status() || {};
+    } catch {
+      // A failed status read should not hide guidance or unrelated preferences.
+    }
     parameterEditor.showGrant(grant);
     body().replaceChildren();
     const current = grant.expires ? "参数写入已授权，" + new Date(grant.expires * 1000).toLocaleTimeString() + " 到期" :
-      grant.elevated ? "主程序已是管理员进程" : "普通权限 · 参数写入尚未授权";
+      grant.elevated === true ? "主程序已是管理员进程" :
+      grant.elevated === false ? "主程序未以管理员权限运行" : "无法核对主程序的管理员权限";
     body().append(element("p", current));
     if (grant.expires) body().append(button("结束授权", () => work(async () => {
       await api.end_authorization();
@@ -384,7 +390,11 @@ const preferences = (() => {
     } else body().append(element("h4", "保存时按需申请"));
     body().append(element("p", "浏览和编辑无需授权。确认保存后，Windows 可能请求一次授权。本批只处理一个计划。"),
       element("p", "便携版不支持以管理员权限自动启动。后台规则不会借用参数写入授权。", "muted"));
-    body().append(element("h4", "本机外部只读查询"));
+    const manual = element("details");
+    manual.append(element("summary", "如何手动以管理员身份运行"),
+      element("p", "日常使用不需要这样启动。如果确需手动启动，先处理未保存的草稿并退出本程序，再在文件资源管理器中右键点击已完整解压的 PowerPlanManager.exe，选择「以管理员身份运行」。"),
+      element("p", "由 Windows 决定是否授权。若要求另一账户的凭据，建议取消，不要更改账户或系统权限。本页不会启动或提升进程。", "muted"));
+    body().append(manual, element("h4", "本机外部只读查询"));
     const external = toggle(data.settings.ExternalReadOnly === true);
     external.disabled = !!data.issue;
     row("允许本机工具只读查询", external,

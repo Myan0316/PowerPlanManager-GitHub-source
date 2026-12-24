@@ -55,6 +55,12 @@
 .parameter-cell label > :is(input,select) { flex: 1; font-variant-numeric: tabular-nums; }
 .parameter-unit { color: var(--muted); font-size: 13px; max-width: 44%; overflow-wrap: anywhere; }
 .parameter-cell small { color: var(--ink); font-size: 12px; line-height: 16px; }
+#editor-view input.parameter-slider {
+  min-height: 24px; margin: 0; padding: 0; border: 0; background: transparent; cursor: grab;
+  accent-color: var(--accent);
+}
+#editor-view input.parameter-slider:active { cursor: grabbing; accent-color: var(--ink); }
+.parameter-slider.slider-unavailable { visibility: hidden; }
 #editor-view .parameter-cell .modified { color: var(--ink); border-color: var(--ink); background: var(--tint); }
 #editor-view .parameter-cell [aria-invalid=true] { border-color: var(--warn); }
 .parameter-cell:has([aria-invalid=true]) small, .warning-text { color: var(--warn); }
@@ -117,7 +123,7 @@
   #editor-view .check { gap: 3px; font-size: 12px; }
   .editor-head button { padding-inline: 4px; font-size: 12px; }
   #editor-view #search { padding-inline: 5px; }
-  #editor-view .parameter-cell input { padding-inline: 5px; }
+  #editor-view .parameter-cell input:not([type=range]) { padding-inline: 5px; }
   .editor-actions:has(#first-error:not([hidden])) #draft-status { flex-basis: 100%; }
   .editor-actions #first-error { margin-left: auto; }
 }

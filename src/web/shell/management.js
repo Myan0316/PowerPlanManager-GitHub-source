@@ -349,8 +349,13 @@ function appendAgentConfigCheck(setup, selectedConfig) {
     return {reset() {}, dispose() {}};
   }
   const section = element("details");
-  section.append(element("summary", "离线核对已有配置"),
-    element("p", "只粘贴与本软件有关的配置，勿包含密钥。Codex 可粘贴对应 TOML 段；JSON 需保留 mcpServers 外层。仅检查本次粘贴，不读取配置文件或连接客户端。"));
+  section.append(element("summary", "离线核对已有配置"));
+  const fileArea = element("div");
+  const pick = element("button", "选择 Codex config.toml 并只读核对");
+  pick.type = "button";
+  fileArea.append(pick, element("p", "仅核对你选中的本机配置文件是否已有 PowerPlanManager 条目。不显示文件内容，不修改文件。"));
+  if (typeof api.check_agent_setup_codex_file_locally === "function") section.append(fileArea);
+  section.append(element("p", "也可只粘贴与本软件有关的配置，勿包含密钥。Codex 可粘贴对应 TOML 段；JSON 需保留 mcpServers 外层。"));
   const input = field(section, "粘贴已有配置（最多 128 KiB）", element("textarea"));
   input.className = "draft-assistant-json";
   input.rows = 4;
@@ -376,6 +381,18 @@ function appendAgentConfigCheck(setup, selectedConfig) {
     ["invalid_request", "无法核对。请先填写有效的本机路径，再粘贴配置。"],
     ["config_too_large", "配置超过 128 KiB。请只保留需要核对的部分后重试。"],
   ]);
+  const fileMessages = new Map([
+    ["entry_matches", "所选文件的 PowerPlanManager 条目与预览一致。"],
+    ["missing_entry", "所选文件中没有 PowerPlanManager 条目；如需接入，可在客户端手动添加上方的预览项。"],
+    ["marked_disabled", "所选文件中的同名条目已禁用，请在客户端核对。"],
+    ["conflicting_entry", "所选文件有同名条目，但与预览不同；请在客户端核对，不要覆盖。"],
+    ["needs_review", "同名条目有额外选项或结构不明确，请在客户端核对。"],
+    ["invalid_config", "无法按 UTF-8 TOML 解析所选文件。"],
+    ["unsupported_file", "请选一份位于本机固定 NTFS 磁盘上的普通 config.toml。"],
+    ["config_too_large", "所选文件超过 128 KiB，未读取内容。"],
+    ["cleanup_unknown", "无法确认文件已关闭；如需重新选择，请先关闭并重开软件。"],
+    ["cancelled", "已取消选择。"],
+  ]);
   const unavailable = "暂时无法核对。可重新粘贴后重试。";
   const tooLarge = () => input.value.length > limit || new TextEncoder().encode(input.value).length > limit;
   const hidden = () => document.hidden || window.desktopVisible === false;
@@ -385,7 +402,10 @@ function appendAgentConfigCheck(setup, selectedConfig) {
   const visible = () => !disposed && section.isConnected && section.open && setup.open &&
                         el("panel").open && !hidden();
   function refresh() {
-    check.disabled = waiting || !selectedConfig() || !input.value.trim() || tooLarge();
+    const selected = selectedConfig();
+    check.disabled = waiting || !selected || !input.value.trim() || tooLarge();
+    fileArea.hidden = !selected || selected[0] !== "codex";
+    pick.disabled = waiting || fileArea.hidden;
   }
   function reset(clearText) {
     generation++;
@@ -398,8 +418,11 @@ function appendAgentConfigCheck(setup, selectedConfig) {
     reset(false);
     if (tooLarge()) status.textContent = messages.get("config_too_large");
   };
-  section.addEventListener("toggle", () => { if (!section.open) reset(true); });
-  setup.addEventListener("toggle", () => { if (!setup.open) reset(true); });
+  const lifecycle = new MutationObserver(changes => {
+    if (changes.some(change => change.oldValue !== null)) reset(true);
+  });
+  for (const details of [section, setup])
+    lifecycle.observe(details, {attributes: true, attributeFilter: ["open"], attributeOldValue: true});
   function resetAgentCheckIfHidden() {
     // Invalidate even if the bridge replies only after the window returns.
     if (hidden()) reset(true);
@@ -431,12 +454,37 @@ function appendAgentConfigCheck(setup, selectedConfig) {
       }
     }
   };
+  pick.onclick = async () => {
+    const selected = selectedConfig();
+    if (pick.disabled || !visible() || selected?.[0] !== "codex") return;
+    const revision = ++generation;
+    waiting = true;
+    status.textContent = "请在本机选择 config.toml。";
+    refresh();
+    const current = () => revision === generation && visible();
+    const finish = message => {
+      status.textContent = message + " 未修改文件，也未验证客户端连通。";
+    };
+    const failed = "暂时无法安全核对所选文件。";
+    try {
+      const result = await api.check_agent_setup_codex_file_locally(selected[1], selected[2]);
+      if (current()) finish((result?.connection === "not_checked" && fileMessages.get(result.status)) || failed);
+    } catch {
+      if (current()) finish(failed);
+    } finally {
+      if (revision === generation) {
+        waiting = false;
+        refresh();
+      }
+    }
+  };
   refresh();
   return {
     reset: () => reset(true),
     dispose() {
       if (disposed) return;
       disposed = true;
+      lifecycle.disconnect();
       document.removeEventListener("visibilitychange", resetAgentCheckIfHidden);
       window.removeEventListener("ppm-desktop-visibility", resetAgentCheckIfHidden);
       reset(true);

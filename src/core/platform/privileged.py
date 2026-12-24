@@ -49,8 +49,11 @@ def _translate(error: elevation.PrimitiveDenied,
 class WriteSession:
     """One business operation's direct/helper write channel."""
 
-    def __init__(self, config: elevation.SessionConfig):
+    def __init__(self, config: elevation.SessionConfig, *, before_draft_dispatch=None):
         self.config = config.validate()
+        if before_draft_dispatch is not None and self.config.operation != "draftCopy":
+            raise ValueError("Visibility checks belong to the confirmed draft copy.")
+        self._before_draft_dispatch = before_draft_dispatch
         self.elevated = elevation.is_process_elevated()
         self._client: elevation.ElevationClient | None = None
         self._draft_commands = None
@@ -70,8 +73,20 @@ class WriteSession:
         if self.config.operation == "draftCopy":
             if self._draft_commands is None:
                 self._draft_commands = elevation_server.DraftCopyCommands(self.config)
-            return self._draft_commands.execute(self.config, command, payload)
+            return self._draft_commands.execute(self.config, command, payload,
+                                                before_submit=self._draft_guard(command))
         return elevation_server.execute_local(self.config, command, payload)
+
+    def _draft_guard(self, command):
+        if command not in ("export", "duplicate") or self._before_draft_dispatch is None:
+            return None
+
+        def check():
+            try:
+                self._before_draft_dispatch()
+            except ValueError as error:
+                raise elevation.OperationStateChanged(str(error)) from error
+        return check
 
     def _start_remote(self) -> None:
         if self._client is not None:
@@ -82,8 +97,13 @@ class WriteSession:
 
     def _remote(self, command: str,
                 payload: dict[str, Any]) -> dict[str, Any]:
+        if check := self._draft_guard(command):
+            check()
         self._start_remote()
         assert self._client is not None
+        # UAC and connecting the helper can outlive the confirming window.
+        if check is not None:
+            check()
         return self._client.request(command, payload)
 
     def request(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -94,7 +114,7 @@ class WriteSession:
         try:
             # Once authorised, finish the batch through the same bound helper.
             if self.config.operation in ("preset", "draftCopy") and self._client is not None:
-                return self._client.request(command, payload)
+                return self._remote(command, payload)
             return self._local(command, payload)
         except elevation.PrimitiveDenied as error:
             if error.code != "access_denied" or self.elevated:
@@ -211,9 +231,9 @@ class WriteSession:
         })
 
 
-def open_session(operation: str, **binding) -> WriteSession:
+def open_session(operation: str, *, before_draft_dispatch=None, **binding) -> WriteSession:
     config = elevation.SessionConfig(operation=operation, **binding)
-    return WriteSession(config)
+    return WriteSession(config, before_draft_dispatch=before_draft_dispatch)
 
 
 __all__ = ["WriteSession", "open_session"]

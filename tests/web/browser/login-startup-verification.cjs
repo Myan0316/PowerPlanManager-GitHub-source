@@ -24,6 +24,10 @@ function fixture() {
       if (state.holdPreferences) return new Promise(resolve => state.pendingPreferences.push(() => resolve(payload)));
       return payload;
     },
+    authorization_status: async () => {
+      if (state.tokenStatus === "throw") throw Error("private token details");
+      return {available:false, policy:"onSave", expires:null, elevated:state.tokenStatus};
+    },
     read_login_registration_locally: async () => {
       state.reads++;
       if (state.holdRead) return new Promise(resolve => state.pending.push(resolve));
@@ -219,6 +223,25 @@ async function staleInitialPreferences(browser, delayed) {
     assert.equal(afterLegacy.reads, beforeLegacy.reads);
     assert.deepEqual(afterLegacy.changes, beforeLegacy.changes);
     assert.deepEqual(afterLegacy.opened, [[],[]]);
+    for (const [tokenStatus, label] of [
+      [false, "主程序未以管理员权限运行"],
+      [true, "主程序已是管理员进程"],
+      [null, "无法核对主程序的管理员权限"],
+      ["throw", "无法核对主程序的管理员权限"]
+    ]) {
+      await page.evaluate(value => { loginAudit.tokenStatus = value; }, tokenStatus);
+      await dialog.locator("#settings-back").click();
+      await dialog.locator("#settings-nav [data-tab=permission]").click();
+      await dialog.getByText(label, {exact:true}).waitFor();
+      await dialog.getByText("保存时按需申请", {exact:true}).waitFor();
+      const tips = dialog.getByText("如何手动以管理员身份运行", {exact:true});
+      await tips.focus();
+      await page.keyboard.press("Enter");
+      await dialog.getByText(/在文件资源管理器中右键点击.*PowerPlanManager.exe/).waitFor();
+      await dialog.getByRole("switch", {name:"允许本机工具只读查询"}).waitFor();
+      assert.doesNotMatch(await dialog.innerText(), /private token details/);
+    }
+    assert.deepEqual(await readAudit(), afterLegacy, "privilege guidance does not change registration or open Windows Settings");
     assert.deepEqual(errors, []);
     await page.close();
     await staleInitialPreferences(browser, true);

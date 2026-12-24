@@ -1,4 +1,4 @@
-// Shipped renderer + real Chromium with a mocked text-only bridge, no client.
+// Shipped renderer + real Chromium with a mocked read-only bridge, no client.
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const {pathToFileURL} = require("node:url");
@@ -6,7 +6,7 @@ const {chromium} = require("playwright");
 
 function mockDesktop(withBridge) {
   const id = "00000000-0000-4000-8000-000000000001";
-  const state = window.agentCheck = {calls: [], pickers: [], operations: [], visibilityListeners: new Map()};
+  const state = window.agentCheck = {calls: [], pickers: [], configFiles: [], operations: [], visibilityListeners: new Map()};
   for (const target of [document, window]) {
     const add = target.addEventListener.bind(target), remove = target.removeEventListener.bind(target);
     target.addEventListener = (type, callback, options) => {
@@ -30,6 +30,7 @@ function mockDesktop(withBridge) {
   };
   if (withBridge) {
     api.check_agent_setup_config_locally = (...args) => new Promise((resolve, reject) => state.calls.push({args, resolve, reject}));
+    api.check_agent_setup_codex_file_locally = (...args) => new Promise(resolve => state.configFiles.push({args, resolve}));
     api.select_agent_setup_workspace_locally = (...args) => new Promise(resolve => state.pickers.push({args, resolve}));
   }
   window.pywebview = {api};
@@ -54,6 +55,7 @@ function mockDesktop(withBridge) {
       const innerSummary = panel.locator("summary").filter({hasText: "离线核对已有配置"});
       const check = panel.getByRole("button", {name: "离线核对配置"});
       const pick = panel.getByRole("button", {name: "从已有源码目录填写路径"});
+      const pickConfig = panel.getByRole("button", {name: "选择 Codex config.toml 并只读核对"});
       const config = panel.getByRole("textbox", {name: "配置预览（只添加一项，不替换其他配置）"});
       const python = panel.getByRole("textbox", {name: "独立 Python 环境的 python.exe"});
       const script = panel.getByRole("textbox", {name: "源码中的 query_mcp.py 路径"});
@@ -220,6 +222,23 @@ function mockDesktop(withBridge) {
         await python.fill(command);
         await script.fill(entry);
 
+        assert.equal(await page.evaluate(() => agentCheck.configFiles.length), 0);
+        await pickConfig.click();
+        await panel.getByText("请在本机选择 config.toml。", {exact: true}).waitFor();
+        assert.deepEqual(await page.evaluate(() => agentCheck.configFiles[0].args), [command, entry]);
+        assert.equal(await pickConfig.isEnabled(), false);
+        await page.evaluate(() => agentCheck.configFiles[0].resolve({
+          status: "missing_entry", connection: "not_checked", path: "PRIVATE-CONFIG-PATH", text: "PRIVATE-CONFIG-TEXT",
+        }));
+        await panel.getByText(/所选文件中没有 PowerPlanManager 条目.*未修改文件，也未验证客户端连通/).waitFor();
+        assert.doesNotMatch(await panel.innerText(), /PRIVATE-CONFIG/);
+        await pickConfig.click();
+        await options.selectOption("stdio");
+        await page.evaluate(() => agentCheck.configFiles[1].resolve({status: "entry_matches", connection: "not_checked"}));
+        assert.equal(await pickConfig.isVisible(), false);
+        assert.equal(await status.count(), 0, "Codex receipt cannot survive client change");
+        await options.selectOption("codex");
+
         const pending = panel.getByText("正在本机核对…", {exact: true});
         const receipt = index => page.evaluate(i =>
           agentCheck.calls[i].resolve({status: "entry_matches", connection: "not_checked"}), index);
@@ -266,6 +285,6 @@ function mockDesktop(withBridge) {
       assert.ok((await page.evaluate(() => agentCheck.operations)).every(([command]) => command === "appearance"));
       await page.close();
     }
-    console.log("Agent config entry: bounded native path selection, manual edit protection, offline check, stale results and redaction passed.");
+    console.log("Agent config entry: bounded native path selection, manual edit protection, offline paste/file checks, stale results and redaction passed.");
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

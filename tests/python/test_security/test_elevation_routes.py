@@ -7,7 +7,7 @@ import types
 import unittest
 import uuid
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 import support
 import elevation_support as es
@@ -59,6 +59,19 @@ class PlanApiTests(unittest.TestCase):
         bridge = types.SimpleNamespace(windows=[self.window], FileDialog=types.SimpleNamespace(SAVE=1, OPEN=2))
         self.enterContext(patch.object(api_module, "webview", bridge))
         self.api = api_module.PlanApi()
+
+    def test_authorization_status_keeps_token_read_failure_distinct(self):
+        native = api_module.elevation
+        with patch.object(native, "ENTRY_AUTHORIZATION_AVAILABLE", False):
+            for observed, elevated in ((False, False), (True, True),
+                                       (native.ElevationError("private token detail"), None)):
+                with self.subTest(elevated=elevated), patch.object(
+                        native, "is_process_elevated",
+                        side_effect=[observed]) as token:
+                    self.assertEqual(self.api.authorization_status(),
+                                     {"available": False, "policy": "onSave",
+                                      "expires": None, "elevated": elevated})
+                    token.assert_called_once_with()
 
     def test_appearance_workspace_changes_revoke_priority_view_and_unused_tickets(self):
         from desktop.scheduling.app_priority_inspector import PriorityInspector
@@ -867,7 +880,8 @@ class PlanApiTests(unittest.TestCase):
         from test_power.test_draft_copy_review import MAXIMUM, evidence, raw
 
         self.api._copy_preflight = CopyPreflight(observe=Mock(side_effect=[evidence(), evidence(510)]),
-                                                 clock=lambda: 520)
+                                                 clock=lambda: 520,
+                                                 visible_scope=self.api._rule_backup_visibility_epoch)
         return self.api.review_draft_copy_locally(raw((MAXIMUM, "%", 85), side="dc"),
                                                    "仅创建的示例副本")["review_id"]
 
@@ -923,6 +937,44 @@ class PlanApiTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "结果未确认"):
             self.api.operation("copy", {"id": es.PLAN_A, "name": "should be blocked"})
 
+    def _hide_and_show_during_confirmation(self, _title, _text):
+        self.api._display_changed(False)
+        self.api._display_changed(True)
+        return True
+
+    def test_native_hide_show_during_copy_confirmation_never_enters_writer(self):
+        token = self.install_copy_preview()
+        with patch.object(self.window, "create_confirmation_dialog",
+                          self._hide_and_show_during_confirmation), \
+                patch("core.power.draft_copy_apply.create_inactive") as apply:
+            self.assertEqual(self.api.create_local_draft_copy(token)["status"], "not_executed")
+            self.assertEqual(self.api.local_draft_copy_result(token)["status"], "not_executed")
+            apply.assert_not_called()
+
+    def test_v2_ownership_appearing_during_confirmation_stops_copy(self):
+        token = self.install_copy_preview()
+
+        def confirm(_title, _text):
+            self.api._local_rule_session = types.SimpleNamespace(requires_stop=True)
+            return True
+
+        with patch.object(self.window, "create_confirmation_dialog", confirm), \
+                patch("core.power.draft_copy_apply.create_inactive") as apply:
+            result = self.api.create_local_draft_copy(token)
+            self.assertEqual(result["status"], "not_executed")
+            self.assertIn("多规则会话已接管", result["message"])
+            apply.assert_not_called()
+
+    def test_native_hide_show_revokes_copy_ticket_before_confirmation(self):
+        token = self.install_copy_preview()
+        self.api._display_changed(False)
+        self.api._display_changed(True)
+        with patch("core.power.draft_copy_apply.create_inactive") as apply:
+            self.assertEqual(self.api.create_local_draft_copy(token)["status"], "not_executed")
+            self.assertEqual(self.window.dialogs, [])
+            apply.assert_not_called()
+
+
     def confirmed_copy_fixture(self, status="verified"):
         from dataclasses import replace
         from test_power.test_draft_copy_review import ACTIVE, evidence
@@ -952,7 +1004,8 @@ class PlanApiTests(unittest.TestCase):
             self.assertEqual(self.api.activate_local_draft_copy(token)["previous_id"], ACTIVE)
             self.assertEqual(len(self.window.dialogs), start + 2)
             self.assertEqual(self.window.dialogs[-1][0], "启用已核对的副本")
-            activate.assert_called_once_with(es.PLAN_B, expected_active=ACTIVE, local_only=True)
+            activate.assert_called_once_with(es.PLAN_B, expected_active=ACTIVE, local_only=True,
+                                             before_local_submit=ANY)
             self.assertEqual(self.api.local_draft_copy_result(token)["activation"], "verified")
             with self.assertRaisesRegex(ValueError, "没有可用"):
                 self.api.activate_local_draft_copy(token)
@@ -1012,6 +1065,16 @@ class PlanApiTests(unittest.TestCase):
             activate.assert_called_once()
             self.assertEqual(self.api.local_draft_copy_result(token)["activation"], "unconfirmed")
 
+    def test_native_hide_show_during_separate_activation_never_dispatches(self):
+        token, copied = self.confirmed_copy_fixture()
+        with patch.object(self.window, "create_confirmation_dialog",
+                          self._hide_and_show_during_confirmation), \
+                patch("desktop.power.draft_copy_evidence.capture", return_value=copied), \
+                patch.object(api_module.power_plans, "activate") as activate:
+            with self.assertRaisesRegex(ValueError, "窗口状态已变化"):
+                self.api.activate_local_draft_copy(token)
+            activate.assert_not_called()
+
     def test_confirmed_copy_takes_over_real_rule_state_machine_without_exit_revert(self):
         from test_power.test_draft_copy_review import ACTIVE, BASE
 
@@ -1037,7 +1100,7 @@ class PlanApiTests(unittest.TestCase):
         self.assertTrue(switcher.status()["engaged"])
         with patch("desktop.power.draft_copy_evidence.capture", return_value=copied), \
                 patch.object(api_module.power_plans, "activate",
-                             side_effect=lambda plan, expected_active, local_only: switch(plan, expected_active)):
+                             side_effect=lambda plan, expected_active, **_: switch(plan, expected_active)):
             self.api.activate_local_draft_copy(token)
         self.assertTrue(switcher.status()["overridden"])
         matching.clear()

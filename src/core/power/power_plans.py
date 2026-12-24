@@ -136,7 +136,9 @@ def get_active_plan_id():
     return resolve_guid(identifiers[0])
 
 
-def activate(plan_id, *, expected_active=None, local_only=False):
+def activate(plan_id, *, expected_active=None, local_only=False, before_local_submit=None):
+    if before_local_submit is not None and not local_only:
+        raise ValueError("A local submission check cannot authorize an elevated operation.")
     guid = resolve_guid(plan_id)
     current = list_plans()
     if expected_active is not None and not any(
@@ -156,8 +158,9 @@ def activate(plan_id, *, expected_active=None, local_only=False):
             # UAC and then apply settings the user did not confirm.
             from core.platform import elevation_server
             config = elevation.SessionConfig(operation="activate", plan_id=guid).validate()
+            options = {} if before_local_submit is None else {"before_submit": before_local_submit}
             receipt = elevation_server.execute_local(
-                config, "setactive", {"PlanId": guid, "ExpectedActive": active}
+                config, "setactive", {"PlanId": guid, "ExpectedActive": active}, **options
             )
         else:
             with privileged.open_session("activate", plan_id=guid) as session:

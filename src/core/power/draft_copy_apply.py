@@ -16,7 +16,7 @@ from core.power.draft_copy_review import (MAX_REVIEW_AGE_MS, DraftCopyReview, bo
 from core.common.validation import resolve_guid
 
 
-def create_inactive(review, new_id, *, recheck):
+def create_inactive(review, new_id, *, recheck, check_visibility=None):
     """Create but never activate a copy; preserve exact evidence on failures."""
     if type(review) is not DraftCopyReview or not review.changes:
         raise ValueError("缺少有效的本机草案核对。")
@@ -62,9 +62,15 @@ def create_inactive(review, new_id, *, recheck):
                     "ExpectedActive": review.active_id, "ExpectedSourceName": review.base_name,
                     "SourceSettingsDigest": reviewed_source_digest(review), "Writes": writes,
                     "ExpiresMonotonicMs": review.observed_at_ms + MAX_REVIEW_AGE_MS}
+        guard = {}
+        if check_visibility is not None:
+            check_visibility()
+            guard["before_draft_dispatch"] = check_visibility
         with privileged.open_session("draftCopy", plan_id=review.base_id,
                                      new_id=new_id, name=review.target_name,
-                                     batch_digest=bound_copy_digest(manifest)) as session:
+                                     batch_digest=bound_copy_digest(manifest), **guard) as session:
+            if check_visibility is not None:
+                check_visibility()
             result["stage"] = "backup"
             result["backup_path"] = plans.backup_plan(
                 base, denied_export=lambda plan_id: session.request("export", {"PlanId": plan_id}))

@@ -203,13 +203,31 @@ const parameterEditor = (() => {
       label.textContent = issue || (changed ? "已修改" : "");
       label.title = issue || note;
       label.hidden = !issue && !changed;
+      const slider = control.sliders[side];
+      if (slider) {
+        // An invalid precise value stays exactly as entered; range cannot clamp it.
+        slider.disabled = input.disabled || !!issue || !!P.validate(row, input.value);
+        slider.classList.toggle("slider-unavailable", slider.disabled);
+        if (!slider.disabled) {
+          const value = String(Number(input.value));
+          if (slider.value !== value) slider.value = value;
+          slider.setAttribute("aria-valuetext", value + "%");
+        }
+      }
     }
     control.single.disabled = !draft || blocked() || P.sides.some(s => P.issue(draft, s));
     control.undo.disabled = !!draft?.conflict || (!draft && !page.undo?.has(id));
     control.undo.textContent = !draft && page.undo?.has(id) ? "撤销恢复" : "恢复原值";
   }
 
-  function inputFor(row, side, control) {
+  function hasPercentSlider(row) {
+    const {Min, Max, Increment} = row;
+    return row.Unit === "%" && !row.ReadOnlyReason && !row.Choices?.length &&
+      [Min, Max, Increment].every(Number.isSafeInteger) &&
+      Min >= 0 && Max <= 100 && Max > Min && Increment > 0 && (Max - Min) % Increment === 0;
+  }
+
+  function inputFor(row, side, control, expanded) {
     const id = P.key(row);
     const d = page.drafts.get(id);
     const value = d?.[side] ?? row[P.field[side]];
@@ -240,12 +258,13 @@ const parameterEditor = (() => {
     input.value = value ?? "";
     input.dataset.key = id;
     input.dataset.side = side;
-    input.oninput = () => {
+    const edit = () => {
       page.undo?.delete(id);
       P.edit(page, row, side, input.value);
       refreshRow(row, control);
       P.publish();
     };
+    input.oninput = edit;
     input.onselect = () => {
       if (page.focus?.key === id && page.focus.side === side) {
         Object.assign(page.focus, {start: input.selectionStart, end: input.selectionEnd});
@@ -254,6 +273,21 @@ const parameterEditor = (() => {
     control[side] = input;
     control.notes[side] = note;
     cell.append(line, note);
+    if (expanded && hasPercentSlider(row)) {
+      const slider = element("input", "", "parameter-slider");
+      slider.type = "range";
+      slider.min = row.Min;
+      slider.max = row.Max;
+      slider.step = row.Increment;
+      slider.setAttribute("aria-label", settingName(row) + "，" + P.sideName[side] + "百分比滑块");
+      slider.oninput = () => {
+        if (slider.disabled || P.validate(row, slider.value)) return;
+        input.value = slider.value;
+        edit();
+      };
+      control.sliders[side] = slider;
+      cell.append(slider);
+    }
     return cell;
   }
 
@@ -276,9 +310,9 @@ const parameterEditor = (() => {
     else if (row.ReadOnlyReason) toggle.append(element("small", "只读 · 展开查看原因"));
     else if (!row.Choices?.length) toggle.append(element("small", "范围 " + row.Min + "～" + row.Max + (row.Unit || "")));
     toggle.setAttribute("aria-expanded", String(expanded));
-    const control = {row: node, toggle, notes: {}};
+    const control = {row: node, toggle, notes: {}, sliders: {}};
     controls.set(id, control);
-    node.append(toggle, ...P.sides.map(s => inputFor(row, s, control)));
+    node.append(toggle, ...P.sides.map(s => inputFor(row, s, control, expanded)));
     const details = element("div", "", "parameter-info");
     details.hidden = !expanded;
     const range = row.ReadOnlyReason || (row.Choices?.length ? "使用本机提供的选项。" :

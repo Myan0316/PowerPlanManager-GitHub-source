@@ -591,12 +591,14 @@ def _verify_reviewed_source(session, values):
 
 
 def _execute(session: elevation.SessionConfig, command: str,
-             payload: dict[str, Any]) -> dict[str, Any]:
+             payload: dict[str, Any], *, before_submit=None) -> dict[str, Any]:
     values = _normalize(session, command, payload)
 
     if command == "export":
         from core.power.backup_export import export_data
         _current_plan(values["PlanId"])
+        if before_submit is not None:
+            before_submit()
         return export_data(values["PlanId"])
 
     if command in ("requests", "waketimers"):
@@ -623,6 +625,8 @@ def _execute(session: elevation.SessionConfig, command: str,
         # target. Only a true no-op with matching expected state is allowed.
         if active == plan_id and session.operation != "save":
             return {"Changed": False, "PlanId": plan_id}
+        if before_submit is not None:
+            before_submit()
         _run_powercfg("/setactive", plan_id)
         if _post_read(
                 _active_plan, "切换后无法读回活动计划，结果未确认。"
@@ -647,6 +651,8 @@ def _execute(session: elevation.SessionConfig, command: str,
             )
         if session.operation == "draftCopy":
             _verify_reviewed_source(session, values)
+        if before_submit is not None:
+            before_submit()
         _run_powercfg("/duplicatescheme", source, new_id)
         if new_id not in _post_read(
                 _plan_ids, "复制后无法读回计划列表，结果未确认。"):
@@ -806,7 +812,7 @@ class DraftCopyCommands:
         self.writes = ()
         self.next_write = 0
 
-    def execute(self, session, command, payload):
+    def execute(self, session, command, payload, *, before_submit=None):
         if session != self.session or session.operation != "draftCopy" or self.uncertain:
             raise elevation.PrimitiveDenied("草案副本的授权会话不可用。", code="validation")
         if ((command in ("export", "duplicate") and self.duplicated)
@@ -818,7 +824,8 @@ class DraftCopyCommands:
                                       or normalized != self.writes[self.next_write]):
             raise elevation.PrimitiveDenied("写入与已确认的草案步骤不一致。", code="validation")
         try:
-            result = _execute(session, command, normalized)
+            options = {} if before_submit is None else {"before_submit": before_submit}
+            result = _execute(session, command, normalized, **options)
         except Exception as error:
             if getattr(error, "unconfirmed", False) or not isinstance(error, elevation.PrimitiveDenied):
                 self.uncertain = True
@@ -834,11 +841,12 @@ class DraftCopyCommands:
 
 
 def execute_local(session: elevation.SessionConfig, command: str,
-                  payload: dict[str, Any]) -> dict[str, Any]:
+                  payload: dict[str, Any], *, before_submit=None) -> dict[str, Any]:
     """Execute one validated primitive in this process (helper or elevated GUI)."""
     if session.operation == "draftCopy":
         raise elevation.PrimitiveDenied("草案副本命令需要同一有状态的会话。", code="validation")
-    return _execute(session, command, payload)
+    options = {} if before_submit is None else {"before_submit": before_submit}
+    return _execute(session, command, payload, **options)
 
 
 def assert_unchanged(session: elevation.SessionConfig, command: str,

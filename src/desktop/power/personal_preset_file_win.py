@@ -148,6 +148,20 @@ def open_checked_source(path):
         raise PersonalPresetError("cleanup_unknown")
     path = _verified_path(os.fspath(path))
     try:
+        with _open_checked_local_source(path, maximum=MAX_BYTES) as evidence:
+            yield evidence
+    except PersonalPresetError as error:
+        if str(error) == "file_too_large":
+            raise PersonalPresetError("invalid_file") from None
+        raise
+
+
+@contextmanager
+def _open_checked_local_source(path, *, maximum, minimum=1):
+    """Shared native read for callers that already validated a picker path."""
+    if _SOURCE_CLEANUP_UNKNOWN.is_set():
+        raise PersonalPresetError("cleanup_unknown")
+    try:
         with pin_local_ntfs_directory(path.parent, before_directory=_directory_item):
             _ordinary_named_item(startup._kernel(), path, directory=False)
             # GENERIC_READ + FILE_SHARE_READ; do not follow or recall a reparse.
@@ -155,14 +169,16 @@ def open_checked_source(path):
             with _owned_stream(handle, "rb", os.O_RDONLY, buffering=0, check_close=True) as stream:
                 first = _stamp(_read_source_info(handle, path))
                 size = first[4]
-                if not 0 < size <= MAX_BYTES:
+                if size > maximum:
+                    raise PersonalPresetError("file_too_large")
+                if size < minimum:
                     raise PersonalPresetError("invalid_file")
-                data = stream.read(MAX_BYTES + 1)
+                data = stream.read(maximum + 1)
                 if len(data) != size or _stamp(_read_source_info(handle, path)) != first:
                     raise PersonalPresetError("invalid_file")
                 yield DraftFileEvidence(first, data)
                 stream.seek(0)
-                if stream.read(MAX_BYTES + 1) != data or _stamp(_read_source_info(handle, path)) != first:
+                if stream.read(maximum + 1) != data or _stamp(_read_source_info(handle, path)) != first:
                     raise PersonalPresetError("changed")
     except PersonalPresetError as error:
         if str(error) == "cleanup_unknown":

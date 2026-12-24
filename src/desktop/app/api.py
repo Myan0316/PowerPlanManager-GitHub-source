@@ -26,7 +26,7 @@ from core.monitoring.monitor_metrics import MAX_SAMPLE_AGE_MS, project_sample
 from core.common.version import VERSION
 from desktop.power.authorization import ParameterGrant
 from desktop.rules.autoswitch import AutoSwitcher
-from desktop.power.draft_copy_preflight import CopyPreflight
+from desktop.power.draft_copy_preflight import CopyPreflight, CopyVisibilityChanged
 from desktop.monitoring.monitor_comparison_session import MonitorComparisonSession, NativeSampleContext
 from desktop.power.operations import SYSTEM32, execute
 from desktop.app import login
@@ -66,7 +66,7 @@ class PlanApi:
         self._timeline_report = TimelineReportPreview()
         self._draft_summary = []
         self._draft_revision = -1
-        self._copy_preflight = CopyPreflight()
+        self._copy_preflight = CopyPreflight(visible_scope=self._rule_backup_visibility_epoch)
         self._rule_stage_lock = threading.Lock()
         self._rule_stage_generation = 0
         self._rule_stage_review = None
@@ -346,6 +346,47 @@ class PlanApi:
         except UnicodeError:
             return {"status": "invalid_config", "connection": "not_checked"}
         return inspect_config(raw, kind=kind, command=command, script=script)
+
+    def check_agent_setup_codex_file_locally(self, command, script):
+        """Compare only our entry after an explicit native file selection."""
+        from agent_config_check import _valid_intent
+        from core.power.personal_preset_store import PersonalPresetError
+        from desktop.assistant.agent_config_file import check_selected_config, choose_config
+
+        def result(status):
+            return {"status": status, "connection": "not_checked"}
+        if not _valid_intent("codex", command, script):
+            return result("invalid_request")
+        epoch = self._visible_desktop_epoch()
+        if epoch is None or not webview.windows:
+            return result("check_unavailable")
+        try:
+            if elevation.is_process_elevated() is not False:
+                return result("check_unavailable")
+            with self._exclusive():
+                if self._visible_desktop_epoch() != epoch:
+                    return result("check_unavailable")
+                path = choose_config(webview.windows[0])
+                if self._visible_desktop_epoch() != epoch:
+                    return result("check_unavailable")
+                if path is None:
+                    return result("cancelled")
+                status = check_selected_config(path, command=command, script=script)
+                if (self._visible_desktop_epoch() != epoch or
+                        status not in {"entry_matches", "missing_entry", "marked_disabled",
+                                       "conflicting_entry", "needs_review", "invalid_config"}):
+                    return result("check_unavailable")
+                return result(status)
+        except OperationBusy:
+            return result("check_unavailable")
+        except PersonalPresetError as error:
+            if self._visible_desktop_epoch() != epoch:
+                return result("check_unavailable")
+            safe = {"invalid_selection": "unsupported_file", "file_too_large": "config_too_large",
+                    "cleanup_unknown": "cleanup_unknown"}
+            return result(safe.get(str(error), "check_unavailable"))
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError):
+            return result("check_unavailable")
 
     def get_cpu_topology(self):
         """Read one local topology snapshot without granting external access."""
@@ -991,18 +1032,31 @@ class PlanApi:
         """Check this desktop session's last request without OS reads or retry."""
         return self._copy_preflight.latest_outcome()
 
+    def _require_draft_copy_visibility(self, epoch):
+        if epoch is None or self._rule_backup_visibility_epoch() != epoch:
+            raise ValueError("本机窗口状态已变化，请重新预览。")
+
     def create_local_draft_copy(self, review_id):
         from core.power.draft_copy_apply import create_inactive
+
+        epoch = self._rule_backup_visibility_epoch()
+
+        def check_visibility():
+            self._require_draft_copy_visibility(epoch)
+
+        def recheck():
+            self._require_known_state()
+            current = self._copy_preflight.recheck(review_id)
+            check_visibility()
+            return current
 
         def finish(review):
             try:
                 with self._exclusive():
                     try:
                         self._ensure_config()
-                        self._require_known_state()
-                        if not self._desktop_visible or not webview.windows:
-                            return {"status": "not_executed", "message": "需要在可见的本机窗口中确认。"}
-                        initial = self._copy_preflight.recheck(review_id)
+                        check_visibility()
+                        initial = recheck()
                         if initial is not review:
                             return {"status": "not_executed", "message": "草案已变化，请重新预览。"}
                         side = "接通电源" if review.supply == "ac" else "使用电池"
@@ -1012,10 +1066,12 @@ class PlanApi:
                                 "\n\n先备份基底，仅创建新计划，不启用、不修改原计划。是否继续？")
                         if webview.windows[0].create_confirmation_dialog("仅创建副本，不启用", text) is not True:
                             return {"status": "not_executed", "message": "已取消，没有创建计划。"}
+                        self._require_known_state()
+                        check_visibility()
                     except (ValueError, RuntimeError) as error:
                         return {"status": "not_executed", "message": str(error)}
                     copy_id = str(uuid.uuid4())
-                    outcome = create_inactive(review, copy_id, recheck=lambda: self._copy_preflight.recheck(review_id))
+                    outcome = create_inactive(review, copy_id, recheck=recheck, check_visibility=check_visibility)
                     if outcome["status"] == "unknown":
                         self._mark_unknown({"kind": "draft_copy", "plan": copy_id, "review_id": review_id})
                     return outcome
@@ -1023,21 +1079,29 @@ class PlanApi:
                 return {"status": "not_executed", "message": str(error)}
 
         # A lost renderer response may request this receipt, never replay it.
-        return self._copy_preflight.execute_once(review_id, finish)
+        try:
+            return self._copy_preflight.execute_once(review_id, finish)
+        except CopyVisibilityChanged as error:
+            return {"status": "not_executed", "message": str(error)}
 
     def activate_local_draft_copy(self, review_id):
         """A separate native confirmation for an independently verified copy."""
         from core.power.draft_copy_review import MAX_REVIEW_AGE_MS, verify_copy_contents
         from desktop.power.draft_copy_evidence import capture, monotonic_ms
 
+        epoch = self._rule_backup_visibility_epoch()
+
+        def check_visibility():
+            self._require_draft_copy_visibility(epoch)
+
         with self._exclusive():
             self._ensure_config()
             self._require_known_state()
+            check_visibility()
             review, copy_id = self._copy_preflight.verified_copy(review_id)
 
             def read():
-                if not self._desktop_visible or not webview.windows:
-                    raise ValueError("需要在可见的本机窗口中确认。")
+                check_visibility()
                 observed = capture(copy_id)
                 target = next(plan for plan in observed.plans if plan["id"] == copy_id)
                 current = next(plan for plan in observed.plans if plan["active"])
@@ -1050,6 +1114,7 @@ class PlanApi:
                 managed = rule["engaged"] and not rule["overridden"]
                 if managed and rule["target"] != current["id"]:
                     raise ValueError("当前计划与正在生效的规则不一致，请先刷新自动切换状态。")
+                check_visibility()
                 return current, (rule["round"], rule["target"]) if managed else None
 
             current, managed = read()
@@ -1060,11 +1125,18 @@ class PlanApi:
                            + ("\n本轮规则将让位，结束时不会自动回切。" if managed else ""))
             if webview.windows[0].create_confirmation_dialog(title, description) is not True:
                 return {"status": "cancelled"}
+            self._require_known_state()
             if read() != (current, managed) or not 0 <= monotonic_ms() - opened_at <= MAX_REVIEW_AGE_MS:
                 raise ValueError("当前计划、自动切换规则或确认时间已变化，未执行启用。请重新核对。")
             self._copy_preflight.claim_activation(review_id, copy_id)
             try:
-                power_plans.activate(copy_id, expected_active=current["id"], local_only=True)
+                def before_submit():
+                    if not 0 <= monotonic_ms() - opened_at <= MAX_REVIEW_AGE_MS:
+                        raise ValueError("本机确认已过期，请重新核对。")
+                    check_visibility()
+
+                power_plans.activate(copy_id, expected_active=current["id"], local_only=True,
+                                     before_local_submit=before_submit)
             except Exception as error:
                 self._note_error(error, {"kind": "active"})
                 self._copy_preflight.record_activation(review_id, "unconfirmed" if self._unknown_state else "failed")
@@ -2553,12 +2625,17 @@ class PlanApi:
                     and self._tray.events and not elevation.is_process_elevated())
 
     def authorization_status(self):
-        available = self._entry_supported()
+        try:
+            elevated = elevation.is_process_elevated()
+            available = elevated is False and self._entry_supported()
+        except (elevation.ElevationError, OSError):
+            # A failed token query is not proof of non-elevated execution.
+            elevated, available = None, False
         grant = self._grant
         return {"available": available,
                 "policy": self._settings["ProAuthorization"] if available else "onSave",
-                "expires": grant.expires if grant and grant.active else None,
-                "elevated": elevation.is_process_elevated()}
+                "expires": grant.expires if grant and grant.active and elevated is not None else None,
+                "elevated": elevated}
 
     def _end_grant(self):
         grant, self._grant = self._grant, None

@@ -10,10 +10,16 @@ from core.common.validation import validate_plan_name
 from desktop.power.draft_copy_evidence import capture, monotonic_ms
 
 
+class CopyVisibilityChanged(CopyReviewError):
+    """The native window no longer owns this copy review."""
+
+
 class CopyPreflight:
-    def __init__(self, *, observe=capture, clock=monotonic_ms):
+    def __init__(self, *, observe=capture, clock=monotonic_ms, visible_scope=lambda: True):
         self._observe = observe
         self._clock = clock
+        self._visible_scope = visible_scope
+        self._scope = None
         self._lock = Lock()
         self._ticket = None
         self._review = None
@@ -21,7 +27,13 @@ class CopyPreflight:
         self._receipts = {}
         self._created_reviews = {}
 
+    def _require_scope(self, scope):
+        if scope is None or scope != self._visible_scope():
+            raise CopyVisibilityChanged("本机窗口状态已变化，请重新预览。")
+
     def preview(self, raw, name):
+        scope = self._visible_scope()
+        self._require_scope(scope)
         with self._lock:
             if any(receipt["status"] == "pending" for receipt in self._receipts.values()):
                 raise CopyReviewError("本机创建确认正在进行，请先处理当前提示。")
@@ -38,7 +50,8 @@ class CopyPreflight:
             if self._revision != revision:
                 raise CopyReviewError("草案已变化，请重新核对。")
             token = token_hex(16)
-            self._ticket, self._review = token, review
+            self._require_scope(scope)
+            self._ticket, self._review, self._scope = token, review, scope
         return {
             "status": "review_only", "review_id": token,
             "base_name": review.base_name, "base_id": review.base_id,
@@ -50,6 +63,7 @@ class CopyPreflight:
     def _current(self, token):
         if type(token) is not str or len(token) != 32 or token != self._ticket or self._review is None:
             raise CopyReviewError("草案预览已被替代或不再有效，请重新预览。")
+        self._require_scope(self._scope)
         if not 0 <= self._clock() - self._review.observed_at_ms <= MAX_REVIEW_AGE_MS:
             self._ticket = self._review = None
             raise CopyReviewError("草案预览已过期，请重新预览。")
@@ -92,10 +106,12 @@ class CopyPreflight:
         """Internal only: a verified creation can be shown for separate activation."""
         with self._lock:
             receipt = self._receipts.get(token) if type(token) is str else None
-            review = self._created_reviews.get(token) if receipt else None
-            if (not review or receipt["status"] != "verified" or not receipt.get("plan_id")
+            created = self._created_reviews.get(token) if receipt else None
+            if (not created or receipt["status"] != "verified" or not receipt.get("plan_id")
                     or "activation" in receipt):
                 raise CopyReviewError("此副本没有可用的已核对创建记录。请在计划列表中查看。")
+            review, scope = created
+            self._require_scope(scope)
             return review, receipt["plan_id"]
 
     def claim_activation(self, token, plan_id):
@@ -126,6 +142,7 @@ class CopyPreflight:
             if type(token) is str and token in self._receipts:
                 return deepcopy(self._receipts[token])
             review = self._current(token)
+            scope = self._scope
             # Do not silently evict an in-flight native confirmation.
             if any(receipt["status"] == "pending" for receipt in self._receipts.values()):
                 raise CopyReviewError("另一项副本确认仍在进行。")
@@ -144,5 +161,5 @@ class CopyPreflight:
         with self._lock:
             self._receipts[token] = deepcopy(result)
             if result["status"] == "verified" and result.get("plan_id"):
-                self._created_reviews[token] = review
+                self._created_reviews[token] = (review, scope)
             return deepcopy(result)

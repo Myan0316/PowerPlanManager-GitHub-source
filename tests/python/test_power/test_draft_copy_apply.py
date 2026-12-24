@@ -175,6 +175,52 @@ class DraftCopyAuthorizationTests(unittest.TestCase):
                     session.rename(NEW, "复制", "原始")
             start.assert_not_called()
 
+    def test_revoked_window_during_helper_connection_does_not_send_duplicate(self):
+        payload = manifest()
+        valid = True
+        client = Mock()
+
+        def check():
+            if not valid:
+                raise ValueError("窗口状态已变化")
+
+        with patch.object(elevation, "is_process_elevated", return_value=False), \
+                patch.object(elevation_server, "_execute",
+                             side_effect=elevation.PrimitiveDenied("denied", code="access_denied")), \
+                patch.object(elevation_server, "assert_unchanged"):
+            with application.privileged.open_session(
+                    "draftCopy", plan_id=BASE, new_id=NEW, name="复制",
+                    batch_digest=bound_copy_digest(payload), before_draft_dispatch=check) as writer:
+                def connect():
+                    nonlocal valid
+                    writer._client = client
+                    valid = False
+
+                with patch.object(writer, "_start_remote", side_effect=connect):
+                    with self.assertRaises(elevation.OperationStateChanged):
+                        writer.duplicate_reviewed(payload)
+                client.request.assert_not_called()
+        client.close.assert_called_once()
+
+    def test_local_activation_checks_window_after_final_native_read(self):
+        source = evidence()
+        rows = [{**row, "active": row["id"] == ACTIVE} for row in source.plans]
+        rows.append({"id": NEW, "name": "复制", "active": False})
+
+        def guard():
+            # This final active-plan read may have blocked long enough for a
+            # native hide/show. The callback must be later than that read.
+            current.assert_called_once()
+            raise ValueError("窗口状态已变化")
+
+        with patch.object(application.power_plans, "list_plans", return_value=rows), \
+                patch.object(elevation_server, "_active_plan", return_value=ACTIVE) as current, \
+                patch.object(elevation_server, "_run_powercfg") as setter:
+            with self.assertRaisesRegex(ValueError, "窗口状态已变化"):
+                application.power_plans.activate(NEW, expected_active=ACTIVE, local_only=True,
+                                                 before_local_submit=guard)
+            setter.assert_not_called()
+
     def test_helper_rechecks_native_source_digest_independent_of_desktop_review(self):
         session = draft_session(manifest())
         source = evidence()
