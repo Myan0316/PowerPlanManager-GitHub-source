@@ -221,6 +221,101 @@ class NativeAdapterTests(unittest.TestCase):
         self.assertEqual(n._set.call_args_list, [call(70, 0x4000), call(70, 0x20)])
         self.assertIsNone(p.observe())
 
+    def test_bound_priority_preset_native_replay_checks_revision_and_late_priority(self):
+        from contextlib import contextmanager, nullcontext
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+
+        from core.scheduling import cpu_topology, process_hard_affinity
+        from core.scheduling.scheduling_presets import SchedulingPresetStore
+        from desktop.scheduling import local_scheduling_presets as presets
+        from desktop.scheduling import scheduling_application_identity as binding
+        from desktop.scheduling.app_priority_inspector import PriorityInspector
+
+        topology = cpu_topology._response(groups=[{"group_id":0,"logical_processor_count":2,
+                                                    "processor_numbers":[0,2]}])
+        query = Mock()
+        query.open.return_value = 60
+        query.identity.return_value = (500,1234)
+        query.priority.return_value = 0x20
+        query.close.return_value = 1
+        inspect = PriorityInspector(native=lambda:query,enumerate_windows=lambda **kw:[ROW],make_timer=Mock())
+        self.addCleanup(inspect.close)
+        epoch = object()
+        owner = SimpleNamespace(_priority_inspector=inspect,_priority_view_gate=lambda:(epoch,lambda:True),
+                                _exclusive=nullcontext,_desktop_visibility_lock=Lock(),
+                                _native_rule_session_confirmation=Mock(return_value=True))
+        n = native()
+        n.ask.return_value = True
+        def set_priority(handle,value):
+            n.priority.return_value = value
+            return 1
+        n._set.side_effect = set_priority
+        pinned = Mock(fingerprint="b"*64)
+        pinned.verify.return_value = pinned.close.return_value = True
+        def scan():
+            return inspect.refresh(inspect.prepare()["ticket"],scope=epoch)["view"]
+        view = scan()
+        with TemporaryDirectory() as directory:
+            store = SchedulingPresetStore(Path(directory)/"PowerPlanManager")
+            other = SchedulingPresetStore(store.directory)
+            session = presets.SchedulingPresets(owner,store=lambda:store,ordinary=lambda:True)
+            with (patch.multiple(manual,_ENABLE_MANUAL_PRIORITY=True,_NATIVE_ROUND=Lock(),
+                                _NATIVE_CLEANUP_UNCONFIRMED=Event(),_Native=lambda:n),
+                  patch.object(cpu_topology,"get_cpu_topology",return_value=topology),
+                  patch.object(process_hard_affinity,"observe_hard_affinity",
+                               return_value={"status":"available","allowed_logical_processors":[0,2]}),
+                  patch.object(binding,"observe_selected_application",return_value=(pinned.fingerprint,PATH)),
+                  patch.object(binding,"ApplicationImage",return_value=pinned)):
+                target = session.target(view,0)
+                saved = session.save(view,0,"empty",{"id":None,"name":"后台优先级","kind":"priority",
+                                                       "processors":[],"snapshot":target["snapshot"]})
+                key = store.list()["items"][0]["id"]
+                bound = session.bind(view,0,key,saved["revision"],True)
+                self.assertTrue(store.list()["items"][0]["application_bound"])
+                self.assertIn("正常→低于正常",owner._native_rule_session_confirmation.call_args.args[1])
+
+                def act(revision):
+                    image, guard = session.priority_source(view,0,{"id":key,"revision":revision})
+                    return inspect.change_manual(view,0,restore=False,expected_image=image,apply_guard=guard,
+                                                  scope=epoch,allowed=lambda:True)
+                def changed(*_):
+                    raw, rows = other.read()
+                    rows[0].pop("executable")
+                    other.save(raw,rows,publish_guard=nullcontext)
+                    return True
+                n.ask.side_effect = changed
+                self.assertEqual(act(bound["revision"]),{"status":"changed_or_unavailable"})
+                n._set.assert_not_called()
+                view = scan()
+                rebound = session.bind(view,0,key,other.list()["revision"],True)
+                n.ask.side_effect = None
+
+                # A competing priority update during the source review
+                # must also be observed before the fixed BelowNormal setter.
+                source_call = presets.ReviewedPresetSource.__call__
+                @contextmanager
+                def slow_source(source):
+                    with source_call(source) as current:
+                        def change():
+                            ok = current()
+                            n.priority.return_value = 0x80
+                            return ok
+                        yield change
+                with patch.object(presets.ReviewedPresetSource,"__call__",slow_source):
+                    self.assertEqual(act(rebound["revision"]),{"status":"changed_or_unavailable"})
+                    n._set.assert_not_called()
+                    self.assertEqual(n.priority.return_value,0x80)
+                n.priority.return_value = 0x20
+                view = scan()
+                self.assertEqual(act(rebound["revision"]),{"status":"applied"})
+                n._set.assert_called_once_with(70,0x4000)
+                other.save(other.read()[0],[],publish_guard=nullcontext)
+                self.assertEqual(inspect.change_manual(view,0,restore=True,scope=epoch,allowed=lambda:True),
+                                 {"status":"restored"})
+                self.assertEqual(n._set.call_args_list,[call(70,0x4000),call(70,0x20)])
+
     def test_no_write_access_before_same_ordinary_eligible_original_observation(self):
         for bad in ("caller", "identity", "unknown_target", "already_below", "realtime", "hidden", "other_pid"):
             n = native()

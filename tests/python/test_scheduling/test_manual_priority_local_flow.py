@@ -495,6 +495,227 @@ class ManualAffinityLocalFlowTests(unittest.TestCase):
                 self.assertFalse(controller.active)
                 self.assertFalse(manual._NATIVE_ROUND.locked())
 
+    def test_group_native_owner_holds_slot_until_every_member_drains(self):
+        from contextlib import nullcontext
+        from core.scheduling import cpu_topology
+        from core.scheduling.scheduling_presets import topology_key
+        from desktop.scheduling.affinity_session_owner import AffinitySessionOwner
+        from desktop.scheduling import scheduling_application_identity as binding
+
+        nums = [0, 2, 63]
+        self.topology = cpu_topology._response(groups=[{"group_id": 0, "logical_processor_count": 3,
+                                                        "processor_numbers": nums}])
+        self.native.identity.side_effect = lambda _, row: (row[2], 1234)
+        self.native.open.side_effect = lambda flags, inherit, pid: pid + 1000
+        pinned = Mock(fingerprint="b" * 64)
+        pinned.verify.return_value = pinned.close.return_value = True
+        kw = dict(expected_topology=topology_key(self.topology)[0], expected_image=pinned.fingerprint,
+                  apply_guard=nullcontext, restore_guard=nullcontext, apply_decision=lambda: True, lifetime=60)
+        def prepare(owner, row):
+            return owner.prepare(row[2] + 100, row, ProcessIdentity(row[2], 1234),
+                                 self.original, self.subset, lambda: True, **kw)
+
+        with patch.object(binding, "ApplicationImage", return_value=pinned):
+            owner = AffinitySessionOwner.reserve()
+            self.assertIsNotNone(owner)
+            self.assertIsNone(AffinitySessionOwner.reserve())
+            first, second = (prepare(owner, row) for row in ROWS)
+            self.assertIsNotNone(first)
+            self.assertIsNotNone(second)
+            self.assertIsNone(prepare(owner, ROWS[0]))
+            self.assertIsNone(self.affinity._prepare_native_round(
+                601, ROWS[0], ProcessIdentity(501, 1234), self.original, self.subset, lambda: True))
+            self.assertTrue(owner.retire(first))
+            self.assertTrue(manual._NATIVE_ROUND.locked())
+            self.assertTrue(owner.close())
+            self.assertFalse(manual._NATIVE_ROUND.locked())
+            self.assertTrue(owner.close())
+            self.assertIsNone(prepare(owner, ROWS[1]))
+
+            owner = AffinitySessionOwner.reserve()
+            def interrupted(flags, inherit, pid):
+                self.assertFalse(owner.close())  # native borrow is not yet drained
+                self.assertTrue(manual._NATIVE_ROUND.locked())
+                return pid + 1000
+            self.native.open.side_effect = interrupted
+            self.assertIsNone(prepare(owner, ROWS[0]))
+            self.assertTrue(owner.close())
+            self.assertFalse(manual._NATIVE_ROUND.locked())
+
+            owner = AffinitySessionOwner.reserve()
+            self.native.open.side_effect = lambda flags, inherit, pid: pid + 1000
+            member = prepare(owner, ROWS[0])
+            self.assertIsNotNone(member)
+            self.native.close.return_value = 0
+            self.assertFalse(owner.retire(member))
+            self.assertFalse(owner.close())
+            self.assertTrue(manual._NATIVE_ROUND.locked())
+            self.assertTrue(manual._NATIVE_CLEANUP_UNCONFIRMED.is_set())
+
+    def test_group_policy_applies_two_exact_programs_and_freezes_before_individual_restore(self):
+        from contextlib import contextmanager, nullcontext
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from threading import Lock
+        from types import SimpleNamespace
+
+        from core.scheduling import cpu_topology
+        from core.scheduling.scheduling_presets import SchedulingPresetStore, topology_key
+        from desktop.scheduling import bound_affinity_group_policy as group, bound_affinity_policy as single
+        from desktop.scheduling import local_scheduling_presets as presets
+        from desktop.scheduling import scheduling_application_identity as binding
+
+        numbers = [0, 2, 63]
+        self.topology = cpu_topology._response(groups=[{"group_id": 0, "logical_processor_count": 3,
+                                                        "processor_numbers": numbers}])
+        topology = topology_key(self.topology)[0]
+        rows = [(80, 403, 501, "alpha.exe", "First"), (81, 404, 502, "beta.exe", "Second")]
+        paths = {501: r"C:\Apps\alpha.exe", 502: r"C:\Apps\beta.exe"}
+        images = {501: "b" * 64, 502: "c" * 64}
+        masks = {501: self.original, 502: self.original}
+        windows = rows[:]
+        markers = {501:1234, 502:1234}
+        exited = set()
+        records = [{"id":"a" * 32, "name":"前台", "app":"alpha.exe", "kind":"affinity", "topology":topology,
+                    "executable":images[501], "processors":[0, 63]},
+                   {"id":"d" * 32, "name":"后台", "app":"beta.exe", "kind":"affinity", "topology":topology,
+                    "executable":images[502], "processors":[2]}]
+        evidence = [{"status":"available", "app":r["app"], "priority":"normal", "allowed":numbers,
+                     "topology":topology, "executable":r["executable"], "native_path":paths[rows[i][2]]}
+                    for i,r in enumerate(records)]
+        switcher = Mock()
+        switcher.auxiliary_available.return_value = True
+        confirm = Mock(return_value=True)
+        owner = SimpleNamespace(_priority_inspector=self.inspect, _switcher=switcher,
+                    _tray=SimpleNamespace(scheduling_scope_observed=lambda:True),
+                    _priority_view_gate=lambda:(self.scope, self.allowed), _priority_visible=self.allowed,
+                    _local_rule_requires_stop=lambda:False,
+                    _session_writer_lease=SimpleNamespace(machine_wide=True, operation=lambda:nullcontext(True)),
+                    _owned_rule_guard=lambda **kw:nullcontext(True), _desktop_visibility_lock=Lock(),
+                    _native_rule_session_confirmation=confirm)
+        controller = group.BoundAffinityGroupPolicy(owner, clock=lambda:self.now, enumerate_windows=lambda **kw:windows[:])
+        self.addCleanup(controller.close)
+        self.native.identity.side_effect = lambda handle,row:(row[2], markers[row[2]])
+        self.native.open.side_effect = lambda flags, inherit, pid:pid + (1000 if flags == manual._WRITE_ACCESS else 100)
+        self.native.eligible.side_effect = lambda handle, caller, pid:paths[pid]
+        self.native.snapshot.side_effect = lambda h:(masks[h % 1000 if h > 1000 else h - 100], self.original, dict(self.topology))
+        def set_mask(handle, wanted):
+            masks[handle - 1000] = wanted
+            return 1
+        self.native._set_mask.side_effect = set_mask
+        self.native.wait.side_effect = lambda handle, timeout:0 if handle - 1000 in exited else 0x102
+        def pin(native, handle, path):
+            pinned = Mock(fingerprint=images[handle - 100])
+            pinned.verify.return_value = pinned.close.return_value = True
+            return pinned
+
+        with TemporaryDirectory() as directory:
+            store = SchedulingPresetStore(Path(directory) / "PowerPlanManager")
+            session = presets.SchedulingPresets(owner, store=lambda:store, ordinary=lambda:True)
+            revision = store.save(None, records, publish_guard=nullcontext)["revision"]
+            picks = [{"id":r["id"], "index":i} for i,r in enumerate(records)]
+            with (patch.object(group, "_ENABLE_GROUP_POLICY", True), patch.object(single, "_ENABLE_POLICY", True),
+                  patch.object(group, "SchedulingPresets", return_value=session),
+                  patch.object(self.inspect, "observe_scheduling_preset_target", side_effect=lambda view,index,**kw:evidence[index]),
+                  patch.object(self.inspect, "_group_target_identity", side_effect=lambda view,index,**kw:(rows[index][2],markers[rows[index][2]])),
+                  patch.object(group, "observe_selected_application", side_effect=lambda h,row,i:(images[row[2]],paths[row[2]])),
+                  patch.object(binding, "ApplicationImage", side_effect=pin)):
+                # The common source review can block after the native
+                # dialog; if it runs past 90 seconds no owner is reserved.
+                source_call = group._Source.__call__
+                @contextmanager
+                def slow_source(source):
+                    with source_call(source) as current:
+                        def slow_current():
+                            result = current()
+                            self.now += 91
+                            return result
+                        yield slow_current
+                with patch.object(group._Source, "__call__", slow_source):
+                    self.assertEqual(controller.enable(self.view, picks, revision)["status"], "changed_or_unavailable")
+                    self.assertFalse(controller.active)
+                    self.assertFalse(manual._NATIVE_ROUND.locked())
+                    switcher.start.assert_not_called()
+                    self.native._set_mask.assert_not_called()
+
+                self.assertEqual(controller.enable(self.view, picks, revision)["status"], "running")
+                self.assertIn(paths[501], confirm.call_args.args[1])
+                self.assertIn(paths[502], confirm.call_args.args[1])
+                self.native._set_mask.assert_not_called()
+                controller.tick()
+                self.assertEqual(masks, {501:self.subset, 502:self.original})
+                controller.tick()
+                self.assertEqual(masks, {501:self.subset, 502:4})
+                self.assertTrue(manual._NATIVE_ROUND.locked())
+                self.assertEqual([m["status"] for m in controller.status()["members"]], ["applied","applied"])
+                windows.pop(0)
+                exited.add(501)
+                controller.tick()
+                self.assertTrue(manual._NATIVE_ROUND.locked())
+                self.assertEqual(controller.status()["members"][1]["status"], "applied")
+                # Later exact executable instance (creation marker changes)
+                # is handled while the other member remains leased.
+                exited.clear()
+                markers[501] += 1
+                masks[501] = self.original
+                windows.insert(0, rows[0])
+                controller.tick()
+                self.assertEqual(masks[501], self.subset)
+                self.assertTrue(manual._NATIVE_ROUND.locked())
+                masks[501] = 1  # Other software changed first process.
+                controller.tick()
+                self.assertTrue(controller.status()["frozen"])
+                controller.tick()
+                self.assertEqual(masks, {501:1, 502:4})
+                result = controller.restore_member(records[1]["id"])
+                self.assertEqual(result["status"], "stopped")
+                self.assertEqual([m["status"] for m in result["members"]], ["changed_or_unavailable","restored"])
+                self.assertEqual(masks, {501:1, 502:self.original})
+                self.assertFalse(manual._NATIVE_ROUND.locked())
+                self.assertEqual(self.native._set_mask.call_args_list,
+                                 [call(1501,self.subset), call(1502,4), call(1501,self.subset), call(1502,self.original)])
+                self.native.ask_affinity.assert_called_once()
+
+                # A shared revision change after first apply stops second
+                # application, but still permits separately confirmed undo.
+                masks[501] = self.original
+                self.assertEqual(controller.enable(self.view, picks, revision)["status"], "running")
+                controller.tick()
+                store.save(store.read()[0], [{**records[0],"name":"新版本"},records[1]], publish_guard=nullcontext)
+                controller.tick()
+                self.assertEqual(controller.status()["status"], "source_changed")
+                self.assertEqual(masks[502], self.original)
+                self.assertEqual(controller.restore_member(records[0]["id"])["members"][0]["status"], "restored")
+                self.assertFalse(manual._NATIVE_ROUND.locked())
+                self.assertEqual(self.native._set_mask.call_count, 6)
+
+                # B is ambiguous before A's attempted apply, then in a fresh
+                # session becomes ambiguous during A's final held proof.
+                # Neither may produce a setter even though A remains unique.
+                revision = store.list()["revision"]
+                duplicate = (82, 405, 503, "beta.exe", "Third")
+                self.assertEqual(controller.enable(self.view, picks, revision)["status"], "running")
+                windows.append(duplicate)
+                controller.tick()
+                self.assertEqual(controller.status()["status"], "ambiguous")
+                self.assertEqual(self.native._set_mask.call_count, 6)
+                self.assertFalse(manual._NATIVE_ROUND.locked())
+
+                windows.pop()
+                self.assertEqual(controller.enable(self.view, picks, revision)["status"], "running")
+                snapshot = self.native.snapshot.side_effect
+                snapshot_start = self.native.snapshot.call_count
+                def duplicate_during_A_proof(handle):
+                    if self.native.snapshot.call_count == snapshot_start + 5:
+                        windows.append(duplicate)
+                    return snapshot(handle)
+                self.native.snapshot.side_effect = duplicate_during_A_proof
+                controller.tick()
+                self.assertIn(duplicate, windows)
+                self.assertEqual(controller.status()["status"], "ambiguous")
+                self.assertEqual(self.native._set_mask.call_count, 6)
+                self.assertFalse(manual._NATIVE_ROUND.locked())
+
     def test_invalid_or_stale_selection_and_identity_during_confirm_never_write(self):
         for value in ((), (0, 2, 63), (0, 1), (True,), (63, 63)):
             self.assertEqual(self.act(value), {"status": "unavailable"})

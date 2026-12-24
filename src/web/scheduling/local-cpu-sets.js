@@ -19,8 +19,10 @@ window.createLocalCpuSetsEditor = function (after, manualButton, update, load, r
   status.setAttribute("aria-live", "polite");
   section.append(heading, help, prepare, choices, apply, restore, status);
   after.after(section);
-  let data, inputs = [];
+  let data, inputs = [], preset, bound = false;
   function preview(reply) {
+    preset = undefined;
+    bound = false;
     const nums = (value, min) => Array.isArray(value) && value.length >= min && value.length <= 64 &&
       value.every((n, i) => Number.isInteger(n) && n >= 0 && n < 64 && (!i || n > value[i - 1]));
     const available = reply?.available, selected = reply?.selected;
@@ -41,17 +43,29 @@ window.createLocalCpuSetsEditor = function (after, manualButton, update, load, r
     choices.hidden = !data;
     return !!data;
   }
+  function loadPreset(reply, selected, proof, exact) {
+    if (!preview(reply) || !Array.isArray(selected) || selected.length === 0 ||
+        selected.some((n,i) => !data.available.includes(n) || (i && n <= selected[i-1]))) {
+      preview(null);
+      return false;
+    }
+    for (const item of inputs) item.box.checked = selected.includes(Number(item.box.value));
+    preset = proof;
+    bound = exact === true;
+    return true;
+  }
   function pendingChoice() {
     if (!data) return null;
     const selected = inputs.filter(item => item.box.checked).map(item => Number(item.box.value));
     if (!selected.length || selected.length === data.selected.length && selected.every((n, i) => n === data.selected[i])) {
       return null;
     }
-    return {signature:data.snapshot, original:[...data.selected], selected};
+    return {signature:data.snapshot, original:[...data.selected], selected, ...(preset ? {preset} : {})};
   }
   function availability(available, blocked, adjustment) {
     section.hidden = !available;
-    prepare.disabled = choices.disabled = !available || blocked || !!adjustment;
+    prepare.disabled = !available || blocked || !!adjustment;
+    choices.disabled = prepare.disabled || bound;
     apply.disabled = !available || blocked || adjustment?.kind === "priority" ||
       adjustment?.kind === "affinity" || adjustment?.applied === true || !pendingChoice();
     restore.disabled = !available || blocked || adjustment?.kind !== "cpu_sets" || !adjustment?.applied;
@@ -71,5 +85,5 @@ window.createLocalCpuSetsEditor = function (after, manualButton, update, load, r
     ["expired", "扫描已过期，不会自动恢复，请重新读取进程状态。"],
     ["unavailable", "当前无法确认进程和 CPU Set 适合调整，未执行请求。"],
   ]);
-  return {prepare, apply, restore, status, feedback, preview, pendingChoice, availability};
+  return {prepare, apply, restore, status, feedback, preview, loadPreset, pendingChoice, availability};
 };

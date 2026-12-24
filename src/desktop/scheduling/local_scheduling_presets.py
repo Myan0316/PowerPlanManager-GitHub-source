@@ -40,6 +40,36 @@ class BoundPresetSource:
             yield current
 
 
+@dataclass(frozen=True)
+class ReviewedPresetSource:
+    """Exact saved revision for a manually loaded CPU Sets/priority preset."""
+    directory: Path
+    key: str
+    revision: str
+    kind: str
+    executable: str | None
+    topology: str | None = None
+
+    @contextmanager
+    def __call__(self):
+        store = SchedulingPresetStore(self.directory)
+        with store._lock():
+            def current():
+                try:
+                    _, rows = store.reviewed(self.revision)
+                except PresetUnavailable:
+                    return False
+                if not any(row["id"] == self.key and row["kind"] == self.kind
+                           and row.get("executable") == self.executable for row in rows):
+                    return False
+                if self.topology is not None:
+                    from core.scheduling.cpu_topology import get_cpu_topology
+                    from core.scheduling.scheduling_presets import topology_key
+                    return topology_key(get_cpu_topology())[0] == self.topology
+                return True
+            yield current
+
+
 class SchedulingPresets:
     def __init__(self, api, store=SchedulingPresetStore, ordinary=_ordinary_desktop):
         self.api, self.store, self.ordinary = api, store, ordinary
@@ -48,11 +78,12 @@ class SchedulingPresets:
         epoch, visible = self.api._priority_view_gate()
         return epoch, lambda: visible() and self.ordinary()
 
-    def _observe(self, view, index, epoch, allowed, *, with_application=False):
+    def _observe(self, view, index, epoch, allowed, *, with_application=False, with_cpu_sets=False):
         if not allowed():
             raise PresetUnavailable("unavailable")
+        options = {"with_cpu_sets": True} if with_cpu_sets else {}
         evidence = self.api._priority_inspector.observe_scheduling_preset_target(
-            view, index, scope=epoch, allowed=allowed, with_application=with_application)
+            view, index, scope=epoch, allowed=allowed, with_application=with_application, **options)
         if evidence.get("status") != "available" or not allowed():
             raise PresetUnavailable("unavailable")
         if app_settings.validate_process_name(evidence["app"]) != evidence["app"]:
@@ -73,6 +104,9 @@ class SchedulingPresets:
         numbers = setting(kind, processors)
         if kind == "affinity" and not set(numbers) < set(evidence["allowed"]):
             raise PresetUnavailable("incompatible")
+        if kind == "cpu_sets" and (not set(numbers) <= set(evidence["cpu_set_available"])
+                                   or numbers == evidence["cpu_set_selected"]):
+            raise PresetUnavailable("incompatible")
         if kind == "priority" and evidence["priority"] != "normal":
             raise PresetUnavailable("incompatible")
 
@@ -88,11 +122,16 @@ class SchedulingPresets:
         # Equality fence only; the renderer's token never authorizes anything.
         return sha256(json.dumps(evidence, sort_keys=True).encode("utf-8")).hexdigest()
 
-    def target(self, view, index):
+    def target(self, view, index, kind=None):
+        if kind not in (None, "cpu_sets"):
+            raise PresetUnavailable("unavailable")
         epoch, allowed = self._gate()
-        evidence = self._observe(view, index, epoch, allowed)
-        return {**{k: evidence[k] for k in ("status", "app", "allowed", "priority")},
-                "snapshot": self._snapshot(evidence)}
+        evidence = self._observe(view, index, epoch, allowed, with_cpu_sets=kind == "cpu_sets")
+        result = {**{k: evidence[k] for k in ("status", "app", "allowed", "priority")},
+                  "snapshot": self._snapshot(evidence)}
+        if kind == "cpu_sets":
+            result.update(allowed=evidence["cpu_set_available"], selected=evidence["cpu_set_selected"])
+        return result
 
     def list(self):
         _, allowed = self._gate()
@@ -110,7 +149,8 @@ class SchedulingPresets:
         store = self.store()
         before, items = store.reviewed(revision)
         record = self._selected(items, key)
-        evidence = self._observe(view, index, epoch, allowed, with_application="executable" in record)
+        evidence = self._observe(view, index, epoch, allowed, with_application="executable" in record,
+                                 with_cpu_sets=record["kind"] == "cpu_sets")
         if (record["app"] != evidence["app"] or record["topology"] != evidence["topology"]
                 or record.get("executable") != evidence.get("executable")):
             raise PresetUnavailable("target_changed")
@@ -122,8 +162,12 @@ class SchedulingPresets:
     def review(self, view, index, key, revision):
         """Review never dispatches writes; manual selection remains separate."""
         record, evidence, _ = self._reviewed(view, index, key, revision)
-        return {"status": "reviewed", "preset": public(record), "allowed": evidence["allowed"],
-                "selection": "manual_only"}
+        result = {"status": "reviewed", "preset": public(record), "allowed": evidence["allowed"],
+                  "selection": "manual_only"}
+        if record["kind"] == "cpu_sets":
+            result.update(allowed=evidence["cpu_set_available"], selected=evidence["cpu_set_selected"],
+                          snapshot=evidence["cpu_set_snapshot"])
+        return result
 
     def affinity_source(self, view, index, original, selected, proof):
         """Recheck the saved source, held target and topology before native admission."""
@@ -140,8 +184,30 @@ class SchedulingPresets:
         source = BoundPresetSource(directory, record["id"], proof["revision"]) if "executable" in record else None
         return evidence["topology"], record.get("executable"), source
 
+    def cpu_sets_source(self, view, index, signature, selected, proof):
+        if type(proof) is not dict or set(proof) != {"id", "revision"}:
+            raise PresetUnavailable("unavailable")
+        record, evidence, directory = self._reviewed(view, index, proof["id"], proof["revision"])
+        if record["kind"] != "cpu_sets" or signature != evidence["cpu_set_snapshot"]:
+            raise PresetUnavailable("target_changed")
+        self._compatible(evidence, "cpu_sets", selected)
+        if "executable" in record and selected != record["processors"]:
+            raise PresetUnavailable("target_changed")
+        return (evidence["topology"], record.get("executable"),
+                ReviewedPresetSource(directory, record["id"], proof["revision"], record["kind"], record.get("executable")))
+
+    def priority_source(self, view, index, proof):
+        if type(proof) is not dict or set(proof) != {"id", "revision"}:
+            raise PresetUnavailable("unavailable")
+        record, evidence, directory = self._reviewed(view, index, proof["id"], proof["revision"])
+        if record["kind"] != "priority" or evidence["priority"] != "normal":
+            raise PresetUnavailable("target_changed")
+        return (record.get("executable"),
+                ReviewedPresetSource(directory, record["id"], proof["revision"], record["kind"],
+                                     record.get("executable"), evidence["topology"]))
+
     def bind(self, view, index, key, revision, enabled):
-        """Pair one exact saved affinity preset with one manually chosen executable."""
+        """Pair one saved CPU scheduling preset with one manually chosen executable."""
         epoch, allowed = self._gate()
         if type(enabled) is not bool or not allowed():
             raise PresetUnavailable("unavailable")
@@ -149,17 +215,20 @@ class SchedulingPresets:
             store = self.store()
             before, items = store.reviewed(revision)
             record = self._selected(items, key)
-            if record["kind"] != "affinity" or ("executable" in record) is enabled:
+            if record["kind"] not in ("affinity", "cpu_sets", "priority") or ("executable" in record) is enabled:
                 raise PresetUnavailable("changed")
             if enabled:
-                evidence = self._observe(view, index, epoch, allowed, with_application=True)
+                evidence = self._observe(view, index, epoch, allowed, with_application=True,
+                                         with_cpu_sets=record["kind"] == "cpu_sets")
                 if (record["app"] != evidence["app"] or record["topology"] != evidence["topology"]
                         or "executable" not in evidence or "native_path" not in evidence):
                     raise PresetUnavailable("target_changed")
                 self._compatible(evidence, record["kind"], record["processors"])
                 cpus = "、".join(map(str, record["processors"]))
                 title = "绑定此程序的 CPU 调度规则"
-                text = (f'将预设“{record["name"]}”（组 0：{cpus}）绑定到这个本机程序？\n\n'
+                metric = "默认 CPU Set" if record["kind"] == "cpu_sets" else "硬亲和性"
+                description = "优先级：正常→低于正常" if record["kind"] == "priority" else f"{metric}，组 0：{cpus}"
+                text = (f'将预设“{record["name"]}”（{description}）绑定到这个本机程序？\n\n'
                         f'{evidence["native_path"]}\n\n'
                         "只保存绑定，不修改进程。之后需要选中这个程序，手动载入并再次在本机确认。"
                         "程序更新后，旧绑定可能不再可用。")
@@ -170,7 +239,8 @@ class SchedulingPresets:
                 raise PresetUnavailable("unavailable")
             if not self.api._native_rule_session_confirmation(title, text):
                 return {"status": "cancelled"}
-            if enabled and self._observe(view, index, epoch, allowed, with_application=True) != evidence:
+            if enabled and self._observe(view, index, epoch, allowed, with_application=True,
+                                          with_cpu_sets=record["kind"] == "cpu_sets") != evidence:
                 raise PresetUnavailable("target_changed")
             updated = {**record, "executable": evidence["executable"]} if enabled else {
                 k: v for k, v in record.items() if k != "executable"}
@@ -186,10 +256,10 @@ class SchedulingPresets:
         with self.api._exclusive():
             store = self.store()
             before, items = store.reviewed(revision)
-            evidence = self._observe(view, index, epoch, allowed)
+            kind, processors = request["kind"], request["processors"]
+            evidence = self._observe(view, index, epoch, allowed, with_cpu_sets=kind == "cpu_sets")
             if type(request["snapshot"]) is not str or request["snapshot"] != self._snapshot(evidence):
                 raise PresetUnavailable("target_changed")
-            kind, processors = request["kind"], request["processors"]
             self._compatible(evidence, kind, processors)
             identifier = request["id"]
             if identifier is not None:

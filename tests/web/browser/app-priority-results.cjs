@@ -426,6 +426,159 @@ function fixture(affinityEnabled) {
       ["enable","view5",0,"a".repeat(32),"2".repeat(64)], ["stop",true],
     ]);
     assert.equal(await enabled.evaluate(() => priorityResultsAudit.calls.length), 9);
+
+    // Fixed multi-program session: stage distinct windows in one view and
+    // source revision, then one explicit native group request.
+    await enabled.evaluate(() => {
+      const api = window.pywebview.api, audit = priorityResultsAudit;
+      const entries = [
+        {id:"a".repeat(32), app:"same.exe", name:"前台", kind:"affinity", processors:[63], application_bound:true},
+        {id:"b".repeat(32), app:"other.exe", name:"后台", kind:"affinity", processors:[0], application_bound:true}
+      ];
+      audit.groupCalls = [];
+      audit.groupState = {status:"disabled", available:false, active:false, frozen:false, members:[]};
+      api.list_cpu_scheduling_presets_locally = async () => ({status:"ready", revision:"3".repeat(64), items:entries});
+      api.review_cpu_scheduling_preset_locally = async (view,index,id,revision) =>
+        ({status:"reviewed", preset:entries[index], allowed:[0,63], selection:"manual_only"});
+      api.cpu_scheduling_group_status_locally = async () => audit.groupState;
+      api.enable_cpu_scheduling_group_locally = async (...args) => {
+        audit.groupCalls.push(["group", ...args]);
+        return audit.groupState = {status:"running", available:true, active:true, frozen:false,
+          members:entries.map(({id,name,app}) => ({id,name,app,status:"applied",restore:true}))};
+      };
+      api.restore_cpu_scheduling_group_member_locally = async id => {
+        audit.groupCalls.push(["restore", id]);
+        const member = audit.groupState.members.find(m => m.id === id);
+        Object.assign(member, {status:"restored",restore:false});
+        return Object.assign(audit.groupState,{status:"stopping",frozen:true});
+      };
+      api.stop_cpu_scheduling_group_keep_locally = async () => {
+        audit.groupCalls.push(["keep"]);
+        return {status:"stopped_keep",available:true,active:false,frozen:true,
+          members:audit.groupState.members.map(m => ({...m,status:m.restore?"kept":m.status,restore:false}))};
+      };
+    });
+    await presets.getByRole("button", {name:"查看已存预设"}).click();
+    await presets.getByText(/当前版本尚未开放多程序自动调度/).waitFor();
+    const addFront = presets.getByRole("button", {name:"加入本次多程序调度 前台"});
+    assert.equal(await addFront.isDisabled(), true);
+    await enabled.evaluate(() => { priorityResultsAudit.groupState.available = true; });
+    await presets.getByRole("button", {name:"查看多程序调度状态"}).click();
+    await addFront.click();
+    await presets.getByRole("list", {name:"本次拟启用的程序"}).getByText(/前台/).waitFor();
+    await local.locator("#priority-app").selectOption("1");
+    await presets.getByRole("button", {name:"加入本次多程序调度 后台"}).click();
+    await presets.getByRole("list", {name:"本次拟启用的程序"}).getByText(/后台/).waitFor();
+    assert.deepEqual(await enabled.evaluate(() => priorityResultsAudit.groupCalls), []);
+    await presets.getByRole("button", {name:"确认并启用本组自动调度"}).click();
+    const restoredOne = presets.getByRole("button", {name:"恢复此程序并停止后续应用 前台"});
+    await restoredOne.click();
+    await presets.getByText(/已停止本组后续应用/).waitFor();
+    await presets.getByRole("button", {name:"停止整组并保留当前掩码"}).click();
+    await presets.getByText(/已停止，保留进程当前掩码/).waitFor();
+    assert.deepEqual(await enabled.evaluate(() => priorityResultsAudit.groupCalls), [
+      ["group","view5",[{id:"a".repeat(32),index:0},{id:"b".repeat(32),index:1}],"3".repeat(64)],
+      ["restore","a".repeat(32)], ["keep"]
+    ]);
+    assert.equal(await enabled.evaluate(() => priorityResultsAudit.calls.length), 9);
+
+    // CPU Set presets save only group-zero logical coordinates, then use a
+    // newly reviewed native mapping witness when the user explicitly applies.
+    await enabled.evaluate(() => {
+      const api = window.pywebview.api;
+      let record, revision = "empty";
+      api.list_cpu_scheduling_presets_locally = async () => ({status:"ready",revision,items:record?[record]:[]});
+      api.cpu_scheduling_preset_target_locally = async (_view,_index,kind) => ({
+        status:"available",app:"same.exe",allowed:[0,63],priority:"normal",snapshot:(kind==="cpu_sets"?"d":"c").repeat(64),
+        ...(kind==="cpu_sets"?{selected:[]}:{}),
+      });
+      api.save_cpu_scheduling_preset_locally = async (_view,_index,seen,value) => {
+        priorityResultsAudit.savedSets = [seen,value];
+        record = {id:"c".repeat(32),app:"same.exe",name:value.name,kind:value.kind,processors:value.processors};
+        return {status:"saved",revision:revision="4".repeat(64)};
+      };
+      api.bind_cpu_scheduling_preset_application_locally = async () => {
+        record.application_bound = true;
+        return {status:"saved",revision:revision="5".repeat(64)};
+      };
+      api.review_cpu_scheduling_preset_locally = async () => ({status:"reviewed",preset:record,selection:"manual_only",
+        snapshot:"e".repeat(64),allowed:[0,63],selected:[]});
+    });
+    await local.getByRole("button",{name:"重新扫描窗口"}).click();
+    await local.locator("#priority-app").selectOption("0");
+    await presets.getByRole("button",{name:"查看已存预设"}).click();
+    await presets.getByRole("button",{name:"为所选应用新建预设"}).click();
+    await presets.getByLabel("预设名称").fill("软调度");
+    await presets.getByLabel("预设类型").selectOption("cpu_sets");
+    await presets.getByText(/仅保存组 0 逻辑处理器选择/).waitFor();
+    await presets.getByRole("checkbox",{name:"63",exact:true}).check();
+    await presets.getByRole("button",{name:"保存 CPU 调度预设"}).click();
+    assert.deepEqual(await enabled.evaluate(() => priorityResultsAudit.savedSets), ["empty",
+      {id:null,name:"软调度",kind:"cpu_sets",processors:[63],snapshot:"d".repeat(64)}]);
+    await presets.getByRole("button",{name:"绑定所选程序 软调度"}).click();
+    await presets.getByText(/软调度 · same.exe · 默认 CPU Set 63 · 已绑定本机程序/).waitFor();
+    await presets.getByRole("button",{name:"核对并载入选择 软调度"}).click();
+    await local.getByText(/已载入预设默认 CPU Set/).waitFor();
+    const softChoice = local.getByRole("group",{name:"组 0 · 可选逻辑处理器"}).getByRole("checkbox",{name:"逻辑处理器 63"});
+    assert.equal(await softChoice.isChecked(),true);
+    assert.equal(await softChoice.isDisabled(),true);
+    assert.equal(await enabled.evaluate(() => priorityResultsAudit.calls.length),9);
+    await applySets.click();
+    await finish(9,{status:"applied"});
+    await local.getByText(/已读回确认所选默认 CPU Set/).waitFor();
+    await restoreSets.click();
+    await finish(10,{status:"restored"});
+    await local.getByText("已读回确认恢复原默认 CPU Set。").waitFor();
+    assert.deepEqual((await enabled.evaluate(() => priorityResultsAudit.calls)).slice(-2), [
+      ["apply-sets","view6",0,"e".repeat(64),[63],{id:"c".repeat(32),revision:"5".repeat(64)}],
+      ["restore-sets","view6",0]
+    ]);
+
+    // Fixed priority preset uses its own exact source proof on the old
+    // explicit BelowNormal button, never a new priority value or setter.
+    await enabled.evaluate(() => {
+      const api = window.pywebview.api, audit = priorityResultsAudit;
+      const scan = api.list_priority_apps;
+      api.list_priority_apps = async (...args) => ({...await scan(...args), manual_priority:"local_confirmation"});
+      api.lower_app_priority_locally = (...args) => new Promise(resolve => {audit.calls.push(["lower",...args]);audit.pending.push(resolve);});
+      api.restore_app_priority_locally = (...args) => new Promise(resolve => {audit.calls.push(["restore-priority",...args]);audit.pending.push(resolve);});
+      let record, revision = "empty";
+      api.list_cpu_scheduling_presets_locally = async () => ({status:"ready",revision,items:record?[record]:[]});
+      api.cpu_scheduling_preset_target_locally = async () => ({status:"available",app:"same.exe",allowed:[0,63],priority:"normal",snapshot:"6".repeat(64)});
+      api.save_cpu_scheduling_preset_locally = async (_v,_i,seen,value) => {
+        audit.savedPriority = [seen,value];
+        record = {id:"f".repeat(32),app:"same.exe",name:value.name,kind:value.kind,processors:value.processors};
+        return {status:"saved",revision:revision="7".repeat(64)};
+      };
+      api.bind_cpu_scheduling_preset_application_locally = async () => {
+        record.application_bound = true;
+        return {status:"saved",revision:revision="8".repeat(64)};
+      };
+      api.review_cpu_scheduling_preset_locally = async () => ({status:"reviewed",preset:record,selection:"manual_only",allowed:[0,63]});
+    });
+    await local.getByRole("button",{name:"重新扫描窗口"}).click();
+    await local.locator("#priority-app").selectOption("0");
+    await presets.getByRole("button",{name:"查看已存预设"}).click();
+    await presets.getByRole("button",{name:"为所选应用新建预设"}).click();
+    await presets.getByLabel("预设名称").fill("后台优先级");
+    await presets.getByLabel("预设类型").selectOption("priority");
+    await presets.getByRole("button",{name:"保存 CPU 调度预设"}).click();
+    assert.deepEqual(await enabled.evaluate(() => priorityResultsAudit.savedPriority), ["empty",
+      {id:null,name:"后台优先级",kind:"priority",processors:[],snapshot:"6".repeat(64)}]);
+    await presets.getByRole("button",{name:"绑定所选程序 后台优先级"}).click();
+    await presets.getByText(/后台优先级 · same.exe · 低于正常优先级 · 已绑定本机程序/).waitFor();
+    await presets.getByRole("button",{name:"核对并载入选择 后台优先级"}).click();
+    await local.getByText(/已载入优先级预设，尚未调整进程/).waitFor();
+    assert.equal(await enabled.evaluate(() => priorityResultsAudit.calls.length),11);
+    await local.getByRole("button",{name:"调为低于正常",exact:true}).click();
+    await finish(11,{status:"applied"});
+    await local.getByText(/已核对为低于正常/).waitFor();
+    await local.getByRole("button",{name:"恢复为正常",exact:true}).click();
+    await finish(12,{status:"restored"});
+    await local.getByText("已核对为正常。",{exact:true}).waitFor();
+    assert.deepEqual((await enabled.evaluate(() => priorityResultsAudit.calls)).slice(-2), [
+      ["lower","view7",0,{id:"f".repeat(32),revision:"8".repeat(64)}], ["restore-priority","view7",0]
+    ]);
     assert.deepEqual(errors, []);
     await enabled.close();
     console.log("Independent process reads and separately gated hard-affinity UI passed");

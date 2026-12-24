@@ -54,7 +54,7 @@ def _numbers(items):
 
 
 def setting(kind, processors):
-    if kind == "affinity":
+    if kind in ("affinity", "cpu_sets"):
         return _numbers(processors)
     if kind == "priority" and type(processors) is list and not processors:
         return []
@@ -90,7 +90,7 @@ def _record(record):
             or app_settings.validate_process_name(record["app"]) != record["app"]):
         raise PresetUnavailable("invalid_store")
     setting(record["kind"], record["processors"])
-    if "executable" in record and (record["kind"] != "affinity" or type(record["executable"]) is not str
+    if "executable" in record and (record["kind"] not in ("affinity", "cpu_sets", "priority") or type(record["executable"]) is not str
                                    or not _KEY.fullmatch(record["executable"])):
         raise PresetUnavailable("invalid_store")
     return record

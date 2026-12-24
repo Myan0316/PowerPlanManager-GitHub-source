@@ -80,6 +80,7 @@
   affinity.append(affinityTitle, affinityHelp, affinityChoices, restrict, restoreAffinity, affinityStatus);
   manual.after(affinity);
   let affinityCapability = "read_only", originalNumbers, affinityInputs = [], affinityPresetProof, affinityPresetBound = false;
+  let priorityPreset;
   let setsCapability = "read_only";
   const setsEditor = window.createLocalCpuSetsEditor?.(affinity, manualButton, updateManual,
                                                      loadCpuSets, runManual);
@@ -254,7 +255,9 @@
     const binding = adjustment ??= {view, index, kind, applied:false, ended:false,
       original:hard ? [...originalNumbers] : undefined,
       selected:hard ? selectedAffinityNumbers() : undefined,
-      preset:hard ? affinityPresetProof : undefined, ...chosen};
+      preset:hard ? affinityPresetProof :
+        kind === "priority" && priorityPreset?.view === view && priorityPreset?.index === index ? priorityPreset.proof : undefined,
+      ...chosen};
     if (binding.view !== view || binding.index !== index || binding.kind !== kind) return;
     const feedback = soft ? setsEditor.status : hard ? affinityStatus : manualStatus;
     const value = soft ? setsResult : hard ? affinityResult : priorityResult;
@@ -269,8 +272,9 @@
         ? (restoring ? "restore_app_cpu_sets_locally" : "set_app_cpu_sets_locally")
         : hard ? (restoring ? "restore_app_hard_affinity_locally" : "restrict_app_hard_affinity_locally")
         : (restoring ? "restore_app_priority_locally" : "lower_app_priority_locally");
-      const options = restoring ? [] : soft ? [binding.signature, binding.selected]
-        : hard ? [binding.original, binding.selected, ...(binding.preset ? [binding.preset] : [])] : [];
+      const options = restoring ? [] : soft ? [binding.signature, binding.selected, ...(binding.preset ? [binding.preset] : [])]
+        : hard ? [binding.original, binding.selected, ...(binding.preset ? [binding.preset] : [])]
+          : (binding.preset ? [binding.preset] : []);
       const reply = await bridge()[method](view, index, ...options);
       if (manualHazards.has(reply?.status) || !messages.has(reply?.status)) { fenceManual(); return; }
       if (!current()) return;
@@ -530,7 +534,22 @@
     dialog: panel, anchor: panel.querySelector("form[method=dialog]"), api: bridge, visible: local,
     selection: () => !blocked && !manualPending && !readPending && currentView && list.value !== "" &&
       !list.selectedOptions[0]?.disabled ? {view: currentView, index: Number(list.value), generation} : null,
-    focusPriority: () => { if (lower.hidden || lower.disabled) return false; lower.focus(); return true; },
+    focusPriority: (proof) => {
+      if (lower.hidden || lower.disabled || !currentView || list.value === "") return false;
+      priorityPreset = {view:currentView,index:Number(list.value),proof};
+      manualStatus.textContent = "已载入优先级预设，尚未调整进程；需点击操作并本机确认。";
+      lower.focus();
+      return true;
+    },
+    loadCpuSetsChoice: (reply, subset, proof, bound) => {
+      if (!setsAvailable() || blocked || manualBlocked || manualPending || readPending || adjustment ||
+          !local() || !currentView || list.value === "" || list.selectedOptions[0]?.disabled ||
+          !setsEditor.loadPreset(reply, subset, proof, bound)) return false;
+      setsEditor.status.textContent = "已载入预设默认 CPU Set，尚未调整进程；需点击应用并本机确认。";
+      updateManual();
+      setsEditor.apply.focus();
+      return true;
+    },
     loadAffinityChoice: (allowed, subset, proof, bound) => {
       if (!affinityAvailable() || blocked || manualBlocked || manualPending || readPending || adjustment ||
           !local() || !currentView || list.value === "" || list.selectedOptions[0]?.disabled ||
@@ -547,8 +566,8 @@
       return true;
     },
   });
-  list.addEventListener("change", () => schedulingPresets?.invalidate());
-  reload.addEventListener("click", () => { schedulingPresets?.invalidate(); refresh(); });
+  list.addEventListener("change", () => { priorityPreset = undefined; schedulingPresets?.invalidate(); });
+  reload.addEventListener("click", () => { schedulingPresets?.invalidate(true); refresh(); });
   function open(fromMenu) {
     if (!locallyVisible() || panel.open) return;
     if (fromMenu ? !menu.open : document.querySelector("dialog[open]")) return;

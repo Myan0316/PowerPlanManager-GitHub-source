@@ -39,12 +39,13 @@ class _ManualRound:
 
     def __init__(self, port, allowed, *, clock=monotonic, timer=Timer,
                  original=Priority.NORMAL, applied=Priority.BELOW_NORMAL, apply_guard=None,
-                 apply_decision=None, restore_guard=None, lifetime=_ROUND_SECONDS, final_identity=False):
+                 apply_decision=None, restore_guard=None, lifetime=_ROUND_SECONDS, final_identity=False,
+                 final_observe=False):
         self._port, self._allowed, self._clock = port, allowed, clock
         self._original, self._applied = original, applied
         self._apply_guard, self._restore_guard = apply_guard or nullcontext, restore_guard or nullcontext
         self._apply_decision, self._lifetime = apply_decision, lifetime
-        self._final_identity = final_identity
+        self._final_identity, self._final_observe = final_identity, final_observe
         self._lock = Lock()
         self._phase = "apply"
         self._busy = False
@@ -122,6 +123,11 @@ class _ManualRound:
                     if self._port.observe() != expected:
                         return self._ending("changed_or_unavailable")
                     if source_current is not None and source_current() is not True:
+                        return self._ending("changed_or_unavailable")
+                    # Some preset metrics resolve dynamic native identifiers.
+                    # A slow locked source check must not leave their earlier
+                    # snapshot stale at the dispatch boundary.
+                    if self._final_observe and self._port.observe() != expected:
                         return self._ending("changed_or_unavailable")
                     if self._final_identity and self._port.still_same() is not True:
                         return self._ending("changed_or_unavailable")
@@ -302,7 +308,7 @@ class _HeldWriter:
         return self._released
 
 
-def _open_one(native, held_read, row, identity, allowed):
+def _open_one(native, held_read, row, identity, allowed, *, expected_image=None, preset=False):
     """Internal admission after explicit local selection; all parameters trusted."""
     if (type(identity) is not ProcessIdentity or not _owned(held_read)
             or type(row) is not tuple or len(row) != 5 or row[2] != identity.pid
@@ -315,25 +321,40 @@ def _open_one(native, held_read, row, identity, allowed):
             or native.priority(held_read) != _PRIORITY[Priority.NORMAL]
             or allowed() is not True):
         return None
-    writer = native.open(_WRITE_ACCESS, False, identity.pid)
-    if not _owned(writer) or writer == held_read:
-        return None
-    port = _HeldWriter(native, writer, row, expected, caller, path)
+    application = None
     try:
-        if (native.identity(held_read, row) == expected and port.observe() is Priority.NORMAL
-                and allowed() is True):
-            return port
-    except BaseException:
+        if expected_image is not None:
+            from desktop.scheduling.scheduling_application_identity import ApplicationImage
+            application = ApplicationImage(native, held_read, path)
+            if application.fingerprint != expected_image or allowed() is not True:
+                return None
+        writer = native.open(_WRITE_ACCESS, False, identity.pid)
+        if not _owned(writer) or writer == held_read:
+            return None
+        if preset or application is not None:
+            from desktop.scheduling.scheduling_application_identity import PinnedWriter
+            port = PinnedWriter(native, writer, row, expected, caller, path, application=application)
+            application = None
+        else:
+            port = _HeldWriter(native, writer, row, expected, caller, path)
+        try:
+            if (native.identity(held_read, row) == expected and port.observe() is Priority.NORMAL
+                    and allowed() is True):
+                return port
+        except BaseException:
+            if not port.close():
+                raise OSError("manual priority handle release unconfirmed")
+            raise
         if not port.close():
             raise OSError("manual priority handle release unconfirmed")
-        raise
-    if not port.close():
-        raise OSError("manual priority handle release unconfirmed")
-    return None
+        return None
+    finally:
+        if application is not None and not application.close():
+            raise OSError("manual priority image release unconfirmed")
 
 
-def _prepare_native_round(held_read, row, identity, allowed):
-    """Future trusted desktop owner only; deliberately has no product callers."""
+def _prepare_native_round(held_read, row, identity, allowed, *, expected_image=None, apply_guard=None):
+    """Trusted local desktop selection; no untrusted raw handles or priority values."""
     if (not _ENABLE_MANUAL_PRIORITY or _NATIVE_CLEANUP_UNCONFIRMED.is_set()
             or not _NATIVE_ROUND.acquire(blocking=False)):
         return None
@@ -341,13 +362,15 @@ def _prepare_native_round(held_read, row, identity, allowed):
     try:
         if _NATIVE_CLEANUP_UNCONFIRMED.is_set():
             return None
-        port = _open_one(_Native(), held_read, row, identity, allowed)
+        port = _open_one(_Native(), held_read, row, identity, allowed, expected_image=expected_image,
+                         preset=apply_guard is not None)
         if port is None:
             return None
         # The one native slot is held until the exact handle is disposed.
         # Timer callbacks may release this primitive Lock from another thread.
         port._release_slot = _NATIVE_ROUND.release
-        return _ManualRound(port, allowed)
+        return _ManualRound(port, allowed, apply_guard=apply_guard, final_identity=apply_guard is not None,
+                            final_observe=apply_guard is not None)
     except BaseException:
         if port is not None and not port.close():
             raise OSError("manual priority handle release unconfirmed")

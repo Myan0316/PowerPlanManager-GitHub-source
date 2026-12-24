@@ -94,3 +94,40 @@ def observe_selected_application(handle, row, identity):
         return (selected.fingerprint, path) if ok and closed else None
     except (image._Rejected, AttributeError, OSError, TypeError, ValueError, C.ArgumentError):
         return None
+
+# Imported only after the native manual writer module defines its base.
+from desktop.scheduling import local_manual_priority as _manual
+
+
+class PinnedWriter(_manual._HeldWriter):
+    """Existing writer with an optional exact application image lease."""
+
+    def __init__(self, *args, application=None):
+        super().__init__(*args)
+        self._bound_image = application
+        self._image_closed = True
+
+    def _image_live(self):
+        return self._bound_image is None or self._bound_image.verify(self._handle)
+
+    def still_same(self):
+        h = self._handle
+        return (h is not None and self.native.identity(h, self._row) == self._identity
+                and self.native.caller() == self._caller)
+
+    def observe(self):
+        return super().observe() if self._handle is not None and self._image_live() else None
+
+    def close(self):
+        application, self._bound_image = self._bound_image, None
+        if application is not None:
+            self._image_closed = False
+            try:
+                self._image_closed = application.close() is True
+            finally:
+                if not self._image_closed:
+                    _manual._NATIVE_CLEANUP_UNCONFIRMED.set()
+                process_closed = super().close()
+        else:
+            process_closed = super().close()
+        return process_closed and self._image_closed

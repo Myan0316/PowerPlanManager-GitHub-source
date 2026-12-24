@@ -232,12 +232,20 @@ class PriorityInspector:
                 self._drop_manual()
             return {"status": "restart_required" if self._manual_uncertain else "closed"}
 
-    def change_manual(self, view, index, *, restore, scope=None, allowed=lambda: True):
+    def change_manual(self, view, index, *, restore, expected_image=None, apply_guard=None,
+                      scope=None, allowed=lambda: True):
         """One local selected-window action. The renderer supplies no PID or value."""
         from desktop.scheduling import local_manual_priority as manual
 
-        return self._change_manual(view, index, restore, scope, allowed, "priority", None,
-                                   manual._prepare_native_round)
+        request = None if restore or apply_guard is None else (expected_image, apply_guard)
+
+        def prepare(handle, row, identity, gate):
+            if request is None:
+                return manual._prepare_native_round(handle, row, identity, gate)
+            return manual._prepare_native_round(handle, row, identity, gate,
+                                                expected_image=expected_image, apply_guard=apply_guard)
+
+        return self._change_manual(view, index, restore, scope, allowed, "priority", request, prepare)
 
     def change_affinity(self, view, index, *, restore, original=None, selected=None, expected_topology=None,
                         expected_image=None, apply_guard=None, scope=None, allowed=lambda: True):
@@ -284,16 +292,25 @@ class PriorityInspector:
         return self._observe(view, index, read, scope=scope, allowed=allowed)
 
     def change_cpu_sets(self, view, index, *, restore, signature=None, selected=None,
+                        expected_topology=None, expected_image=None, apply_guard=None,
                         scope=None, allowed=lambda: True):
         from desktop.scheduling import local_manual_cpu_sets as sets
 
         try:
-            request = None if restore else sets._request(signature, selected)
+            parsed = None if restore else sets._request(signature, selected)
+            request = None if restore else (*parsed, expected_topology, expected_image, apply_guard)
         except ValueError:
             return dict(_UNKNOWN)
 
         def prepare(handle, row, identity, gate):
-            return sets._prepare_native_round(handle, row, identity, request, gate)
+            reviewed = {}
+            if expected_topology is not None:
+                reviewed["expected_topology"] = expected_topology
+            if expected_image is not None:
+                reviewed["expected_image"] = expected_image
+            if apply_guard is not None:
+                reviewed["apply_guard"] = apply_guard
+            return sets._prepare_native_round(handle, row, identity, parsed, gate, **reviewed)
 
         return self._change_manual(view, index, restore, scope, allowed, "cpu_sets", request, prepare)
 
@@ -382,7 +399,13 @@ class PriorityInspector:
         return self._observe(view, index, lambda _api, handle: observe_hard_affinity(handle),
                              scope=scope, allowed=allowed)
 
-    def observe_scheduling_preset_target(self, view, index, *, scope, allowed, with_application=False):
+    def _group_target_identity(self, view, index, *, scope, allowed):
+        # Private native owner evidence only; never a bridge result.
+        return self._observe(view, index, lambda _api, _handle: self._rows[index][3],
+                             scope=scope, allowed=allowed)
+
+    def observe_scheduling_preset_target(self, view, index, *, scope, allowed, with_application=False,
+                                         with_cpu_sets=False):
         """Bind one read-only local preset to the native selected-window snapshot."""
         from core.scheduling.cpu_topology import get_cpu_topology
         from core.scheduling.process_hard_affinity import observe_hard_affinity
@@ -402,6 +425,16 @@ class PriorityInspector:
             if not numbers or not set(numbers) <= set(active):
                 return dict(_UNKNOWN)
             result = {"status": "available", "topology": topology, "allowed": numbers, "priority": priority}
+            if with_cpu_sets:
+                from desktop.scheduling import local_manual_cpu_sets as sets
+
+                _, _, row, identity = self._rows[index]
+                soft = sets.preview(handle, row, identity, preset_evidence=True)
+                if (soft.get("status") != "available" or soft["topology"] != topology
+                        or soft["mask"] != sum(1 << n for n in numbers)):
+                    return dict(_UNKNOWN)
+                result.update(cpu_set_available=soft["available"], cpu_set_selected=soft["selected"],
+                              cpu_set_snapshot=soft["snapshot"])
             if with_application:
                 from desktop.scheduling.scheduling_application_identity import observe_selected_application
 

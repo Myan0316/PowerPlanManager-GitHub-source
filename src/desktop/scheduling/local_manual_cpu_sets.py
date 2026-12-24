@@ -14,6 +14,7 @@ from core.scheduling import cpu_set_map, cpu_topology, process_default_cpu_sets 
 from core.scheduling import process_hard_affinity as affinity
 from core.scheduling.process_priority import ProcessIdentity
 from desktop.scheduling import local_manual_priority as manual
+from desktop.scheduling.scheduling_application_identity import ApplicationImage, PinnedWriter
 
 _ENABLE_MANUAL_CPU_SETS = False  # Requires ordinary Windows desktop acceptance.
 _WRITE_ACCESS = 0x100000 | 0x1000 | 0x2000  # synchronize, query/set limited information
@@ -128,7 +129,7 @@ def _guarded_snapshot(native, handle, row, expected, caller, path):
     return snap
 
 
-def preview(handle, row, expected, *, native=_Native):
+def preview(handle, row, expected, *, native=_Native, preset_evidence=False):
     port = native()
     caller = port.caller()
     if caller is None or not (path := port.eligible(handle, caller, expected[0])):
@@ -137,19 +138,23 @@ def preview(handle, row, expected, *, native=_Native):
     available = [number for number, key in snapshot.mapping if key in eligible]
     if not available:
         raise ValueError("no eligible CPU Sets")
-    return {"status": "available", "snapshot": snapshot.signature(),
-            "available": available, "selected": list(snapshot.numbers())}
+    result = {"status": "available", "snapshot": snapshot.signature(),
+              "available": available, "selected": list(snapshot.numbers())}
+    if preset_evidence:
+        from core.scheduling.scheduling_presets import topology_key
+        result.update(topology=topology_key(snapshot.topology)[0], mask=snapshot.mask)
+    return result
 
 
-class _HeldSets(manual._HeldWriter):
-    def __init__(self, native, handle, row, identity, caller, path, original, wanted):
-        super().__init__(native, handle, row, identity, caller, path)
+class _HeldSets(PinnedWriter):
+    def __init__(self, native, handle, row, identity, caller, path, original, wanted, application=None):
+        super().__init__(native, handle, row, identity, caller, path, application=application)
         self.original = original
         self.applied = replace(original, ids=wanted)
         self._required = frozenset(original.ids) | frozenset(wanted)
 
     def observe(self):
-        if self._handle is None:
+        if self._handle is None or not self._image_live():
             return None
         try:
             state, eligible = _guarded_snapshot(self.native, self._handle, self._row,
@@ -166,7 +171,7 @@ class _HeldSets(manual._HeldWriter):
         return self._handle is not None and self.native.write(self._handle, state.ids) is True
 
 
-def _open_one(native, held_read, row, identity, request, allowed):
+def _open_one(native, held_read, row, identity, request, allowed, *, expected_topology=None, expected_image=None):
     if (type(identity) is not ProcessIdentity or not manual._owned(held_read)
             or type(row) is not tuple or len(row) != 5 or row[2] != identity.pid
             or allowed() is not True):
@@ -186,24 +191,39 @@ def _open_one(native, held_read, row, identity, request, allowed):
     want = tuple(sorted(mapped[n] for n in chosen))
     if want == state.ids or not set(want) <= eligible or allowed() is not True:
         return None
-    handle = native.open(_WRITE_ACCESS, False, identity.pid)
-    if not manual._owned(handle) or handle == held_read:
-        return None
-    port = _HeldSets(native, handle, row, expected, caller, path, state, want)
+    if expected_topology is not None:
+        from core.scheduling.scheduling_presets import topology_key
+        if topology_key(state.topology)[0] != expected_topology:
+            return None
+    application = None
     try:
-        if (native.identity(held_read, row) == expected and port.observe() == state
-                and allowed() is True):
-            return port
-    except BaseException:
+        if expected_image is not None:
+            application = ApplicationImage(native, held_read, path)
+            if application.fingerprint != expected_image or allowed() is not True:
+                return None
+        handle = native.open(_WRITE_ACCESS, False, identity.pid)
+        if not manual._owned(handle) or handle == held_read:
+            return None
+        port = _HeldSets(native, handle, row, expected, caller, path, state, want, application)
+        application = None
+        try:
+            if (native.identity(held_read, row) == expected and port.observe() == state
+                    and allowed() is True):
+                return port
+        except BaseException:
+            if not port.close():
+                raise OSError("manual CPU Set handle release unconfirmed")
+            raise
         if not port.close():
             raise OSError("manual CPU Set handle release unconfirmed")
-        raise
-    if not port.close():
-        raise OSError("manual CPU Set handle release unconfirmed")
-    return None
+        return None
+    finally:
+        if application is not None and not application.close():
+            raise OSError("manual CPU Set image release unconfirmed")
 
 
-def _prepare_native_round(held_read, row, identity, request, allowed):
+def _prepare_native_round(held_read, row, identity, request, allowed, *, expected_topology=None,
+                          expected_image=None, apply_guard=None):
     # Share the single exact native write slot and process-wide cleanup fence
     # with priority and hard affinity until this retained handle is released.
     if (not _ENABLE_MANUAL_CPU_SETS or manual._NATIVE_CLEANUP_UNCONFIRMED.is_set()
@@ -213,11 +233,14 @@ def _prepare_native_round(held_read, row, identity, request, allowed):
     try:
         if manual._NATIVE_CLEANUP_UNCONFIRMED.is_set():
             return None
-        port = _open_one(_Native(), held_read, row, identity, request, allowed)
+        port = _open_one(_Native(), held_read, row, identity, request, allowed,
+                         expected_topology=expected_topology, expected_image=expected_image)
         if port is None:
             return None
         port._release_slot = manual._NATIVE_ROUND.release
-        return manual._ManualRound(port, allowed, original=port.original, applied=port.applied)
+        return manual._ManualRound(port, allowed, original=port.original, applied=port.applied,
+                                   apply_guard=apply_guard, final_identity=apply_guard is not None,
+                                   final_observe=apply_guard is not None)
     except BaseException:
         if port is not None and not port.close():
             raise OSError("manual CPU Set handle release unconfirmed")

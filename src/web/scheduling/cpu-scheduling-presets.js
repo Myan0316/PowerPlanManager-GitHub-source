@@ -1,5 +1,5 @@
 /* Local saved preferences and explicit native-confirmed rule session controls. */
-window.attachSchedulingPresets = function ({dialog, anchor, api, visible, selection, focusPriority, loadAffinityChoice}) {
+window.attachSchedulingPresets = function ({dialog, anchor, api, visible, selection, focusPriority, loadAffinityChoice, loadCpuSetsChoice}) {
   const el = (tag, text) => {
     const node = document.createElement(tag);
     if (text) node.textContent = text;
@@ -30,8 +30,8 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
   function verifiedRecord(row) {
     return row && /^[a-f0-9]{32}$/.test(row.id) && typeof row.name === "string" &&
       typeof row.app === "string" &&
-      (row.application_bound === undefined || (row.application_bound === true && row.kind === "affinity")) &&
-      ((row.kind === "affinity" && verifiedNumbers(row.processors)) ||
+      (row.application_bound === undefined || (row.application_bound === true && ["affinity","cpu_sets","priority"].includes(row.kind))) &&
+      ((["affinity","cpu_sets"].includes(row.kind) && verifiedNumbers(row.processors)) ||
         (row.kind === "priority" && Array.isArray(row.processors) && row.processors.length === 0));
   }
   const supported = () => ["list", "review", "save", "remove"].every(k =>
@@ -60,7 +60,7 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
   const kind = el("select");
   kind.id = "cpu-scheduling-preset-kind";
   kind.append(new Option("指定逻辑处理器（硬亲和性）", "affinity"),
-    new Option("低于正常优先级", "priority"));
+    new Option("低于正常优先级", "priority"), new Option("默认 CPU Set（软调度）", "cpu_sets"));
   const kindLabel = el("label", "预设类型");
   kindLabel.htmlFor = kind.id;
   const processors = el("fieldset");
@@ -73,7 +73,7 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
   edit.append(title, label, name, kindLabel, kind, processors, supportNote);
   const refresh = button("查看已存预设", () => run(async (valid) => load(valid)));
   const add = button("为所选应用新建预设", () => openEditor(null));
-  let revision, target, editing, editorRevision, editorInvalid = false, busy = false, generation = 0;
+  let revision, target, targetMode, previousKind, editing, editorRevision, editorInvalid = false, busy = false, generation = 0;
   let policy;
   const policySupported = () => ["cpu_scheduling_policy_status_locally", "enable_cpu_scheduling_policy_locally",
     "stop_cpu_scheduling_policy_locally"].every(k => typeof api()?.[k] === "function");
@@ -126,6 +126,97 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
     });
   }
 
+  let group, groupView, groupRevision, groupPicks = [];
+  const groupSupported = () => ["cpu_scheduling_group_status_locally", "enable_cpu_scheduling_group_locally",
+    "stop_cpu_scheduling_group_keep_locally", "restore_cpu_scheduling_group_member_locally"]
+    .every(k => typeof api()?.[k] === "function");
+  const groupPanel = el("section");
+  groupPanel.append(el("h3", "多程序 CPU 调度（2–4 个程序）"),
+    el("p", "在同一次扫描中逐一选择程序窗口，加入对应已绑定预设，再确认启用。逻辑处理器可重叠，不代表独占。最多监测 30 分钟，恢复按程序分别确认。"));
+  const groupNote = el("p");
+  groupNote.setAttribute("role", "status");
+  const groupDraft = el("ol");
+  groupDraft.setAttribute("aria-label", "本次拟启用的程序");
+  const groupResults = el("ol");
+  groupResults.setAttribute("aria-label", "多程序调度结果");
+  const groupLabels = {...policyState, running:"本组已启用，分别核对各程序状态。",
+    stopping:"已停止本组后续应用；可依次恢复其它程序或停止并保留。",
+    stopped:"本组已停止，请核对各程序恢复结果。",
+    kept:"已停止，保留进程当前掩码。", kept_unconfirmed:"保留状态未确认，请核对。",
+    exited:"进程已退出。", source_changed:"预设改变，停止整组后续应用。仍有已应用程序可分别恢复。",
+    ambiguous:"有多个候选窗口或扫描不完整，停止整组后续应用。",
+    different_application:"发现同名但不同的程序文件，停止整组后续应用。"};
+  const clearGroup = () => { groupPicks = []; groupView = groupRevision = undefined; groupDraft.replaceChildren(); };
+  const groupRefresh = button("查看多程序调度状态", () => run(async valid =>
+    updateGroup(await api().cpu_scheduling_group_status_locally(), valid)));
+  const groupStart = button("确认并启用本组自动调度", () => run(async valid => {
+    if (groupPicks.length < 2 || groupPicks.length > 4 || revision !== groupRevision ||
+        selection()?.view !== groupView) return;
+    try {
+      const result = await api().enable_cpu_scheduling_group_locally(groupView,
+        groupPicks.map(({id,index}) => ({id,index})), groupRevision);
+      if (valid() && result?.active === true) clearGroup();
+      updateGroup(result, valid);
+    } catch {
+      group = undefined;
+      if (valid()) groupNote.textContent = "启用结果未确认，请查看多程序调度状态。";
+    }
+  }));
+  const groupClear = button("清空本次选择", () => { clearGroup(); flags(); });
+  const groupAction = action => run(async valid => {
+    try { updateGroup(await action(), valid); }
+    catch {
+      group = undefined;
+      if (valid()) groupNote.textContent = "结果未确认，请查看多程序调度状态，不要重复操作。";
+    }
+  });
+  const groupKeep = button("停止整组并保留当前掩码", () => groupAction(() => api().stop_cpu_scheduling_group_keep_locally()));
+  groupPanel.append(groupNote, groupDraft, groupStart, groupClear, groupRefresh, groupResults, groupKeep);
+  function queueGroup(row) {
+    run(async (valid, context) => {
+      if (groupView !== undefined && (groupView !== context.view || groupRevision !== revision)) clearGroup();
+      if (groupPicks.length >= 4 || groupPicks.some(p => p.id === row.id || p.app === row.app || p.index === context.index)) {
+        groupNote.textContent = "最多 4 个不同程序；不能重复使用同一个窗口或预设。";
+        return;
+      }
+      const result = await api().review_cpu_scheduling_preset_locally(context.view, context.index, row.id, revision);
+      if (!valid()) return;
+      if (result?.status !== "reviewed" || !verifiedRecord(result.preset) ||
+          result.preset.id !== row.id || result.preset.application_bound !== true) {
+        groupNote.textContent = "已选窗口与绑定预设未能核对，未加入。";
+        return;
+      }
+      groupView = context.view;
+      groupRevision = revision;
+      groupPicks.push({id:row.id, app:row.app, index:context.index});
+      groupDraft.append(el("li", row.name + " · " + row.app + " · 逻辑处理器 " + row.processors.join("、")));
+      groupNote.textContent = "已加入待确认选择，没有调整进程。";
+    }, true);
+  }
+  function updateGroup(result, valid) {
+    if (!valid()) return;
+    if (typeof result?.active === "boolean" && typeof result?.available === "boolean" && Array.isArray(result.members)
+        && result.members.length <= 4 && result.members.every(m => /^[a-f0-9]{32}$/.test(m.id) &&
+          typeof m.name === "string" && typeof m.app === "string" && typeof m.restore === "boolean")) {
+      group = result;
+      groupResults.replaceChildren(...result.members.map(m => {
+        const item = el("li");
+        item.append(el("p", m.name + " · " + m.app + " · " + (groupLabels[m.status] || "状态未确认")));
+        if (m.restore) {
+          const restore = button("恢复此程序并停止后续应用", () => groupAction(() =>
+            api().restore_cpu_scheduling_group_member_locally(m.id)));
+          restore.setAttribute("aria-label", restore.textContent + " " + m.name);
+          item.append(restore);
+        }
+        return item;
+      }));
+    }
+    groupNote.textContent = result?.status === "disabled" && result?.available === false
+      ? "当前版本尚未开放多程序自动调度（须通过 Windows 实机验证）。"
+      : groupLabels[result?.status] || "多程序调度状态未确认，请查看状态。";
+    flags();
+  }
+
   function invalidateEditor(message) {
     if (!target) return;
     editorInvalid = true;
@@ -134,6 +225,7 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
 
   function unknownWrite() {
     revision = undefined;
+    clearGroup();
     invalidateEditor("上次写入结果未核对，请先查看已存预设。");
   }
 
@@ -155,16 +247,25 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
     inspectPolicy.disabled = busy || !available;
     keepPolicy.disabled = busy || !available || policy?.active !== true;
     restorePolicy.disabled = busy || !available || policy?.restore !== true;
+    groupPanel.hidden = !groupSupported();
+    groupRefresh.disabled = busy || !available;
+    groupStart.disabled = busy || !available || group?.available !== true || group?.active === true ||
+      policy?.active === true || groupPicks.length < 2 || revision !== groupRevision || selection()?.view !== groupView;
+    groupKeep.disabled = busy || !available || group?.active !== true;
+    groupClear.disabled = busy || !groupPicks.length;
+    for (const control of groupResults.querySelectorAll("button")) control.disabled = busy || !available || group?.active !== true;
     for (const row of rows.querySelectorAll("li")) {
       for (const control of row.querySelectorAll("button")) {
         control.disabled = busy || !available || typeof revision !== "string" ||
           (control.dataset.needsTarget === "true" && !selection()) ||
-          (control.dataset.policy === "true" && (policy?.available !== true || policy?.active === true));
+          (control.dataset.policy === "true" && (policy?.available !== true || policy?.active === true || group?.active === true)) ||
+          (control.dataset.group === "true" && (group?.available !== true || group?.active === true ||
+            policy?.active === true || groupPicks.length >= 4));
       }
     }
     for (const control of edit.querySelectorAll("input,select,button")) control.disabled = busy;
     save.disabled ||= !target || editorInvalid || typeof editorRevision !== "string" || revision !== editorRevision;
-    processors.hidden = kind.value !== "affinity";
+    processors.hidden = kind.value === "priority";
     kind.options[1].disabled = target?.priority !== "normal";
   }
 
@@ -183,21 +284,23 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
     finally { busy = false; flags(); }
   }
   function closeEditor() {
-    target = editing = editorRevision = undefined;
+    target = targetMode = previousKind = editing = editorRevision = undefined;
     editorInvalid = false;
     edit.hidden = true;
     name.value = "";
     controls.replaceChildren();
   }
-  function invalidate() {
+  function invalidate(clear = false) {
     generation++;
+    if (clear) clearGroup();
     closeEditor();
     preview.textContent = "";
     flags();
   }
   function render(items) {
     rows.replaceChildren(...items.map(row => {
-      const summary = row.kind === "affinity" ? "逻辑处理器 " + row.processors.join("、") : "低于正常优先级";
+      const summary = row.kind === "priority" ? "低于正常优先级" :
+        (row.kind === "cpu_sets" ? "默认 CPU Set " : "逻辑处理器 ") + row.processors.join("、");
       const item = el("li");
       const bound = row.application_bound === true;
       item.append(el("p", row.name + " · " + row.app + " · " + summary +
@@ -206,12 +309,14 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
       const change = button("编辑预设", () => openEditor(row));
       const remove = button("删除预设", () => removeRow(row));
       review.dataset.needsTarget = change.dataset.needsTarget = "true";
-      const bind = row.kind === "affinity" && typeof api()?.bind_cpu_scheduling_preset_application_locally === "function"
+      const bind = ["affinity","cpu_sets","priority"].includes(row.kind) && typeof api()?.bind_cpu_scheduling_preset_application_locally === "function"
         ? button(bound ? "解除程序绑定" : "绑定所选程序", () => bindRow(row, !bound)) : null;
       if (bind) bind.dataset.needsTarget = bound ? "false" : "true";
-      const activate = bound && policySupported() ? button("启用本次自动调度", () => enablePolicy(row)) : null;
+      const activate = bound && row.kind === "affinity" && policySupported() ? button("启用本次自动调度", () => enablePolicy(row)) : null;
       if (activate) { activate.dataset.needsTarget = "true"; activate.dataset.policy = "true"; }
-      for (const control of [review, change, bind, activate, remove].filter(Boolean)) {
+      const groupAdd = bound && row.kind === "affinity" && groupSupported() ? button("加入本次多程序调度", () => queueGroup(row)) : null;
+      if (groupAdd) { groupAdd.dataset.needsTarget = "true"; groupAdd.dataset.group = "true"; }
+      for (const control of [review, change, bind, activate, groupAdd, remove].filter(Boolean)) {
         control.setAttribute("aria-label", control.textContent + " " + row.name);
         item.append(control);
       }
@@ -224,46 +329,84 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
     if (result?.status !== "ready" || !(/^(?:empty|[a-f0-9]{64})$/.test(result.revision)) ||
         !Array.isArray(result.items) || result.items.length > 24 || !result.items.every(verifiedRecord)) {
       revision = undefined;
+      clearGroup();
       render([]);
       report(result, "无法读取本机预设。");
       return;
     }
+    if (groupRevision !== undefined && groupRevision !== result.revision) clearGroup();
     revision = result.revision;
     render(result.items);
     status.textContent = result.items.length ? "已读取本机预设。" : "尚未保存 CPU 调度预设。";
     if (policySupported()) updatePolicy(await api().cpu_scheduling_policy_status_locally(), valid);
+    if (groupSupported()) updateGroup(await api().cpu_scheduling_group_status_locally(), valid);
     if (target && editorRevision !== revision) {
       invalidateEditor("已存预设与打开编辑时的版本不同。");
       status.textContent = supportNote.textContent;
     }
   }
+  function validTarget(result, mode) {
+    const current = result?.selected;
+    return result?.status === "available" && typeof result.app === "string" && verifiedNumbers(result.allowed) &&
+      /^[a-f0-9]{64}$/.test(result.snapshot) && (mode !== "cpu_sets" ||
+        (Array.isArray(current) && (!current.length || verifiedNumbers(current)) &&
+          current.every(n => result.allowed.includes(n))));
+  }
+  function showProcessorInputs(result, selected) {
+    controls.replaceChildren(...result.allowed.map(n => {
+      const option = el("label");
+      const box = el("input");
+      box.type = "checkbox";
+      box.value = String(n);
+      box.checked = selected.includes(n);
+      option.append(box, document.createTextNode(" " + n));
+      return option;
+    }));
+  }
+  function changeKind() {
+    const next = kind.value, mode = next === "cpu_sets" ? "cpu_sets" : undefined;
+    if (!target || mode === targetMode) { previousKind = next; flags(); return; }
+    const prior = previousKind;
+    run(async (valid, context) => {
+      let result;
+      try {
+        result = await api().cpu_scheduling_preset_target_locally(context.view, context.index, ...(mode ? [mode] : []));
+      } catch { /* keep the original reviewed editor instead of promoting a stale witness */ }
+      if (!valid()) return;
+      if (!validTarget(result, mode) || target.app !== result.app) {
+        kind.value = prior;
+        supportNote.textContent = "无法核对该调度类型的选项，已保留原类型。";
+        return;
+      }
+      target = result;
+      targetMode = mode;
+      previousKind = next;
+      showProcessorInputs(result, editing?.kind === next ? editing.processors : []);
+      supportNote.textContent = mode === "cpu_sets"
+        ? "仅保存组 0 逻辑处理器选择。载入时重新核对当前 CPU Set 映射；不是独占或逐线程分配。"
+        : "此列表仅列所选进程本次允许的逻辑处理器，保存不会改动进程。";
+    }, true);
+  }
   function openEditor(row) {
     run(async (valid, context) => {
       const seen = revision;
       if (typeof seen !== "string") return;
-      const result = await api().cpu_scheduling_preset_target_locally(context.view, context.index);
+      const requested = row?.kind === "cpu_sets" ? "cpu_sets" : undefined;
+      const result = await api().cpu_scheduling_preset_target_locally(context.view, context.index, ...(requested ? [requested] : []));
       if (!valid()) return;
-      if (result?.status !== "available" || typeof result.app !== "string" || !verifiedNumbers(result.allowed) || !/^[a-f0-9]{64}$/.test(result.snapshot) ||
-          (row && row.app !== result.app)) {
+      if (!validTarget(result, requested) || (row && row.app !== result.app)) {
         report(result, "未能核对同一应用。请重新选择本机窗口。");
         return;
       }
       target = result;
+      targetMode = requested;
       editing = row;
       editorRevision = seen;
       editorInvalid = false;
       title.textContent = "为 " + result.app + (row ? " 编辑预设" : " 新建预设");
       name.value = row?.name || "";
-      kind.value = row?.kind || "affinity";
-      controls.replaceChildren(...result.allowed.map(n => {
-        const option = el("label");
-        const box = el("input");
-        box.type = "checkbox";
-        box.value = String(n);
-        box.checked = row?.processors.includes(n) === true;
-        option.append(box, document.createTextNode(" " + n));
-        return option;
-      }));
+      kind.value = previousKind = row?.kind || "affinity";
+      showProcessorInputs(result, row?.processors ?? []);
       supportNote.textContent = "此列表仅列所选进程本次允许的逻辑处理器，保存不会改动进程。" +
         (row?.application_bound === true ? " 修改此预设会解除旧程序绑定；可再确认新的绑定。" : "");
       edit.hidden = false;
@@ -283,11 +426,15 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
         return;
       }
       const priority = preset.kind === "priority";
-      const action = priority ? "低于正常优先级" : "逻辑处理器 " + preset.processors.join("、");
+      const action = priority ? "低于正常优先级" : (preset.kind === "cpu_sets" ? "默认 CPU Set " : "逻辑处理器 ") + preset.processors.join("、");
       preview.textContent = "已核对当前窗口与 CPU 拓扑：" + action + "。没有调整进程。";
-      if (priority && focusPriority()) {
+      if (priority && focusPriority({id:preset.id, revision})) {
         status.textContent = "如要应用，请点击已聚焦的“调为低于正常”，再在本机确认。";
-      } else if (!priority && loadAffinityChoice(reply.allowed, preset.processors, {id:preset.id, revision},
+      } else if (preset.kind === "cpu_sets" && loadCpuSetsChoice?.(
+          {status:"available", available:reply.allowed, selected:reply.selected, snapshot:reply.snapshot},
+          preset.processors, {id:preset.id, revision}, preset.application_bound === true)) {
+        status.textContent = "已载入默认 CPU Set 选择，尚未调整进程。点击应用后需本机确认。";
+      } else if (preset.kind === "affinity" && loadAffinityChoice(reply.allowed, preset.processors, {id:preset.id, revision},
           preset.application_bound === true)) {
         status.textContent = preset.application_bound === true
           ? "已载入本机程序规则，尚未调整进程。点击“限制使用所选处理器”，在本机核对后确认。"
@@ -345,8 +492,13 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
       return;
     }
     const submittedRevision = editorRevision;
-    const processors = kind.value === "affinity"
+    const processors = kind.value !== "priority"
       ? [...controls.querySelectorAll("input:checked")].map(box => Number(box.value)) : [];
+    if (kind.value === "cpu_sets" && (!processors.length || targetMode !== "cpu_sets" ||
+        processors.length === target.selected?.length && processors.every((v,i) => v === target.selected[i]))) {
+      status.textContent = "请选择至少一个且不同于当前默认 CPU Set 的逻辑处理器。";
+      return;
+    }
     if (kind.value === "affinity" && (!processors.length || processors.length === target.allowed.length)) {
       status.textContent = "请选择至少一个、但不是全部当前允许的逻辑处理器。";
       return;
@@ -366,20 +518,20 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
     }
   }, true, true));
   edit.append(save, button("取消编辑", () => { closeEditor(); flags(); }));
-  panel.append(refresh, add, rows, preview, edit, status, policyNote, inspectPolicy, keepPolicy, restorePolicy);
+  panel.append(refresh, add, rows, preview, edit, status, policyNote, inspectPolicy, keepPolicy, restorePolicy, groupPanel);
   anchor.before(panel);
   panel.addEventListener("toggle", () => {
-    if (!panel.open) invalidate();
+    if (!panel.open) invalidate(true);
     flags();
   });
-  kind.addEventListener("change", flags);
+  kind.addEventListener("change", changeKind);
   dialog.addEventListener("close", () => {
     panel.open = false;
     revision = undefined;
-    policy = undefined;
+    policy = group = undefined;
     rows.replaceChildren();
     status.textContent = "";
-    invalidate();
+    invalidate(true);
   });
   flags();
   return {refreshCapability() { panel.hidden = !supported(); flags(); }, invalidate};

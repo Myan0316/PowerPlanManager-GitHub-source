@@ -109,8 +109,8 @@ class PlanApi:
         self._priority_inspector = PriorityInspector()
         self._priority_epoch = object()
         self._grant = None
-        from desktop.scheduling.bound_affinity_policy import BoundAffinityPolicy
-        self._bound_affinity_policy = BoundAffinityPolicy(self)
+        from desktop.scheduling.scheduling_policy_coordinator import SchedulingPolicyCoordinator
+        self._bound_affinity_policy = SchedulingPolicyCoordinator(self)
         self._switcher = AutoSwitcher(guard=self._background_guard, notify=self._notify,
                                       auxiliary=self._bound_affinity_policy)
         self._switcher.configure(self._settings["AutoSwitch"])
@@ -452,9 +452,21 @@ class PlanApi:
         epoch, allowed = self._priority_view_gate()
         return self._priority_inspector.change_affinity(view, index, restore=True, scope=epoch, allowed=allowed)
 
-    def lower_app_priority_locally(self, view, index):
+    def lower_app_priority_locally(self, view, index, preset=None):
         epoch, allowed = self._priority_view_gate()
-        return self._priority_inspector.change_manual(view, index, restore=False, scope=epoch, allowed=allowed)
+        reviewed = {}
+        if preset is not None:
+            from desktop.scheduling.local_manual_priority import _ENABLE_MANUAL_PRIORITY
+            from desktop.scheduling.local_scheduling_presets import SchedulingPresets
+
+            if not _ENABLE_MANUAL_PRIORITY:
+                return {"status": "read_only"}
+            try:
+                application, source = SchedulingPresets(self).priority_source(view, index, preset)
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+                return {"status": "changed_or_unavailable"}
+            reviewed = {"expected_image": application, "apply_guard": source}
+        return self._priority_inspector.change_manual(view, index, restore=False, scope=epoch, allowed=allowed, **reviewed)
 
     def restore_app_priority_locally(self, view, index):
         epoch, allowed = self._priority_view_gate()
@@ -464,10 +476,22 @@ class PlanApi:
         epoch, allowed = self._priority_view_gate()
         return self._priority_inspector.prepare_cpu_sets(view, index, scope=epoch, allowed=allowed)
 
-    def set_app_cpu_sets_locally(self, view, index, signature, selected):
+    def set_app_cpu_sets_locally(self, view, index, signature, selected, preset=None):
         epoch, allowed = self._priority_view_gate()
+        reviewed = {}
+        if preset is not None:
+            from desktop.scheduling.local_manual_cpu_sets import _ENABLE_MANUAL_CPU_SETS
+            from desktop.scheduling.local_scheduling_presets import SchedulingPresets
+
+            if not _ENABLE_MANUAL_CPU_SETS:
+                return {"status": "read_only"}
+            try:
+                topology, application, source = SchedulingPresets(self).cpu_sets_source(view, index, signature, selected, preset)
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+                return {"status": "changed_or_unavailable"}
+            reviewed = {"expected_topology": topology, "expected_image": application, "apply_guard": source}
         return self._priority_inspector.change_cpu_sets(view, index, restore=False, signature=signature,
-                                                        selected=selected, scope=epoch, allowed=allowed)
+                                                        selected=selected, scope=epoch, allowed=allowed, **reviewed)
 
     def restore_app_cpu_sets_locally(self, view, index):
         epoch, allowed = self._priority_view_gate()
@@ -478,9 +502,9 @@ class PlanApi:
         epoch, _ = self._priority_view_gate()
         return self._priority_inspector.abandon_manual(view, index, scope=epoch)
 
-    def cpu_scheduling_preset_target_locally(self, view, index):
+    def cpu_scheduling_preset_target_locally(self, view, index, kind=None):
         from desktop.scheduling.local_scheduling_presets import call
-        return call(self, "target", view, index)
+        return call(self, "target", view, index, kind)
 
     def list_cpu_scheduling_presets_locally(self):
         from desktop.scheduling.local_scheduling_presets import call
@@ -497,6 +521,22 @@ class PlanApi:
     def _scheduling_policy_active(self):
         policy = getattr(self, "_bound_affinity_policy", None)
         return policy is not None and policy.active
+
+    def _scheduling_policy_blocks_handoff(self):
+        policy = getattr(self, "_bound_affinity_policy", None)
+        return policy is not None and policy.blocks_handoff
+
+    def cpu_scheduling_group_status_locally(self):
+        return self._bound_affinity_policy.group_status()
+
+    def enable_cpu_scheduling_group_locally(self, view, picks, revision):
+        return self._bound_affinity_policy.enable_group(view, picks, revision)
+
+    def stop_cpu_scheduling_group_keep_locally(self):
+        return self._bound_affinity_policy.stop_group_keep()
+
+    def restore_cpu_scheduling_group_member_locally(self, key):
+        return self._bound_affinity_policy.restore_group_member(key)
 
     def cpu_scheduling_policy_status_locally(self):
         return self._bound_affinity_policy.status()
@@ -1594,7 +1634,7 @@ class PlanApi:
         acquired = self._lock.acquire(blocking=False)
         try:
             if (not acquired or not self._ready or self._closing or self._config_issue
-                    or (not scheduling and self._scheduling_policy_active())
+                    or (not scheduling and self._scheduling_policy_blocks_handoff())
                     or (scheduling and self._local_rule_requires_stop())
                     or self._unknown_state is not False or self._pending_recovery is not None
                     or not elevation.helper_drain_confirmed()):
