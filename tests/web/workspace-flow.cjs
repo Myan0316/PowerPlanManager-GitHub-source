@@ -122,6 +122,17 @@ function fixture() {
       return copy(test.settings);
     },
     system_accent: async () => "#2563eb",
+    list_online_preset_samples_locally: async () => [{
+      id:"fixture",title:"固定来源样本",attribution:"作者 / 快照",values:["样本原值"],limitation:"仅参考",
+      sources:["https://github.com/example/fixture/blob/frozen/README.md"],preview:true,
+    }],
+    preview_online_preset_sample_locally: async (id, supply) => {
+      (test.samplePreviews ||= []).push([id,supply]);
+      if (test.holdSample) await new Promise(resolve => { test.wakeSample = resolve; });
+      return {status:"preview_only",supply,rows:[
+        {name:"关闭显示器",before:120,after:300,unit:"s"}, {name:"进入睡眠",before:240,after:240,unit:"s"},
+      ]};
+    },
     preview_pasted_draft: async raw => ({status:"preview_only",plan_id:JSON.parse(raw).plan_id,
       supply:"ac",changes:[],issues:[]}),
     set_workspace: async value => { test.preferences.Workspace = value; },
@@ -468,6 +479,46 @@ function geometry(scale) {
       await supplyPage.close();
     }
     report.checks.push("optional supply rule selects, previews without writing and saves explicit live constraint at narrow width");
+
+    const samples = await testPage();
+    try {
+      const network = [];
+      samples.on("request", request => { if (/^https?:/.test(request.url())) network.push(request.url()); });
+      await samples.setViewportSize({width:420,height:460});
+      await samples.locator("#mode-pro").click();
+      await samples.locator('#workspace-nav [data-workspace="plans"]').click();
+      if (await samples.locator("#browse-plans").isVisible()) await samples.locator("#browse-plans").click();
+      await samples.getByRole("button", {name:"从预设创建",exact:true}).click();
+      const fold = samples.getByText("网上配置样本（只读）", {exact:true});
+      await fold.click();
+      const source = samples.getByRole("textbox",{name:"固定来源样本 来源 1"});
+      assert.equal(await source.inputValue(),"https://github.com/example/fixture/blob/frozen/README.md");
+      await samples.getByRole("button",{name:"复制来源地址 1"}).click();
+      await samples.getByText(/已复制来源地址|已选中地址/).waitFor();
+      const show = samples.getByRole("button",{name:"预览本机差异（不应用）"});
+      assert.equal(await show.isDisabled(),true);
+      await samples.getByLabel("预览供电侧").selectOption("dc");
+      await show.click();
+      await samples.getByText("关闭显示器：120 秒 → 300 秒",{exact:true}).waitFor();
+      assert.equal(await samples.getByText("进入睡眠：240 秒 → 240 秒",{exact:true}).count(),1);
+      assert.deepEqual(await samples.evaluate(() => [fixture.samplePreviews, fixture.writes]),
+        [[["fixture","dc"]],[]]);
+      await samples.evaluate(() => { fixture.holdSample = true; });
+      await show.click();
+      await samples.waitForFunction(() => !!fixture.wakeSample);
+      await samples.evaluate(() => {
+        window.desktopEvent({type:"visibility",visible:false});
+        window.desktopEvent({type:"visibility",visible:true});
+        fixture.wakeSample();
+      });
+      await show.waitFor();
+      assert.equal(await samples.getByText("关闭显示器：120 秒 → 300 秒",{exact:true}).count(),0);
+      assert.deepEqual(network, []);
+      assert.deepEqual(await samples.evaluate(() => fixture.writes),[]);
+    } finally {
+      await samples.close();
+    }
+    report.checks.push("pinned sample disclosure copies source without fetching and previews a single side with no writes");
 
     // Use actual browser input: locator visibility alone does not catch a
     // zero-height scrollport that leaves parameter controls behind the pager.
@@ -2890,6 +2941,45 @@ function geometry(scale) {
       await settings.locator("#settings-note").getByText(/已按所选映射另存一条停用草稿；触发条件未变/).waitFor();
       assert.deepEqual(await backupPage.evaluate(()=>fixture.conditionBackupSaves),
         [["mock-condition",1,null],["mock-condition",3,{target:localTarget}]]);
+      assert.equal(await draftName.inputValue(),"保留尚未另存的规则名称");
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.settings.AutoSwitch),oldState);
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.writes),[]);
+      await backupPage.evaluate(() => {
+        const api=pywebview.api;
+        fixture.pathBackupSaves=[];
+        const row={order:2,state:"needs_review",enabled:false,path_count:1,filename_count:1,
+          issues:["paths_unverified"],target_state:"verified",target_id:fixture.plans[0].id,
+          restore_state:"previous",condition:{app_match:"foreground",power:"battery"},path_save_available:true};
+        api.preview_rule_draft_backup_import=async ()=>({status:"preview_ready",read_only:true,persisted:false,
+          scope:"complete",can_review_count:0,needs_review_count:3,load_review_id:"mock-path",
+          inventory_verified:true,local_drafts_verified:true,
+          local_mapping_plans:fixture.plans.map(({id,name})=>({id,name})),
+          rows:[row,{...row,order:3,target_state:"missing",target_id:"00000000-0000-4000-8000-000000000901",
+            issues:["paths_unverified","target_missing"],path_save_available:false,path_mapping_available:true},
+            {...row,order:4,issues:["paths_unverified","path_spelling_changed"],
+              path_save_available:false,path_mapping_available:false}]});
+        api.save_path_rule_draft_backup=async (...args)=>{
+          fixture.pathBackupSaves.push(args);
+          return {status:"saved",persisted:true,activation_available:false,count:1};
+        };
+      });
+      await pick.click();
+      const pathSave=migration.getByRole("button",{name:"另存第 2 条未绑定路径草稿",exact:true});
+      await pathSave.waitFor();
+      await migration.getByText(/无法原样保留备份路径的拼写/).waitFor();
+      assert.equal(await migration.getByRole("button",{name:/第 4 条未绑定路径草稿/}).count(),0);
+      assert.equal(await migration.getByRole("button",{name:"另存第 2 条带条件的停用草稿",exact:true}).count(),0);
+      await pathSave.click();
+      await settings.locator("#settings-note").getByText(/已原样另存一条未绑定的完整路径停用草稿/).waitFor();
+      await pick.click();
+      const pathMap=migration.getByRole("button",{name:"按映射另存第 3 条未绑定路径草稿",exact:true});
+      await pathMap.waitFor();
+      assert.equal(await pathMap.isDisabled(),true);
+      await migration.getByLabel("选择替代目标计划").selectOption(localTarget);
+      await pathMap.click();
+      await settings.locator("#settings-note").getByText(/已按所选映射另存一条未绑定的完整路径停用草稿/).waitFor();
+      assert.deepEqual(await backupPage.evaluate(()=>fixture.pathBackupSaves),
+        [["mock-path",2,null],["mock-path",3,{target:localTarget}]]);
       assert.equal(await draftName.inputValue(),"保留尚未另存的规则名称");
       assert.deepEqual(await backupPage.evaluate(()=>fixture.settings.AutoSwitch),oldState);
       assert.deepEqual(await backupPage.evaluate(()=>fixture.writes),[]);

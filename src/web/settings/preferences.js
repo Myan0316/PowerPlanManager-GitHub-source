@@ -1259,6 +1259,8 @@ const preferences = (() => {
             local_name_conflict: "与已保存草稿同名。", backup_name_conflict: "备份内部含同名草稿。",
             interval_conflict: "与已有草稿共用的检查间隔不同。",
             capacity_conflict: "与已有草稿合计可能超过数量上限。",
+            path_native_review_unavailable: "路径规则的文字过长、含不可见字符或无法完整核对，只提供预览。",
+            path_spelling_changed: "无法原样保留备份路径的拼写（包括大小写），只提供预览。",
             editor_cannot_preserve: "当前单条编辑器不能安全保留这条草稿，只提供核对。",
             editor_cannot_preserve_conditions: "备份保留了原有条件；迁移入口当前不支持带条件的规则，不会删减条件另存。",
           };
@@ -1281,9 +1283,12 @@ const preferences = (() => {
               output.append(element("p", `可作为新草稿核对 ${result.can_review_count} 条，待核 ${result.needs_review_count} 条。尚未导入或启用。`));
               if (result.scope === "redacted") output.append(element("p", "隐私备份中替换的原名称和排除的完整路径规则无法恢复。"));
               const conditionalSupported = typeof api.save_conditional_rule_draft_backup === "function";
+              const pathSupported = typeof api.save_path_rule_draft_backup === "function";
               output.append(element("p", (conditionalSupported ?
                 "带触发条件的文件名规则可原样另存为停用草稿；不会编辑或删减条件。" :
-                "带前台或供电条件的规则仅核对，暂不迁移。") + "完整路径不会在此显示或检查。"));
+                "带前台或供电条件的规则仅核对，暂不迁移。") + "完整路径不会在此显示或检查。" +
+                (pathSupported && result.scope === "complete" ?
+                  "兼容的完整路径规则可在本机确认原路径后另存为未绑定的停用草稿；需要另外完成本机绑定。" : "")));
               const rows = element("ol");
               rows.setAttribute("aria-label", "备份迁移结果");
               const batch = result.batch;
@@ -1369,7 +1374,7 @@ const preferences = (() => {
                 beginImportedDraft(loaded, labels);
                 return "已载入一条停用草稿。要保存请点「另存为独立草稿」。";
               }
-              async function saveConditional(row, choices = null) {
+              async function saveExact(row, choices = null, fullPath = false) {
                 if (request !== previewEpoch || !visible()) return "核对已失效，请重新选择备份。";
                 if (importedDraft || data.issue || planStatus !== "ready" || window.workspace.unknown()) {
                   return "请先结束已载入草稿或核对本机计划，本次未另存。";
@@ -1377,8 +1382,10 @@ const preferences = (() => {
                 const stamp = ++previewEpoch;
                 output.replaceChildren();
                 let saved;
-                try { saved = await api.save_conditional_rule_draft_backup(result.load_review_id, row.order, choices); }
-                catch { saved = null; }
+                try {
+                  saved = fullPath ? await api.save_path_rule_draft_backup(result.load_review_id, row.order, choices) :
+                    await api.save_conditional_rule_draft_backup(result.load_review_id, row.order, choices);
+                } catch { saved = null; }
                 if (!library.isConnected || !dialog().open) return "";
                 const current = stamp === previewEpoch && visible();
                 if (current && saved?.status === "cancelled" && saved.persisted === false) return "已取消，没有另存。";
@@ -1389,6 +1396,8 @@ const preferences = (() => {
                 if (!current) return "窗口状态已变化，请先查看已存草稿核对结果，不要直接重试。";
                 if (saved?.status === "saved" && saved.persisted === true && saved.activation_available === false &&
                     saved.count === 1) {
+                  if (fullPath) return (choices === null ? "已原样另存" : "已按所选映射另存") +
+                    "一条未绑定的完整路径停用草稿；路径与触发条件未变，请到已存草稿另行绑定本机程序。运行中的规则和电源计划未变。";
                   return choices === null ? "已原样另存一条带条件的停用草稿；运行中的规则和电源计划未变。" :
                     "已按所选映射另存一条停用草稿；触发条件未变，运行中的规则和电源计划未变。";
                 }
@@ -1419,6 +1428,10 @@ const preferences = (() => {
                 const conditional = conditionalSupported && knownCondition && row.path_count === 0 &&
                   row.enabled === false && Number.isInteger(row.order) && result.inventory_verified === true &&
                   result.local_drafts_verified === true && typeof result.load_review_id === "string";
+                const fullPath = pathSupported && result.scope === "complete" &&
+                  Number.isInteger(row.path_count) && row.path_count > 0 && row.path_count <= 8 &&
+                  row.enabled === false && Number.isInteger(row.order) && result.inventory_verified === true &&
+                  result.local_drafts_verified === true && typeof result.load_review_id === "string";
                 if (row.path_count) item.append(element("p", `${row.path_count} 个完整路径匹配待人工核对。`));
                 for (const code of row.issues || []) if (issueText[code]) item.append(element("p", issueText[code]));
                 if (batchAvailable && batch.orders.includes(row.order)) {
@@ -1429,12 +1442,15 @@ const preferences = (() => {
                     showBatch();
                   });
                 }
-                if (conditional && row.conditional_save_available === true) {
-                  item.append(button("另存第 " + row.order + " 条带条件的停用草稿", () => work(() => saveConditional(row))));
+                if (fullPath && row.path_save_available === true) {
+                  item.append(button("另存第 " + row.order + " 条未绑定路径草稿", () => work(() => saveExact(row, null, true))));
+                } else if (conditional && row.conditional_save_available === true) {
+                  item.append(button("另存第 " + row.order + " 条带条件的停用草稿", () => work(() => saveExact(row))));
                 } else if (row.editor_load_available === true && Number.isInteger(row.order) && loadAvailable &&
                     typeof api.load_rule_draft_from_backup === "function") {
                   item.append(button("载入第 " + row.order + " 条为停用草稿", () => work(() => loadOne(row))));
-                } else if (usableOptions && (conditional && row.conditional_mapping_available === true ||
+                } else if (usableOptions && (fullPath && row.path_mapping_available === true ||
+                    conditional && row.conditional_mapping_available === true ||
                     row.editor_mapping_available === true && Number.isInteger(row.order) && loadAvailable &&
                     row.path_count === 0 && typeof api.load_mapped_rule_draft_from_backup === "function")) {
                   const required = [
@@ -1454,12 +1470,13 @@ const preferences = (() => {
                     const report = element("div");
                     report.setAttribute("aria-live", "polite");
                     const conditionalMapping = conditional && row.conditional_mapping_available === true;
-                    const next = button(conditionalMapping ?
-                      "按映射另存第 " + row.order + " 条带条件的停用草稿" :
+                    const pathMapping = fullPath && row.path_mapping_available === true;
+                    const next = button(pathMapping ? "按映射另存第 " + row.order + " 条未绑定路径草稿" :
+                      conditionalMapping ? "按映射另存第 " + row.order + " 条带条件的停用草稿" :
                       "按映射载入第 " + row.order + " 条为停用草稿", () => {
                       const labels = showMapping();
-                      if (labels.length === replacements.length) return work(() => conditionalMapping ?
-                        saveConditional(row, {...choices}) : loadOne(row, {...choices}, labels));
+                      if (labels.length === replacements.length) return work(() => pathMapping || conditionalMapping ?
+                        saveExact(row, {...choices}, pathMapping) : loadOne(row, {...choices}, labels));
                     });
                     function showMapping() {
                       const labels = [];

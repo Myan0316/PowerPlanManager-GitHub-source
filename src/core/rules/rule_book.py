@@ -330,11 +330,15 @@ class DraftRuleStore:
                                       recheck=recheck, publish_guard=publish_guard)
 
     def append_migrations(self, rules, interval, *, expected, original_ids, recheck, publish_guard,
-                          verify_published=False):
+                          verify_published=False, allow_unbound_paths=False):
         """Append reviewed disabled rows; optionally independently read back the published book."""
         if (not rules or len(rules) != len(original_ids)
-                or any(type(rule) is not Rule or rule.enabled or any(match.path is not None for match in rule.matches)
+                or any(type(rule) is not Rule or rule.enabled or any(match.binding is not None for match in rule.matches)
                        for rule in rules)):
+            raise MigrationAppendError("backup_rule_not_loadable")
+        has_path = any(match.path is not None for rule in rules for match in rule.matches)
+        if (has_path and not allow_unbound_paths
+                or allow_unbound_paths and (not has_path or len(rules) != 1 or verify_published is not True)):
             raise MigrationAppendError("backup_rule_not_loadable")
         incoming_ids = {rule.id for rule in rules} | set(original_ids)
         if len(incoming_ids) != 2 * len(rules):

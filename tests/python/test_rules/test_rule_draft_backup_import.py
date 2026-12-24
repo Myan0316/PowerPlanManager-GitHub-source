@@ -68,6 +68,48 @@ class BackupImportCoreTests(unittest.TestCase):
         self.assertEqual((unknown["can_review_count"], unknown["rows"][0]["target_state"]), (0, "unverified"))
         self.assertIn("local_drafts_unverified", unknown["rows"][0]["issues"])
 
+    def test_complete_path_copy_strips_binding_and_rejects_unreviewable_literal(self):
+        from core.rules.rule_draft_backup import path_rule_copy
+        from core.rules.rule_preview import Match
+
+        local = book(paths_only=True)
+        original = local.rules[0]
+        exact = original.matches[-1]
+        bound = Match.bound(exact.path, exact.path, "a" * 64)
+        local = replace(local, rules=(replace(original, matches=(*original.matches[:-1], bound)),))
+        backup = parse_backup(prepare_backup(local, "complete").payload)
+        self.assertEqual(path_rule_copy(backup, original.order, {A, B}), original)
+        self.assertIsNone(prepare_backup(local, "redacted").payload)
+        for path in ("c:\\private\\\u202eother\\game.exe", "c:\\private\\\u2028other\\game.exe"):
+            changed = replace(original, matches=(Match.exact(path),))
+            unsafe = replace(backup, book=replace(backup.book, rules=(changed,)))
+            self.assertIsNone(path_rule_copy(unsafe, original.order, {A, B}))
+        self.assertIsNone(path_rule_copy(replace(backup, scope="redacted"), original.order, {A, B}))
+
+    def test_noncanonical_raw_path_remains_preview_only_even_with_plan_mapping(self):
+        from core.rules.rule_draft_backup import path_rule_copy
+
+        payload = json.loads(prepare_backup(book(), "complete").payload)
+        first, edited = payload["drafts"]["rules"]
+        survivor = {**edited, "id": C, "order": 7, "name": "独立路径草稿"}
+        # Raw file order may differ from the parsed book order.
+        payload["drafts"]["rules"] = [survivor, edited, first]
+        edited.update(target=C)
+        for value in (r"C:\Games\Render.EXE", r"c:\Ä\render.exe"):
+            with self.subTest(value=value):
+                edited["matches"] = [{"kind": "path", "value": value}]
+                backup = parse_backup(json.dumps(payload).encode())
+                self.assertNotEqual(backup.book.rules[1].matches[0].path, value)
+                self.assertEqual(backup.literal_path_orders, frozenset({7}))
+                self.assertIsNone(path_rule_copy(backup, 2, {A, B, C}))
+                self.assertIsNone(path_rule_copy(backup, 2, {A, B}, reviewed_plan_replacements={"target": A}))
+                self.assertEqual(path_rule_copy(backup, 7, {A, B}), backup.book.rules[2])
+                result = preview_migration(backup, type(backup.book)(4, ()), {A, B})
+                self.assertEqual(result["rows"][1]["issues"],
+                                 ["paths_unverified", "path_spelling_changed", "target_missing"])
+                self.assertNotIn("render.exe", repr(result).lower())
+                self.assertNotIn("games", repr(result).lower())
+
     def test_names_conflicting_inside_a_complete_backup_are_not_marked_ready(self):
         data = json.loads(prepare_backup(book(), "complete").payload)
         for rule, alias in zip(data["drafts"]["rules"], ("LocalName", "LOCALNAME")):
@@ -396,6 +438,119 @@ class DesktopBackupImportTests(unittest.TestCase):
         self.assertEqual(stored.rules[0], replace(original, id=stored.rules[0].id))
         self.assertEqual(self.file.read_bytes(), payload)
 
+    def test_full_path_native_append_redacts_preview_and_keeps_condition_unbound(self):
+        payload = json.loads(self.payload)
+        path = payload["drafts"]["rules"][1]
+        path.update(condition={"app_match": "foreground", "power": "battery"},
+                    target=C, restore="plan", restore_plan=B)
+        data = json.dumps(payload, ensure_ascii=False).encode()
+        self.file.write_bytes(data)
+        original = parse_backup(data).book.rules[1]
+        local = parse_backup(self.payload).book
+        local = replace(local, rules=(replace(local.rules[0], order=7),))
+        raw, stored = DraftRuleStore(self.draft).save(local, expected=None)
+
+        def preview():
+            view = self.api.preview_rule_draft_backup_import()
+            row = view["rows"][1]
+            self.assertTrue(row["path_mapping_available"])
+            self.assertNotIn("local_label", row)
+            self.assertNotIn("conditional_mapping_available", row)
+            self.assertNotIn("private", repr(view).lower())
+            self.assertNotIn("render.exe", repr(view).lower())
+            return view["load_review_id"]
+
+        with patch.object(self.api, "_native_rule_session_confirmation", return_value=False) as confirm:
+            self.assertEqual(self.api.save_path_rule_draft_backup(preview(), 2, {"target": A, "restore_plan": A})["reason"],
+                             "mapping_unverified")
+            confirm.assert_not_called()
+            token = preview()
+            self.assertEqual(self.api.save_path_rule_draft_backup(token, 2, {"target": A})["status"], "cancelled")
+            confirm.assert_called_once()
+        self.assertEqual(self.draft.read_bytes(), raw)
+        self.assertEqual(self.api.save_path_rule_draft_backup(token, 2, {"target": A})["reason"], "review_stale")
+
+        def hide_and_show(*_):
+            self.api._display_changed(False)
+            self.api._display_changed(True)
+            return True
+
+        with patch.object(self.api, "_native_rule_session_confirmation", side_effect=hide_and_show):
+            saved = self.api.save_path_rule_draft_backup(preview(), 2, {"target": A})
+            self.assertEqual(saved["reason"], "visible_local_window_required")
+        self.assertEqual(self.draft.read_bytes(), raw)
+
+        with patch.object(self.api, "_native_rule_session_confirmation", return_value=True) as confirm, \
+                patch("desktop.rules.rule_path_binding.hold_picked_executable") as bind:
+            saved = self.api.save_path_rule_draft_backup(preview(), 2, {"target": A})
+            bind.assert_not_called()
+            confirm.assert_called_once()
+            prompt = confirm.call_args.args[1]
+            self.assertIn(original.matches[-1].path, prompt)
+            self.assertIn("文件名：render.exe", prompt)
+            self.assertIn("应用在前台，仅电池", prompt)
+            self.assertIn(f"{C} → {A}", prompt)
+            self.assertIn("不会打开程序、绑定本机身份", prompt)
+        self.assertEqual(saved, {"status": "saved", "persisted": True, "activation_available": False, "count": 1})
+        value, book_after = DraftRuleStore(self.draft).read()
+        old_row, created = book_after.rules
+        self.assertEqual(old_row, stored.rules[0])
+        self.assertNotEqual(created.id, original.id)
+        self.assertEqual(created, replace(original, id=created.id, target=A, order=8))
+        self.assertTrue(all(match.binding is None for match in created.matches))
+        prefix, ending = raw.rsplit(b"]", 1)
+        self.assertTrue(value.startswith(prefix) and value.endswith(b"]" + ending))
+        self.assertEqual(self.file.read_bytes(), data)
+
+    def test_noncanonical_raw_path_is_never_offered_or_dispatched(self):
+        payload = json.loads(self.payload)
+        edited = payload["drafts"]["rules"][1]
+        edited["matches"] = [{"kind": "path", "value": r"C:\Private\Ä\Render.EXE"}]
+        with patch.object(self.api, "_native_rule_session_confirmation") as confirm:
+            for target, replacements in ((B, None), (C, {"target": A})):
+                with self.subTest(target=target):
+                    edited["target"] = target
+                    self.file.write_bytes(json.dumps(payload).encode())
+                    view = self.api.preview_rule_draft_backup_import()
+                    self.assertEqual(view["status"], "preview_ready")
+                    row = view["rows"][1]
+                    self.assertIn("path_spelling_changed", row["issues"])
+                    self.assertNotIn("path_save_available", row)
+                    self.assertNotIn("path_mapping_available", row)
+                    self.assertNotIn("private", repr(view).lower())
+                    self.assertNotIn("render.exe", repr(view).lower())
+                    # The safe filename row can have a ticket; it cannot speak for this row.
+                    ticket = view["load_review_id"]
+                    args = (ticket, 2) if replacements is None else (ticket, 2, replacements)
+                    self.assertEqual(self.api.save_path_rule_draft_backup(*args)["reason"], "backup_rule_not_loadable")
+                    self.assertFalse(self.draft.exists())
+                    confirm.assert_not_called()
+
+    def test_full_path_publication_unknown_does_not_replay_or_return_paths(self):
+        from core.rules import rule_book as store_module
+
+        # No mapping or condition is needed for a historical literal path rule.
+        expected = parse_backup(self.payload).book.rules[1]
+        view = self.api.preview_rule_draft_backup_import()
+        self.assertTrue(view["rows"][1]["path_save_available"])
+        ticket = view["load_review_id"]
+        original_write = store_module._write_reviewed_value
+
+        def publish(path, *args, **kwargs):
+            original_write(path, *args, **kwargs)
+            path.write_bytes(path.read_bytes() + b" ")
+
+        with patch.object(self.api, "_native_rule_session_confirmation", return_value=True), \
+                patch.object(store_module, "_write_reviewed_value", side_effect=publish):
+            result = self.api.save_path_rule_draft_backup(ticket, 2)
+        self.assertEqual(result["reason"], "draft_save_unconfirmed")
+        self.assertIsNone(result["persisted"])
+        self.assertNotIn("private", repr(result).lower())
+        self.assertEqual(self.api.save_path_rule_draft_backup(ticket, 2)["reason"], "review_stale")
+        _, stored = DraftRuleStore(self.draft).read()
+        created, = stored.rules
+        self.assertEqual(created, replace(expected, id=created.id, order=1))
+
     def test_conditional_publication_unknown_is_not_success_or_replayed(self):
         from contextlib import contextmanager
         from core.rules import rule_book as store_module
@@ -565,8 +720,10 @@ class DesktopBackupImportTests(unittest.TestCase):
                 if condition == "id":
                     DraftRuleStore(self.draft).save(book(), expected=None)
                 elif condition == "title":
+                    source["drafts"]["rules"] = source["drafts"]["rules"][:1]
                     source["drafts"]["rules"][0]["name"] = r"C:\Private\old name"
                 else:
+                    source["drafts"]["rules"] = source["drafts"]["rules"][:1]
                     source["drafts"]["rules"][0]["restore_plan"] = C
                 self.file.write_bytes(json.dumps(source).encode())
                 view = self.api.preview_rule_draft_backup_import()

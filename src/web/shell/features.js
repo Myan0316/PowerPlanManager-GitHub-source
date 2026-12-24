@@ -164,6 +164,7 @@ function presetPanel(back = null) {
     create.className = "primary";
     actions.append(actionButton("重新预览", async () => { await update(false, false); await preview(false); }), create);
     scroll.append(fields, summary, list);
+    if (!back) appendOnlinePresetSamples(scroll);
     body.append(scroll, actions);
     async function preview(reset) {
       create.disabled = true;

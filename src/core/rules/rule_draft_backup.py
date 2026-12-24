@@ -2,6 +2,7 @@
 from collections import Counter
 from dataclasses import dataclass, field, replace
 import json
+import unicodedata
 
 from core.common.app_settings import validate_autoswitch
 from core.rules.rule_book import MAX_RULES, RuleBook, _unique, migrate_legacy, parse_book, to_object
@@ -37,6 +38,7 @@ class InvalidBackup(ValueError):
 class ImportedBackup:
     scope: str
     book: RuleBook = field(repr=False)
+    literal_path_orders: frozenset[int] = field(repr=False)
 
 
 def prepare_backup(book, scope):
@@ -89,7 +91,17 @@ def parse_backup(raw):
     if scope == "redacted" and any(rule.name != f"规则 {rule.order}" or any(m.path for m in rule.matches)
                                    for rule in book.rules):
         raise InvalidBackup("invalid_backup")
-    return ImportedBackup(scope, book)
+    # The normal rule parser case-normalizes paths. A migrated path must
+    # instead be provably identical to the text in the selected backup.
+    # Keep only eligible row numbers, not a second copy of private path text.
+    source_paths = {
+        row["order"]: tuple(match["value"] for match in row["matches"] if match["kind"] == "path")
+        for row in wrapper["drafts"]["rules"]
+    }
+    literal_paths = frozenset(rule.order for rule in book.rules if source_paths[rule.order]
+                              and source_paths[rule.order] == tuple(
+                                  match.path for match in rule.matches if match.path is not None))
+    return ImportedBackup(scope, book, literal_paths)
 
 
 def preview_migration(backup, local_book, verified_plan_ids):
@@ -120,6 +132,8 @@ def preview_migration(backup, local_book, verified_plan_ids):
             issues.append("no_application")
         if path_count:
             issues.append("paths_unverified")
+            if rule.order not in backup.literal_path_orders:
+                issues.append("path_spelling_changed")
         if target != "verified":
             issues.append("target_" + target)
         if restore not in ("previous", "verified"):
@@ -163,6 +177,29 @@ def conditional_rule_copy(backup, order, verified_plan_ids, *, reviewed_plan_rep
             or rule.target not in verified_plan_ids
             or (rule.restore == "previous" and rule.restore_plan is not None)
             or (rule.restore == "plan" and rule.restore_plan not in verified_plan_ids)):
+        return None
+    return rule
+
+
+def path_rule_copy(backup, order, verified_plan_ids, *, reviewed_plan_replacements=None):
+    """Keep a complete backup's literal path matches, without local identity."""
+    rule = next((rule for rule in backup.book.rules if rule.order == order), None)
+    if rule is not None and reviewed_plan_replacements is not None:
+        rule = replace(rule, target=reviewed_plan_replacements.get("target", rule.target),
+                       restore_plan=reviewed_plan_replacements.get("restore_plan", rule.restore_plan))
+    if (backup.scope != "complete" or order not in backup.literal_path_orders or rule is None or rule.enabled
+            or not any(match.path is not None for match in rule.matches)
+            or any(match.binding is not None for match in rule.matches)
+            or not verified_plan_ids or rule.target not in verified_plan_ids
+            or (rule.restore == "previous" and rule.restore_plan is not None)
+            or (rule.restore == "plan" and rule.restore_plan not in verified_plan_ids)):
+        return None
+    # Never abbreviate untrusted path text in the native confirmation. Bound
+    # this ordinary dialog to a readable amount and reject invisible controls.
+    literals = (rule.name, *(match.path if match.path is not None else match.name for match in rule.matches))
+    if (len(rule.matches) > 8 or sum(map(len, literals)) > 600
+            or any(unicodedata.category(char).startswith("C") or unicodedata.category(char) in ("Zl", "Zp")
+                   for value in literals for char in value)):
         return None
     return rule
 

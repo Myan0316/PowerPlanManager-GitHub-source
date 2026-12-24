@@ -658,6 +658,20 @@ class PlanApi:
 
         return ReadOnlyQueries().list_power_settings(resolve_guid(plan_id))
 
+    def list_online_preset_samples_locally(self):
+        from core.power.online_preset_samples import list_samples
+
+        return list_samples()
+
+    def preview_online_preset_sample_locally(self, sample_id, side):
+        from desktop.power.online_preset_sample_preview import preview
+
+        epoch = self._visible_desktop_epoch()
+        if epoch is None:
+            return {"status": "unavailable"}
+        report = preview(sample_id, side)
+        return report if self._visible_desktop_epoch() == epoch else {"status": "unavailable"}
+
     def _visible_desktop_epoch(self):
         with self._desktop_visibility_lock:
             return None if self._closing or not self._desktop_visible else self._desktop_visibility_epoch
@@ -1325,6 +1339,12 @@ class PlanApi:
         """Native confirmation for one exact stopped rule with conditions."""
         return self._rule_backup.save_import_batch(
             review_id, [order], conditional=True, choices=choices, native_confirm=self._native_rule_session_confirmation,
+            read_inventory=power_plans.list_plans, inventory_allowed=lambda: self._unknown_state is False)
+
+    def save_path_rule_draft_backup(self, review_id, order, choices=None):
+        """Native confirmation for one stopped literal path rule, with no machine binding."""
+        return self._rule_backup.save_import_batch(
+            review_id, [order], full_path=True, choices=choices, native_confirm=self._native_rule_session_confirmation,
             read_inventory=power_plans.list_plans, inventory_allowed=lambda: self._unknown_state is False)
 
     def move_auto_rule_draft(self, rule_id, direction, expected_revision):
