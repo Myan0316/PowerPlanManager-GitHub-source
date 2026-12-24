@@ -831,6 +831,8 @@ const parameterEditor = (() => {
           else preview();
         }
       } else if (e.key === "Escape") {
+        // The enhanced native picker owns Escape while open, not editor navigation.
+        if (CSS.supports("selector(select:open)") && document.querySelector("select:open")) return;
         e.preventDefault();
         if (page.search) { el("search").value = ""; search(); }
         else back();

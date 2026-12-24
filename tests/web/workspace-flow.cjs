@@ -759,10 +759,29 @@ function geometry(scale) {
         assert.equal(await ruleSwitch.isChecked(),false);
         await dropdown.focus();
         assert.equal(await dropdown.evaluate(n => getComputedStyle(n).transitionDuration.split(",")[0]),enabled ? "0.14s" : "0s");
-        await motion.keyboard.press("ArrowDown");
-        assert.equal(await dropdown.evaluate(n => n.selectedIndex),1);
-        await motion.keyboard.press("Home");
-        assert.equal(await dropdown.evaluate(n => n.selectedIndex),0);
+        if (await dropdown.evaluate(n => getComputedStyle(n).appearance === "base-select")) {
+          // Chromium's native customizable picker opens before choosing. No
+          // app-level input emulation or implicit commit while navigating.
+          await motion.keyboard.press("ArrowDown");
+          await motion.waitForFunction(() => el("rule-target-plan").matches(":open"));
+          assert.equal(await dropdown.evaluate(n => n.selectedIndex),0);
+          await motion.keyboard.press("ArrowDown");
+          await motion.keyboard.press("Enter");
+          await motion.waitForFunction(() => !el("rule-target-plan").matches(":open"));
+          assert.equal(await dropdown.evaluate(n => n.selectedIndex),1);
+          await dropdown.focus();
+          await motion.keyboard.press("ArrowDown");
+          await motion.waitForFunction(() => el("rule-target-plan").matches(":open"));
+          await motion.keyboard.press("Home");
+          await motion.keyboard.press("Enter");
+          await motion.waitForFunction(() => !el("rule-target-plan").matches(":open"));
+          assert.equal(await dropdown.evaluate(n => n.selectedIndex),0);
+        } else {
+          await motion.keyboard.press("ArrowDown");
+          assert.equal(await dropdown.evaluate(n => n.selectedIndex),1);
+          await motion.keyboard.press("Home");
+          assert.equal(await dropdown.evaluate(n => n.selectedIndex),0);
+        }
         const beforeDisclosure = await motion.evaluate(() => fixture.disclosureStarts);
         await summary.focus();
         await motion.keyboard.press("Enter");
@@ -1758,6 +1777,26 @@ function geometry(scale) {
     const seconds = builder.getByLabel("时间（整数秒）");
     const manual = builder.getByLabel("模拟手动选择电源计划（可选）");
     const pick = name => builder.getByLabel(name,{exact:true});
+    // A supported native animated select owns the first Escape. The sequence
+    // retains its draft steps until the second explicit Escape dismisses it.
+    if (await selector.evaluate(n => getComputedStyle(n).appearance === "base-select")) {
+      await pick("render.exe").check();
+      await append.click();
+      const selectedStep = await selector.inputValue();
+      await selector.click();
+      await seq.waitForFunction(() => document.querySelector("#preferences select:open") !== null);
+      await seq.keyboard.press("Escape");
+      await seq.waitForFunction(() => document.querySelector("#preferences select:open") === null);
+      assert.equal(await builder.isVisible(), true);
+      assert.equal(await selector.inputValue(), selectedStep);
+      assert.equal(await seconds.inputValue(), "5");
+      assert.equal(await pick("render.exe").isChecked(), true);
+      await seq.keyboard.press("Escape");
+      await builder.waitFor({state:"hidden"});
+      assert.equal(await entry.evaluate(n=>n===document.activeElement),true);
+      await entry.click();
+      await start.waitFor();
+    }
     await pick("render.exe").check();
     await append.click();
     assert.equal(await seconds.inputValue(),"5");
@@ -1919,6 +1958,13 @@ function geometry(scale) {
     await append.click();
     await foreground.focus();
     await seq.keyboard.press("ArrowUp");
+    if (await foreground.evaluate(n => getComputedStyle(n).appearance === "base-select")) {
+      await seq.waitForFunction(() => document.querySelector("#preferences select:open") !== null);
+      assert.equal(await foreground.inputValue(),"game.exe");
+      await seq.keyboard.press("ArrowUp");
+      await seq.keyboard.press("Enter");
+      await seq.waitForFunction(() => document.querySelector("#preferences select:open") === null);
+    }
     assert.equal(await foreground.inputValue(),"@other");
     await append.click();
     await foreground.selectOption("game.exe");

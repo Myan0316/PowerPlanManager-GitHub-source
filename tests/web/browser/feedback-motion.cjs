@@ -157,6 +157,42 @@ function installBridge() {
       assert.equal(await p.locator("#setting-list").getAttribute("aria-busy"), "true");
       await release("snapshot");
       await p.waitForFunction(() => !el("setting-list").hasAttribute("aria-busy"));
+      if (width === 420) {
+        const category = p.locator("#category-select");
+        const original = await category.inputValue();
+        const supportsPicker = await p.evaluate(() =>
+          CSS.supports("appearance: base-select") && CSS.supports("selector(::picker(select))") &&
+          CSS.supports("overlay: auto") && CSS.supports("transition-behavior: allow-discrete"));
+        if (enabled && supportsPicker) {
+          assert.equal(await category.evaluate(n => getComputedStyle(n).appearance), "base-select");
+          // Chromium does not always bubble picker pseudo-element transition events.
+          // Observe the actual painted intermediate and terminal computed styles.
+          const trackPicker = () => p.evaluate(() => {
+            const samples = window.pickerSamples = [];
+            const collect = () => {
+              if (window.pickerSamples !== samples || samples.length >= 120) return;
+              const n = el("category-select");
+              const css = getComputedStyle(n, "::picker(select)");
+              samples.push({open:n.matches(":open"), opacity:Number(css.opacity),
+                display:css.display, pointer:css.pointerEvents});
+              requestAnimationFrame(collect);
+            };
+            requestAnimationFrame(collect);
+          });
+          await trackPicker();
+          await category.click();
+          await p.waitForFunction(() => pickerSamples.some(s => s.open && s.opacity > 0 && s.opacity < 1) &&
+            pickerSamples.some(s => s.open && s.opacity === 1));
+          await trackPicker();
+          await p.keyboard.press("Escape");
+          await p.waitForFunction(() => pickerSamples.some(s => !s.open && s.opacity > 0 && s.opacity < 1 &&
+            s.pointer === "none") && pickerSamples.some(s => !s.open && s.display === "none")).catch(async err => { console.error(await p.evaluate(() => pickerSamples.slice(0,40))); throw err; });
+          assert.equal(await category.evaluate(n => n.matches(":open")), false);
+          assert.equal(await category.inputValue(), original);
+        } else {
+          assert.notEqual(await category.evaluate(n => getComputedStyle(n).appearance), "base-select");
+        }
+      }
       const ac = p.locator("#setting-list input[data-side=ac]");
       const dc = p.locator("#setting-list input[data-side=dc]");
       const ranges = p.locator("#setting-list input[type=range]");

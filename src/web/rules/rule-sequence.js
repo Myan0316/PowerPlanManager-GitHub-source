@@ -79,6 +79,7 @@ function appendRuleSequence(library, bridge, currentPlans) {
   library.addEventListener("toggle", () => { if (!library.open && !region.hidden) dismiss(false); });
   region.onkeydown = event => {
     if (event.key !== "Escape" || event.defaultPrevented) return;
+    if (CSS.supports("selector(select:open)") && region.querySelector("select:open")) return;
     event.preventDefault();
     event.stopPropagation();
     dismiss();

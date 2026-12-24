@@ -833,6 +833,7 @@ window.workspace = (() => {
     }
     document.addEventListener("keydown", e => {
       if (e.key !== "Escape" || working || e.defaultPrevented || document.querySelector("dialog[open]")) return;
+      if (CSS.supports("selector(select:open)") && document.querySelector("select:open")) return;
       if (scenario) { e.preventDefault(); cancelPreview(); }
       else if (screen === "monitor") el("back-monitor").click();
       else if (screen === "plans" && el("pro-view").dataset.pane === "plans") showDetail();
