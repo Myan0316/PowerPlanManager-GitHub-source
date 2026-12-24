@@ -38,6 +38,7 @@ _NATIVE = Lock()
 _DESCRIPTOR_LIMIT = 65536
 _OWNER_SYSTEM_ADMIN = frozenset(("S-1-5-18", "S-1-5-32-544"))
 _MUTATION = 0x500D0156  # generic all/write, owner/DACL/delete and file mutation incl. child deletion
+_REGISTRY_MUTATION = 0x500D0026  # registry set/create/link, generic write, owner/DACL/delete
 _READ_CONTROL = 0x00020000
 
 
@@ -105,7 +106,7 @@ def _sid(raw):
     return "-".join(map(str, ("S", 1, authority, *parts)))
 
 
-def _safe_descriptor(raw, sid):
+def _safe_descriptor(raw, sid, *, registry=False):
     """Require exact owner and a bounded self-relative DACL without outsider writers."""
     _needed(20 <= len(raw) <= _DESCRIPTOR_LIMIT)
     version, _, control, owner, _, _, dacl = struct.unpack_from("<BBH4I", raw)
@@ -119,12 +120,13 @@ def _safe_descriptor(raw, sid):
     _needed(end <= owner or end_owner <= dacl)
     allowed = _OWNER_SYSTEM_ADMIN | {sid}
     cursor = dacl + 8
+    mutation = _REGISTRY_MUTATION if registry else _MUTATION
     for _ in range(count):
         _needed(cursor + 8 <= end)
         kind, flags, length, mask = struct.unpack_from("<BBHI", raw, cursor)
         _needed(kind in (0, 1) and 16 <= length <= end - cursor and not length & 3)
         ace_sid = _sid(raw[cursor + 8:cursor + length])
-        if kind == 0 and mask & _MUTATION:
+        if kind == 0 and mask & mutation:
             _needed(ace_sid in allowed or (ace_sid == "S-1-3-0" and bool(flags & 0x08)))
         cursor += length
     _needed(cursor <= end)
@@ -185,7 +187,8 @@ class _Windows:
                 and self.volume(handle, None, 0, None, None, None, filesystem, len(filesystem)) == 1
                 and filesystem.value == "NTFS")
 
-    def open_relative(self, parent, name, *, access=0x00100080, share=3, create=False, file=False):
+    def open_relative(self, parent, name, *, access=0x00100080, share=3, create=False, file=False,
+                      before_create=None):
         _needed(not _PENDING and type(name) is str and
                 ((parent is None and _ROOT.fullmatch(name) and not create and not file) or
                  (path._handle_valid(parent) and "\\" not in name and local._supported_spelling("C:\\" + name))))
@@ -196,6 +199,9 @@ class _Windows:
         attrs = _ObjectAttributes(C.sizeof(_ObjectAttributes), parent, C.pointer(wire), 0x1040, None, None)
         out, io = _HANDLE(), _io()
         flags = _NO_RECALL_REPARSE_SYNC | (0x40 if file else 0)
+        if create:
+            _needed(before_create is not None)
+            before_create()
         status = _complete(self.create(C.byref(out), access, C.byref(attrs), C.byref(io), None,
                                       0x80 if create else 0, share, 2 if create else 1, flags, None, 0),
                            out, io, attrs, wire, buffer)
@@ -211,9 +217,9 @@ class _Windows:
             return DirectoryRead(DirectoryReadStatus.UNSUPPORTED_OBJECT)
         return result
 
-    def descriptor(self, handle, sid):
+    def descriptor(self, handle, sid, *, registry=False):
         descriptor = _HANDLE()
-        rc = self.security(handle, 1, 5, None, None, None, None, C.byref(descriptor))
+        rc = self.security(handle, 4 if registry else 1, 5, None, None, None, None, C.byref(descriptor))
         if rc or not descriptor.value:
             # A failed status is not a documented owned allocation.
             _needed(False)
@@ -223,7 +229,7 @@ class _Windows:
             _needed(control & 0x8000)  # The bounded copy must be contiguous.
             length = self.descriptor_length(descriptor)
             _needed(20 <= length <= _DESCRIPTOR_LIMIT)
-            return _safe_descriptor(C.string_at(descriptor, length), sid)
+            return _safe_descriptor(C.string_at(descriptor, length), sid, registry=registry)
         finally:
             _needed(self.free(descriptor) is None)
 
