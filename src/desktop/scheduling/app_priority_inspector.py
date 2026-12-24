@@ -240,7 +240,7 @@ class PriorityInspector:
                                    manual._prepare_native_round)
 
     def change_affinity(self, view, index, *, restore, original=None, selected=None, expected_topology=None,
-                        scope=None, allowed=lambda: True):
+                        expected_image=None, apply_guard=None, scope=None, allowed=lambda: True):
         """Consume coordinates, not a PID, raw handle, or caller-issued mask."""
         from desktop.scheduling import local_manual_affinity as affinity
 
@@ -252,13 +252,17 @@ class PriorityInspector:
                 return dict(_UNKNOWN)
             if before == after or after & ~before:
                 return dict(_UNKNOWN)
-            request = before, after, expected_topology
+            request = before, after, expected_topology, expected_image, apply_guard
 
         def prepare(handle, row, identity, gate):
-            if expected_topology is None:
-                return affinity._prepare_native_round(handle, row, identity, *request[:2], gate)
-            return affinity._prepare_native_round(handle, row, identity, *request[:2], gate,
-                                                  expected_topology=expected_topology)
+            reviewed = {}
+            if expected_topology is not None:
+                reviewed["expected_topology"] = expected_topology
+            if expected_image is not None:
+                reviewed["expected_image"] = expected_image
+            if apply_guard is not None:
+                reviewed["apply_guard"] = apply_guard
+            return affinity._prepare_native_round(handle, row, identity, *request[:2], gate, **reviewed)
 
         return self._change_manual(view, index, restore, scope, allowed, "affinity", request, prepare)
 
@@ -378,7 +382,7 @@ class PriorityInspector:
         return self._observe(view, index, lambda _api, handle: observe_hard_affinity(handle),
                              scope=scope, allowed=allowed)
 
-    def observe_scheduling_preset_target(self, view, index, *, scope, allowed):
+    def observe_scheduling_preset_target(self, view, index, *, scope, allowed, with_application=False):
         """Bind one read-only local preset to the native selected-window snapshot."""
         from core.scheduling.cpu_topology import get_cpu_topology
         from core.scheduling.process_hard_affinity import observe_hard_affinity
@@ -397,7 +401,16 @@ class PriorityInspector:
             numbers = mask["allowed_logical_processors"]
             if not numbers or not set(numbers) <= set(active):
                 return dict(_UNKNOWN)
-            return {"status": "available", "topology": topology, "allowed": numbers, "priority": priority}
+            result = {"status": "available", "topology": topology, "allowed": numbers, "priority": priority}
+            if with_application:
+                from desktop.scheduling.scheduling_application_identity import observe_selected_application
+
+                _, _, row, identity = self._rows[index]
+                proof = observe_selected_application(handle, row, identity)
+                if proof is None:
+                    return dict(_UNKNOWN)
+                result["executable"], result["native_path"] = proof
+            return result
 
         return self._observe(view, index, snapshot, scope=scope, allowed=allowed, include_app=True)
 

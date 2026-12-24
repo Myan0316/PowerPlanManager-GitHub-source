@@ -413,10 +413,13 @@ class PlanApi:
             if not _ENABLE_MANUAL_AFFINITY:
                 return {"status": "read_only"}
             try:
-                topology = SchedulingPresets(self).affinity_source(view, index, original, selected, preset)
+                topology, application, source = SchedulingPresets(self).affinity_source(view, index, original, selected, preset)
             except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
                 return {"status": "changed_or_unavailable"}
             reviewed = {"expected_topology": topology}
+            if application is not None:
+                reviewed["expected_image"] = application
+                reviewed["apply_guard"] = source
         return self._priority_inspector.change_affinity(
             view, index, restore=False, original=original, selected=selected, scope=epoch, allowed=allowed, **reviewed)
 
@@ -465,6 +468,10 @@ class PlanApi:
     def save_cpu_scheduling_preset_locally(self, view, index, revision, request):
         from desktop.scheduling.local_scheduling_presets import call
         return call(self, "save", view, index, revision, request)
+
+    def bind_cpu_scheduling_preset_application_locally(self, view, index, key, revision, enabled):
+        from desktop.scheduling.local_scheduling_presets import call
+        return call(self, "bind", view, index, key, revision, enabled)
 
     def remove_cpu_scheduling_preset_locally(self, key, revision):
         from desktop.scheduling.local_scheduling_presets import call

@@ -7,6 +7,7 @@ RetainedPriorityPort. There is no automatic restore, retry, PID route or UI
 caller; release remains gated pending ordinary Windows validation.
 """
 
+from contextlib import nullcontext
 import ctypes as C
 from math import isfinite
 import ntpath
@@ -37,9 +38,10 @@ class _ManualRound:
     """At most one manual apply and one separately confirmed manual restore."""
 
     def __init__(self, port, allowed, *, clock=monotonic, timer=Timer,
-                 original=Priority.NORMAL, applied=Priority.BELOW_NORMAL):
+                 original=Priority.NORMAL, applied=Priority.BELOW_NORMAL, apply_guard=None):
         self._port, self._allowed, self._clock = port, allowed, clock
         self._original, self._applied = original, applied
+        self._apply_guard = apply_guard or nullcontext
         self._lock = Lock()
         self._phase = "apply"
         self._busy = False
@@ -109,15 +111,21 @@ class _ManualRound:
                     return "cancelled"
                 if decision is not True:
                     return self._ending("confirmation_unavailable")
-                if self._port.observe() != expected:
-                    return self._ending("changed_or_unavailable")
-                if not self._live():
-                    return self._ending("unavailable")
-                # No external atomic compare-and-set guarantee. One call only.
-                wrote_maybe = True
-                self._phase = "mutation_unconfirmed"
-                if self._port.set_value(wanted) is not True or self._port.observe() != wanted:
-                    return self._ending("write_unconfirmed", dispatched=True)
+                # Only a saved bound application uses the source guard.
+                # Restoration is still an undo of this held process round,
+                # even if the user has since edited or deleted the preset.
+                with (self._apply_guard() if phase == "apply" else nullcontext()) as source_current:
+                    if self._port.observe() != expected:
+                        return self._ending("changed_or_unavailable")
+                    if source_current is not None and source_current() is not True:
+                        return self._ending("changed_or_unavailable")
+                    if not self._live():
+                        return self._ending("unavailable")
+                    # No external atomic compare-and-set guarantee. One call only.
+                    wrote_maybe = True
+                    self._phase = "mutation_unconfirmed"
+                    if self._port.set_value(wanted) is not True or self._port.observe() != wanted:
+                        return self._ending("write_unconfirmed", dispatched=True)
                 if phase == "restore":
                     return self._ending("restored", dispatched=True)
                 self._phase = "restore"

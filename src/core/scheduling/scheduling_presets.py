@@ -82,19 +82,26 @@ def _ordinary(info, predicate):
 
 
 def _record(record):
-    if (type(record) is not dict or set(record) != {"id", "name", "app", "topology", "kind", "processors"}
+    fields = {"id", "name", "app", "topology", "kind", "processors"}
+    if (type(record) is not dict or set(record) not in (fields, fields | {"executable"})
             or type(record["id"]) is not str or not _ID.fullmatch(record["id"])
             or type(record["topology"]) is not str or not _KEY.fullmatch(record["topology"])
             or preset_name(record["name"]) != record["name"]
             or app_settings.validate_process_name(record["app"]) != record["app"]):
         raise PresetUnavailable("invalid_store")
     setting(record["kind"], record["processors"])
+    if "executable" in record and (record["kind"] != "affinity" or type(record["executable"]) is not str
+                                   or not _KEY.fullmatch(record["executable"])):
+        raise PresetUnavailable("invalid_store")
     return record
 
 
 def public(record):
     # Fingerprints are local verification details, not renderer input/output.
-    return {k: v for k, v in record.items() if k != "topology"}
+    fields = {k: v for k, v in record.items() if k not in {"topology", "executable"}}
+    if "executable" in record:
+        fields["application_bound"] = True
+    return fields
 
 
 class SchedulingPresetStore:

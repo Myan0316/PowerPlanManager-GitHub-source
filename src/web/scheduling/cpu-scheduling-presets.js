@@ -29,7 +29,9 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
   }
   function verifiedRecord(row) {
     return row && /^[a-f0-9]{32}$/.test(row.id) && typeof row.name === "string" &&
-      typeof row.app === "string" && ((row.kind === "affinity" && verifiedNumbers(row.processors)) ||
+      typeof row.app === "string" &&
+      (row.application_bound === undefined || (row.application_bound === true && row.kind === "affinity")) &&
+      ((row.kind === "affinity" && verifiedNumbers(row.processors)) ||
         (row.kind === "priority" && Array.isArray(row.processors) && row.processors.length === 0));
   }
   const supported = () => ["list", "review", "save", "remove"].every(k =>
@@ -38,7 +40,7 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
   const panel = el("details");
   panel.id = "cpu-scheduling-presets";
   panel.append(el("summary", "CPU 调度预设（仅本机）"),
-    el("p", "保存按应用文件名识别的选择，不会自动绑定核心、启动程序或调整正在运行的进程。重新使用前，需核对当前窗口和本机 CPU 拓扑。"));
+    el("p", "预设可与这一个本机程序绑定，方便之后再次使用。绑定不自动启动或调整进程；应用规则仍需选中当前程序并本机确认。"));
   const status = el("p");
   status.id = "cpu-scheduling-preset-status";
   status.setAttribute("role", "status");
@@ -141,12 +143,17 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
     rows.replaceChildren(...items.map(row => {
       const summary = row.kind === "affinity" ? "逻辑处理器 " + row.processors.join("、") : "低于正常优先级";
       const item = el("li");
-      item.append(el("p", row.name + " · " + row.app + " · " + summary));
+      const bound = row.application_bound === true;
+      item.append(el("p", row.name + " · " + row.app + " · " + summary +
+        (bound ? " · 已绑定本机程序（手动应用）" : "")));
       const review = button("核对并载入选择", () => reviewRow(row));
       const change = button("编辑预设", () => openEditor(row));
       const remove = button("删除预设", () => removeRow(row));
       review.dataset.needsTarget = change.dataset.needsTarget = "true";
-      for (const control of [review, change, remove]) {
+      const bind = row.kind === "affinity" && typeof api()?.bind_cpu_scheduling_preset_application_locally === "function"
+        ? button(bound ? "解除程序绑定" : "绑定所选程序", () => bindRow(row, !bound)) : null;
+      if (bind) bind.dataset.needsTarget = bound ? "false" : "true";
+      for (const control of [review, change, bind, remove].filter(Boolean)) {
         control.setAttribute("aria-label", control.textContent + " " + row.name);
         item.append(control);
       }
@@ -198,7 +205,8 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
         option.append(box, document.createTextNode(" " + n));
         return option;
       }));
-      supportNote.textContent = "此列表仅列所选进程本次允许的逻辑处理器，不能给应用分配更多核心。保存不会改动进程。";
+      supportNote.textContent = "此列表仅列所选进程本次允许的逻辑处理器，保存不会改动进程。" +
+        (row?.application_bound === true ? " 修改此预设会解除旧程序绑定；可再确认新的绑定。" : "");
       edit.hidden = false;
       name.focus();
       status.textContent = "";
@@ -220,12 +228,34 @@ window.attachSchedulingPresets = function ({dialog, anchor, api, visible, select
       preview.textContent = "已核对当前窗口与 CPU 拓扑：" + action + "。没有调整进程。";
       if (priority && focusPriority()) {
         status.textContent = "如要应用，请点击已聚焦的“调为低于正常”，再在本机确认。";
-      } else if (!priority && loadAffinityChoice(reply.allowed, preset.processors, {id:preset.id, revision})) {
-        status.textContent = "已将预设载入手动控件，尚未调整进程。可编辑选择，或点击“限制使用所选处理器”再确认。";
+      } else if (!priority && loadAffinityChoice(reply.allowed, preset.processors, {id:preset.id, revision},
+          preset.application_bound === true)) {
+        status.textContent = preset.application_bound === true
+          ? "已载入本机程序规则，尚未调整进程。点击“限制使用所选处理器”，在本机核对后确认。"
+          : "已将预设载入手动控件，尚未调整进程。可编辑选择，或点击“限制使用所选处理器”再确认。";
       } else {
         status.textContent = "当前未开放或暂不能调整，只核对预设，不会修改进程。";
       }
     }, true);
+  }
+  function bindRow(row, enabled) {
+    run(async (valid, context) => {
+      const reply = await api().bind_cpu_scheduling_preset_application_locally(
+        context?.view ?? null, context?.index ?? null, row.id, revision, enabled);
+      if (!valid()) { unknownWrite(); return; }
+      if (reply?.status === "saved") {
+        await load(valid);
+        if (valid() && !editorInvalid) status.textContent = enabled
+          ? "已绑定本机程序，没有调整进程。" : "已解除绑定，预设仍保留。";
+      } else if (reply?.status === "cancelled") status.textContent = "已取消，未保存绑定变更。";
+      else {
+        if (reply?.status === "changed") {
+          revision = undefined;
+          invalidateEditor("已存预设与打开编辑时的版本不同。");
+        } else if (reply?.status === "unconfirmed" || !Object.hasOwn(labels, reply?.status)) unknownWrite();
+        report(reply, "未能核对绑定结果，请先查看已存预设。");
+      }
+    }, enabled, true);
   }
   function removeRow(row) {
     run(async (valid) => {

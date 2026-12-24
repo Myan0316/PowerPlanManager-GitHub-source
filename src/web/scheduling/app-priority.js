@@ -79,7 +79,7 @@
   affinityStatus.setAttribute("aria-live", "polite");
   affinity.append(affinityTitle, affinityHelp, affinityChoices, restrict, restoreAffinity, affinityStatus);
   manual.after(affinity);
-  let affinityCapability = "read_only", originalNumbers, affinityInputs = [], affinityPresetProof;
+  let affinityCapability = "read_only", originalNumbers, affinityInputs = [], affinityPresetProof, affinityPresetBound = false;
   let setsCapability = "read_only";
   const setsEditor = window.createLocalCpuSetsEditor?.(affinity, manualButton, updateManual,
                                                      loadCpuSets, runManual);
@@ -164,6 +164,7 @@
 
   function showAffinityChoices(numbers) {
     affinityPresetProof = undefined;
+    affinityPresetBound = false;
     originalNumbers = numbers;
     const legend = document.createElement("legend");
     legend.textContent = "当前允许的组 0 逻辑处理器";
@@ -195,7 +196,7 @@
     const writeAffinity = affinityAvailable();
     const selected = selectedAffinityNumbers();
     affinity.hidden = !writeAffinity;
-    affinityChoices.disabled = !writeAffinity || blockedForNow || !!adjustment;
+    affinityChoices.disabled = !writeAffinity || blockedForNow || !!adjustment || affinityPresetBound;
     restrict.disabled = !writeAffinity || blockedForNow || (!!adjustment && adjustment.kind !== "affinity") ||
       adjustment?.applied === true || !originalNumbers || !selected.length || selected.length === originalNumbers.length;
     restoreAffinity.disabled = !writeAffinity || blockedForNow ||
@@ -530,14 +531,17 @@
     selection: () => !blocked && !manualPending && !readPending && currentView && list.value !== "" &&
       !list.selectedOptions[0]?.disabled ? {view: currentView, index: Number(list.value), generation} : null,
     focusPriority: () => { if (lower.hidden || lower.disabled) return false; lower.focus(); return true; },
-    loadAffinityChoice: (allowed, subset, proof) => {
+    loadAffinityChoice: (allowed, subset, proof, bound) => {
       if (!affinityAvailable() || blocked || manualBlocked || manualPending || readPending || adjustment ||
           !local() || !currentView || list.value === "" || list.selectedOptions[0]?.disabled ||
           subset.length >= allowed.length || subset.some(n => !allowed.includes(n))) return false;
       showAffinityChoices(allowed);
       affinityPresetProof = proof;
+      affinityPresetBound = bound === true;
       for (const {box} of affinityInputs) box.checked = subset.includes(Number(box.value));
-      affinityStatus.textContent = "已载入预设的逻辑处理器，可编辑。应用仍需单独点击并在本机确认。";
+      affinityStatus.textContent = affinityPresetBound
+        ? "已载入此程序的绑定规则。点击应用后，本机将再次核对并确认；要另选，请重新读取硬亲和性。"
+        : "已载入预设的逻辑处理器，可编辑。应用仍需单独点击并在本机确认。";
       updateManual();
       restrict.focus();
       return true;

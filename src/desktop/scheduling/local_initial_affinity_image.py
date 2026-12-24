@@ -24,6 +24,10 @@ class _Rejected(Exception):
     """One of the required observations was unavailable or unsupported."""
 
 
+class _CleanupUnconfirmed(OSError):
+    """A failed open could not account for all image handles."""
+
+
 class _Tag(C.Structure):
     _fields_ = [("attributes", _U32), ("tag", _U32)]
 
@@ -167,7 +171,7 @@ def _reject_reparse_before_descending(k, handle):
              and tag.attributes & _DIRECTORY)
 
 
-def _open_image(k, path):
+def _open_image(k, path, *, require_close=False):
     parsed = _split(path)
     if parsed is None:
         raise _Rejected()
@@ -191,7 +195,8 @@ def _open_image(k, path):
         _image_supported(k, handles[-1])
         return _Image(proof, handles)
     except BaseException:
-        _close(k, handles)
+        if not _close(k, handles) and require_close:
+            raise _CleanupUnconfirmed() from None
         raise
 
 

@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import support
 from core.scheduling.scheduling_presets import PresetUnavailable, SchedulingPresetStore
-from desktop.scheduling.local_scheduling_presets import SchedulingPresets
+from desktop.scheduling.local_scheduling_presets import BoundPresetSource, SchedulingPresets
 
 
 class SchedulingPresetsTests(unittest.TestCase):
@@ -42,7 +42,7 @@ class SchedulingPresetsTests(unittest.TestCase):
         review = self.session.review("view", 2, row["id"], first["revision"])
         self.assertEqual((review["status"], review["selection"]), ("reviewed", "manual_only"))
         proof = {"id": row["id"], "revision": first["revision"]}
-        self.assertEqual(self.session.affinity_source("view", 2, [0, 3], [0], proof), "a" * 64)
+        self.assertEqual(self.session.affinity_source("view", 2, [0, 3], [0], proof), ("a" * 64, None, None))
         with self.assertRaisesRegex(PresetUnavailable, "target_changed"):
             self.session.affinity_source("view", 2, [3], [3], proof)
         update = {**self.request(), "id": row["id"], "kind": "priority", "processors": []}
@@ -72,6 +72,32 @@ class SchedulingPresetsTests(unittest.TestCase):
         self.evidence["allowed"] = [0]
         with self.assertRaisesRegex(PresetUnavailable, "incompatible"):
             self.session.review("view", 2, identifier, result["revision"])
+
+    def test_confirmed_exact_application_binding_cannot_match_same_basename_elsewhere(self):
+        original = self.session.save("view", 2, "empty", self.request())
+        identifier = self.session.list()["items"][0]["id"]
+        self.evidence.update(executable="b" * 64, native_path=r"C:\Apps\editor.exe")
+        self.confirm.return_value = False
+        self.assertEqual(self.session.bind("view", 2, identifier, original["revision"], True)["status"], "cancelled")
+        self.assertEqual(self.session.list()["revision"], original["revision"])
+        self.confirm.return_value = True
+        bound = self.session.bind("view", 2, identifier, original["revision"], True)
+        self.assertIn(r"C:\Apps\editor.exe", self.confirm.call_args.args[1])
+        row = self.session.list()["items"][0]
+        self.assertIs(row["application_bound"], True)
+        self.assertNotIn("executable", row)
+        self.assertNotIn(b"Apps", self.store.path.read_bytes())
+        proof = {"id": identifier, "revision": bound["revision"]}
+        self.evidence.update(executable="c" * 64, native_path=r"C:\Elsewhere\editor.exe")
+        with self.assertRaisesRegex(PresetUnavailable, "target_changed"):
+            self.session.affinity_source("view", 2, [0, 3], [3], proof)
+        self.evidence.update(executable="b" * 64, native_path=r"C:\Apps\editor.exe")
+        self.assertEqual(self.session.affinity_source("view", 2, [0, 3], [3], proof), ("a" * 64, "b" * 64,
+                          BoundPresetSource(self.store.directory, identifier, bound["revision"])))
+        with self.assertRaisesRegex(PresetUnavailable, "target_changed"):
+            self.session.affinity_source("view", 2, [0, 3], [0], proof)
+        self.session.bind(None, None, identifier, bound["revision"], False)
+        self.assertNotIn("application_bound", self.session.list()["items"][0])
 
     def test_visibility_change_during_native_delete_prompt_preserves_bytes(self):
         result = self.session.save("view", 2, "empty", self.request())

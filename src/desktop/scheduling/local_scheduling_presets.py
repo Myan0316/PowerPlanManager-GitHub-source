@@ -1,8 +1,10 @@
 """Visible desktop-only preset management; does not implement a process writer."""
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from hashlib import sha256
 import json
+from pathlib import Path
 from uuid import uuid4
 
 from core.common import app_settings
@@ -15,6 +17,29 @@ def _ordinary_desktop():
     return elevation.is_process_elevated() is False
 
 
+@dataclass(frozen=True)
+class BoundPresetSource:
+    """Retained local source revision for one bound apply; never a renderer token."""
+    directory: Path
+    key: str
+    revision: str
+
+    @contextmanager
+    def __call__(self):
+        store = SchedulingPresetStore(self.directory)
+        # No lock while the user considers the native prompt. After consent,
+        # serialize with all cooperating preset mutators through dispatch.
+        # A non-cooperating local writer is outside this lock's guarantee.
+        with store._lock():
+            def current():
+                try:
+                    _, items = store.reviewed(self.revision)
+                except PresetUnavailable:
+                    return False
+                return any(row["id"] == self.key and "executable" in row for row in items)
+            yield current
+
+
 class SchedulingPresets:
     def __init__(self, api, store=SchedulingPresetStore, ordinary=_ordinary_desktop):
         self.api, self.store, self.ordinary = api, store, ordinary
@@ -23,11 +48,11 @@ class SchedulingPresets:
         epoch, visible = self.api._priority_view_gate()
         return epoch, lambda: visible() and self.ordinary()
 
-    def _observe(self, view, index, epoch, allowed):
+    def _observe(self, view, index, epoch, allowed, *, with_application=False):
         if not allowed():
             raise PresetUnavailable("unavailable")
         evidence = self.api._priority_inspector.observe_scheduling_preset_target(
-            view, index, scope=epoch, allowed=allowed)
+            view, index, scope=epoch, allowed=allowed, with_application=with_application)
         if evidence.get("status") != "available" or not allowed():
             raise PresetUnavailable("unavailable")
         if app_settings.validate_process_name(evidence["app"]) != evidence["app"]:
@@ -66,7 +91,8 @@ class SchedulingPresets:
     def target(self, view, index):
         epoch, allowed = self._gate()
         evidence = self._observe(view, index, epoch, allowed)
-        return {**{k: v for k, v in evidence.items() if k != "topology"}, "snapshot": self._snapshot(evidence)}
+        return {**{k: evidence[k] for k in ("status", "app", "allowed", "priority")},
+                "snapshot": self._snapshot(evidence)}
 
     def list(self):
         _, allowed = self._gate()
@@ -84,17 +110,18 @@ class SchedulingPresets:
         store = self.store()
         before, items = store.reviewed(revision)
         record = self._selected(items, key)
-        evidence = self._observe(view, index, epoch, allowed)
-        if record["app"] != evidence["app"] or record["topology"] != evidence["topology"]:
+        evidence = self._observe(view, index, epoch, allowed, with_application="executable" in record)
+        if (record["app"] != evidence["app"] or record["topology"] != evidence["topology"]
+                or record.get("executable") != evidence.get("executable")):
             raise PresetUnavailable("target_changed")
         self._compatible(evidence, record["kind"], record["processors"])
         if store.read()[0] != before or not allowed():
             raise PresetUnavailable("changed")
-        return record, evidence
+        return record, evidence, store.directory
 
     def review(self, view, index, key, revision):
         """Review never dispatches writes; manual selection remains separate."""
-        record, evidence = self._reviewed(view, index, key, revision)
+        record, evidence, _ = self._reviewed(view, index, key, revision)
         return {"status": "reviewed", "preset": public(record), "allowed": evidence["allowed"],
                 "selection": "manual_only"}
 
@@ -102,13 +129,53 @@ class SchedulingPresets:
         """Recheck the saved source, held target and topology before native admission."""
         if type(proof) is not dict or set(proof) != {"id", "revision"}:
             raise PresetUnavailable("unavailable")
-        record, evidence = self._reviewed(view, index, proof["id"], proof["revision"])
+        record, evidence, directory = self._reviewed(view, index, proof["id"], proof["revision"])
         if (record["kind"] != "affinity" or setting("affinity", original) != evidence["allowed"]):
             raise PresetUnavailable("target_changed")
-        # A human may edit the loaded CPU choices before the normal native
-        # confirmation; selected numbers need not equal the saved subset.
+        # Generic presets remain editable drafts. Exact application rules
+        # replay only the specifically approved mask, not a modified policy.
         self._compatible(evidence, "affinity", selected)
-        return evidence["topology"]
+        if "executable" in record and selected != record["processors"]:
+            raise PresetUnavailable("target_changed")
+        source = BoundPresetSource(directory, record["id"], proof["revision"]) if "executable" in record else None
+        return evidence["topology"], record.get("executable"), source
+
+    def bind(self, view, index, key, revision, enabled):
+        """Pair one exact saved affinity preset with one manually chosen executable."""
+        epoch, allowed = self._gate()
+        if type(enabled) is not bool or not allowed():
+            raise PresetUnavailable("unavailable")
+        with self.api._exclusive():
+            store = self.store()
+            before, items = store.reviewed(revision)
+            record = self._selected(items, key)
+            if record["kind"] != "affinity" or ("executable" in record) is enabled:
+                raise PresetUnavailable("changed")
+            if enabled:
+                evidence = self._observe(view, index, epoch, allowed, with_application=True)
+                if (record["app"] != evidence["app"] or record["topology"] != evidence["topology"]
+                        or "executable" not in evidence or "native_path" not in evidence):
+                    raise PresetUnavailable("target_changed")
+                self._compatible(evidence, record["kind"], record["processors"])
+                cpus = "、".join(map(str, record["processors"]))
+                title = "绑定此程序的 CPU 调度规则"
+                text = (f'将预设“{record["name"]}”（组 0：{cpus}）绑定到这个本机程序？\n\n'
+                        f'{evidence["native_path"]}\n\n'
+                        "只保存绑定，不修改进程。之后需要选中这个程序，手动载入并再次在本机确认。"
+                        "程序更新后，旧绑定可能不再可用。")
+            else:
+                title = "解除本机程序绑定"
+                text = f'解除“{record["name"]}”的精确程序绑定？预设仍保留，不修改运行中的进程。'
+            if not allowed():
+                raise PresetUnavailable("unavailable")
+            if not self.api._native_rule_session_confirmation(title, text):
+                return {"status": "cancelled"}
+            if enabled and self._observe(view, index, epoch, allowed, with_application=True) != evidence:
+                raise PresetUnavailable("target_changed")
+            updated = {**record, "executable": evidence["executable"]} if enabled else {
+                k: v for k, v in record.items() if k != "executable"}
+            items[items.index(record)] = updated
+            return store.save(before, items, publish_guard=lambda: self._publication(allowed))
 
     def save(self, view, index, revision, request):
         if type(request) is not dict or set(request) != {"id", "name", "kind", "processors", "snapshot"}:
@@ -167,4 +234,4 @@ def call(api, action, *args):
         return {"status": str(error) if str(error) in known else "unavailable"}
     except (AttributeError, OSError, RuntimeError, ValueError, TypeError, KeyError, RecursionError):
         # A storage exception may follow publication; never retry blindly.
-        return {"status": "unconfirmed" if action in {"save", "remove"} else "unavailable"}
+        return {"status": "unconfirmed" if action in {"save", "remove", "bind"} else "unavailable"}

@@ -54,10 +54,12 @@ class _Native(manual._Native):
 
 
 class _HeldAffinity(manual._HeldWriter):
-    def __init__(self, native, handle, row, identity, caller, path, original, chosen):
+    def __init__(self, native, handle, row, identity, caller, path, original, chosen, application=None):
         super().__init__(native, handle, row, identity, caller, path)
         self.original = original
         self.applied = (chosen, *original[1:])
+        self._application = application
+        self._application_closed = True
 
     def observe(self):
         h = self._handle
@@ -65,8 +67,24 @@ class _HeldAffinity(manual._HeldWriter):
                 or self.native.identity(h, self._row) != self._identity
                 or self.native.eligible(h, self._caller, self._identity[0]) != self._path):
             return None
+        if self._application is not None and not self._application.verify(h):
+            return None
         result = self.native.snapshot(h)
         return result if self.native.identity(h, self._row) == self._identity else None
+
+    def close(self):
+        application, self._application = self._application, None
+        if application is not None:
+            self._application_closed = False
+            try:
+                self._application_closed = application.close() is True
+            finally:
+                if not self._application_closed:
+                    manual._NATIVE_CLEANUP_UNCONFIRMED.set()
+                process_closed = super().close()
+        else:
+            process_closed = super().close()
+        return process_closed and self._application_closed
 
     def confirm(self, phase):
         before, after = (self.applied, self.original) if phase == "restore" else (self.original, self.applied)
@@ -76,7 +94,8 @@ class _HeldAffinity(manual._HeldWriter):
         return self._handle is not None and self.native._set_mask(self._handle, snapshot[0]) == 1
 
 
-def _open_one(native, held_read, row, identity, original, chosen, allowed, *, expected_topology=None):
+def _open_one(native, held_read, row, identity, original, chosen, allowed, *, expected_topology=None,
+              expected_image=None):
     if (type(identity) is not ProcessIdentity or not manual._owned(held_read)
             or type(row) is not tuple or len(row) != 5 or row[2] != identity.pid
             or not 0 < chosen < original or chosen & ~original
@@ -96,24 +115,37 @@ def _open_one(native, held_read, row, identity, original, chosen, allowed, *, ex
         # the exact fresh snapshot this native writer will carry to confirmation.
         if topology_key(snapshot[2])[0] != expected_topology:
             return None
-    handle = native.open(manual._WRITE_ACCESS, False, identity.pid)
-    if not manual._owned(handle) or handle == held_read:
-        return None
-    port = _HeldAffinity(native, handle, row, expected, caller, path, snapshot, chosen)
+    application = None
     try:
-        if (native.identity(held_read, row) == expected and port.observe() == snapshot
-                and allowed() is True):
-            return port
-    except BaseException:
+        if expected_image is not None:
+            from desktop.scheduling.scheduling_application_identity import ApplicationImage
+
+            application = ApplicationImage(native, held_read, path)
+            if application.fingerprint != expected_image or allowed() is not True:
+                return None
+        handle = native.open(manual._WRITE_ACCESS, False, identity.pid)
+        if not manual._owned(handle) or handle == held_read:
+            return None
+        port = _HeldAffinity(native, handle, row, expected, caller, path, snapshot, chosen, application)
+        application = None  # The same writer round now owns and closes the lease.
+        try:
+            if (native.identity(held_read, row) == expected and port.observe() == snapshot
+                    and allowed() is True):
+                return port
+        except BaseException:
+            if not port.close():
+                raise OSError("manual affinity handle release unconfirmed")
+            raise
         if not port.close():
             raise OSError("manual affinity handle release unconfirmed")
-        raise
-    if not port.close():
-        raise OSError("manual affinity handle release unconfirmed")
-    return None
+        return None
+    finally:
+        if application is not None and not application.close():
+            raise OSError("manual affinity image release unconfirmed")
 
 
-def _prepare_native_round(held_read, row, identity, original, chosen, allowed, *, expected_topology=None):
+def _prepare_native_round(held_read, row, identity, original, chosen, allowed, *, expected_topology=None,
+                          expected_image=None, apply_guard=None):
     if (not _ENABLE_MANUAL_AFFINITY or manual._NATIVE_CLEANUP_UNCONFIRMED.is_set()
             or not manual._NATIVE_ROUND.acquire(blocking=False)):
         return None
@@ -122,11 +154,12 @@ def _prepare_native_round(held_read, row, identity, original, chosen, allowed, *
         if manual._NATIVE_CLEANUP_UNCONFIRMED.is_set():
             return None
         port = _open_one(_Native(), held_read, row, identity, original, chosen, allowed,
-                         expected_topology=expected_topology)
+                         expected_topology=expected_topology, expected_image=expected_image)
         if port is None:
             return None
         port._release_slot = manual._NATIVE_ROUND.release
-        return manual._ManualRound(port, allowed, original=port.original, applied=port.applied)
+        return manual._ManualRound(port, allowed, original=port.original, applied=port.applied,
+                                   apply_guard=apply_guard)
     except BaseException:
         if port is not None and not port.close():
             raise OSError("manual affinity handle release unconfirmed")

@@ -333,8 +333,16 @@ function fixture(affinityEnabled) {
     await enabled.evaluate(() => {
       const api = window.pywebview.api;
       const preset = {id:"a".repeat(32), app:"same.exe", name:"后台编译", kind:"affinity", processors:[63]};
+      let revision = "1".repeat(64);
+      priorityResultsAudit.applicationBindings = [];
+      api.bind_cpu_scheduling_preset_application_locally = async (view, index, id, seen, bind) => {
+        priorityResultsAudit.applicationBindings.push([view, index, id, seen, bind]);
+        preset.application_bound = true;
+        revision = "2".repeat(64);
+        return {status:"saved", revision};
+      };
       api.cpu_scheduling_preset_target_locally = async () => ({status:"unavailable"});
-      api.list_cpu_scheduling_presets_locally = async () => ({status:"ready", revision:"1".repeat(64), items:[preset]});
+      api.list_cpu_scheduling_presets_locally = async () => ({status:"ready", revision, items:[preset]});
       api.save_cpu_scheduling_preset_locally = api.remove_cpu_scheduling_preset_locally =
         async () => { throw Error("unexpected preset file write"); };
       api.review_cpu_scheduling_preset_locally = async () =>
@@ -356,6 +364,31 @@ function fixture(affinityEnabled) {
     await local.getByText(/已取消，没有执行这次调整/).waitFor();
     assert.deepEqual(await enabled.evaluate(() => priorityResultsAudit.calls.at(-1)), [
       "restrict","view3",0,[0,7,63],[7,63],{id:"a".repeat(32),revision:"1".repeat(64)},
+    ]);
+    // Binding and loading a persistent exact-application rule remain
+    // nonmutating. Only a separate native confirmed action uses its mask.
+    await local.getByRole("button", {name:"重新扫描窗口"}).click();
+    await local.locator("#priority-app").selectOption("0");
+    await presets.getByRole("button", {name:"绑定所选程序 后台编译"}).click();
+    await presets.getByText(/已绑定本机程序（手动应用）/).waitFor();
+    assert.deepEqual(await enabled.evaluate(() => priorityResultsAudit.applicationBindings), [
+      ["view4",0,"a".repeat(32),"1".repeat(64),true],
+    ]);
+    await presets.getByRole("button", {name:"核对并载入选择 后台编译"}).click();
+    await local.getByText(/已载入此程序的绑定规则/).waitFor();
+    const pinned = local.getByRole("checkbox", {name:"逻辑处理器 63"});
+    assert.equal(await pinned.isChecked(), true);
+    assert.equal(await pinned.isDisabled(), true);
+    assert.equal(await enabled.evaluate(() => priorityResultsAudit.calls.length), 7);
+    await apply.click();
+    await finish(7, {status:"applied"});
+    await local.getByText(/已核对所选进程掩码/).waitFor();
+    await restore.click();
+    await finish(8, {status:"restored"});
+    await local.getByText("已核对恢复原进程掩码。").waitFor();
+    assert.deepEqual((await enabled.evaluate(() => priorityResultsAudit.calls)).slice(-2), [
+      ["restrict","view4",0,[0,7,63],[63],{id:"a".repeat(32),revision:"2".repeat(64)}],
+      ["restore","view4",0],
     ]);
     assert.deepEqual(errors, []);
     await enabled.close();

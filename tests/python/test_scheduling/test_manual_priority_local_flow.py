@@ -255,6 +255,97 @@ class ManualAffinityLocalFlowTests(unittest.TestCase):
         self.assertEqual(loaded, {"status": "applied"})
         self.native._set_mask.assert_called_once_with(1001, self.subset)
 
+    def test_bound_rule_pins_image_and_rejects_changed_proof_before_dispatch(self):
+        from desktop.scheduling import scheduling_application_identity as binding
+
+        pinned = Mock(fingerprint="b" * 64)
+        pinned.close.return_value = True
+        args = {"restore": False, "original": [0, 2, 63], "selected": [0, 63],
+                "scope": self.scope, "allowed": self.allowed}
+        with patch.object(binding, "ApplicationImage", return_value=pinned) as open_image:
+            case = self.inspect.change_affinity(self.view, 0, expected_image="a" * 64, **args)
+            self.assertEqual(case, {"status": "unavailable"})
+            self.native.open.assert_not_called()
+            self.native.ask_affinity.assert_not_called()
+            pinned.close.assert_called_once()
+
+            pinned.reset_mock()
+            pinned.verify.side_effect = [True, True, False]
+            case = self.inspect.change_affinity(self.view, 0, expected_image="b" * 64, **args)
+            self.assertEqual(case, {"status": "changed_or_unavailable"})
+            self.assertEqual(open_image.call_args.args[1:], (601, self.path))
+            self.native.ask_affinity.assert_called_once()
+            self.native._set_mask.assert_not_called()
+            pinned.close.assert_called_once()
+            self.native.close.assert_called_once_with(1001)
+
+    def test_bound_rule_mutated_while_native_confirmation_open_blocks_apply_not_restore(self):
+        from contextlib import nullcontext
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+
+        from core.scheduling import cpu_topology
+        from core.scheduling.scheduling_presets import SchedulingPresetStore, topology_key
+        from desktop.scheduling import local_scheduling_presets as presets
+        from desktop.scheduling import scheduling_application_identity as binding
+
+        numbers = [0, 2, 63]
+        self.topology = cpu_topology._response(groups=[{"group_id": 0, "logical_processor_count": 3,
+                                                        "processor_numbers": numbers}])
+        evidence = {"status": "available", "app": "app.exe", "priority": "normal", "allowed": numbers,
+                    "topology": topology_key(self.topology)[0], "executable": "b" * 64, "native_path": self.path}
+        owner = SimpleNamespace(_priority_inspector=self.inspect,
+                                _priority_view_gate=lambda: (self.scope, self.allowed))
+        pinned = Mock(fingerprint=evidence["executable"])
+        pinned.verify.return_value = pinned.close.return_value = True
+        row = {"id": "a" * 32, "name": "调度", "kind": "affinity", "processors": [0, 63],
+               "app": evidence["app"], "topology": evidence["topology"], "executable": evidence["executable"]}
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "PowerPlanManager"
+            original, other = SchedulingPresetStore(path), SchedulingPresetStore(path)
+            session = presets.SchedulingPresets(owner, store=lambda: original, ordinary=lambda: True)
+            created = original.save(None, [row], publish_guard=nullcontext)
+            proof = {"id": row["id"], "revision": created["revision"]}
+
+            def unbind(*_):
+                # Another instance can commit while the actual round waits
+                # for its native confirmation call to return.
+                raw, items = other.read()
+                del items[0]["executable"]
+                other.save(raw, items, publish_guard=nullcontext)
+                return True
+
+            def apply():
+                topology, image, guard = session.affinity_source(self.view, 0, numbers, [0, 63], proof)
+                return self.inspect.change_affinity(self.view, 0, restore=False, original=numbers,
+                    selected=[0, 63], expected_topology=topology, expected_image=image, apply_guard=guard,
+                    scope=self.scope, allowed=self.allowed)
+
+            with (patch.object(binding, "ApplicationImage", return_value=pinned),
+                  patch.object(self.inspect, "observe_scheduling_preset_target", return_value=evidence)):
+                self.native.ask_affinity.side_effect = unbind
+                result = apply()
+                self.assertEqual(result, {"status": "changed_or_unavailable"})
+                self.native.ask_affinity.assert_called_once()
+                self.native._set_mask.assert_not_called()
+                self.native.close.assert_called_once_with(1001)
+                pinned.close.assert_called_once()
+
+                # A fresh review of a newly bound row can still dispatch.
+                self.view = self.scan()["view"]
+                revised = other.save(other.read()[0], [{**row, "name": "重新绑定"}],
+                                     publish_guard=nullcontext)
+                proof["revision"] = revised["revision"]
+                self.native.ask_affinity.side_effect = None
+                result = apply()
+                self.assertEqual(result, {"status": "applied"})
+                other.save(other.read()[0], [], publish_guard=nullcontext)
+                result = self.act(restore=True)
+                self.assertEqual(result, {"status": "restored"})
+                self.assertEqual(self.native._set_mask.call_args_list,
+                                 [call(1001, self.subset), call(1001, self.original)])
+
     def test_invalid_or_stale_selection_and_identity_during_confirm_never_write(self):
         for value in ((), (0, 2, 63), (0, 1), (True,), (63, 63)):
             self.assertEqual(self.act(value), {"status": "unavailable"})
