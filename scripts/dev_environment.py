@@ -9,7 +9,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
-from desktop.startup import process_integrity_level
+from desktop.app.startup import process_integrity_level
 
 
 def default_dev_root():

@@ -22,9 +22,15 @@ sys.path.insert(0, str(ROOT / "tests/python"))
 import support  # also places src on sys.path
 
 import webview
-from core import app_settings, elevation, hardware, power_plans, privileged, processes, system
-from desktop.api import PlanApi
-from desktop.window import create_main_window
+from core.common import app_settings
+from core.platform import elevation
+from core.monitoring import hardware
+from core.power import power_plans
+from core.platform import privileged
+from core.scheduling import processes
+from core.platform import system
+from desktop.app.api import PlanApi
+from desktop.app.window import create_main_window
 
 
 class TestBridge(PlanApi):

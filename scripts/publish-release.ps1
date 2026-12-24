@@ -7,7 +7,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$checkArgs = @('-X', 'utf8', (Join-Path $PSScriptRoot 'release_check.py'))
+$checkArgs = @('-X', 'utf8', (Join-Path $PSScriptRoot 'release_tools/release_check.py'))
 if ($ReleasePath) { $checkArgs += @('--zip', $ReleasePath) }
 if ($SourceZip) { $checkArgs += @('--source-zip', $SourceZip) }
 $manifestText = & $Python @checkArgs

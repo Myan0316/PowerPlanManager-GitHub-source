@@ -111,8 +111,8 @@ const api = {
   }
 };
 
-// Keep layout/monitor plumbing out of this test, but use app.js' actual plan
-// loading and reconciliation and parameters.js' real editor/click handlers.
+// Keep layout/monitor plumbing out of this test, but use shell/app.js' actual plan
+// loading and reconciliation and power/parameters.js' real editor/click handlers.
 const context = vm.createContext({
   console, setTimeout, clearTimeout, structuredClone, crypto: webcrypto, performance,
   requestAnimationFrame: callback => callback(),
@@ -133,7 +133,7 @@ context.workspace = {
   afterAction() { this.renderStatus(); }
 };
 
-const source = ["management.js", "drafts.js", "editor.js", "parameters.js", "features.js", "app.js"]
+const source = ["shell/management.js", "power/drafts.js", "power/editor.js", "power/parameters.js", "shell/features.js", "shell/app.js"]
   .map(read).join("\n;\n") + `
 ;globalThis.__t = {
   async open(bridge, plan) {

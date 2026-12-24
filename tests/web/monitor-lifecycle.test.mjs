@@ -6,7 +6,7 @@ import vm from "node:vm";
 import {fileURLToPath} from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-const source = fs.readFileSync(path.join(root, "src/web/features.js"), "utf8");
+const source = fs.readFileSync(path.join(root, "src/web/shell/features.js"), "utf8");
 const settle = async () => { await Promise.resolve(); await Promise.resolve(); };
 
 class ReadingNode {
@@ -58,7 +58,7 @@ function fixture({session = 1, begin, renderReadings = false} = {}) {
     clearTimeout(id) { timers.delete(id); }
   });
   context.window = context;
-  vm.runInContext(source, context, {filename: "features.js"});
+  vm.runInContext(source, context, {filename: "shell/features.js"});
   if (!renderReadings) context.showHardware = data => { draws.push(data); monitor.hidden = false; };
   const visible = value => {
     context.document.hidden = !value;

@@ -10,7 +10,7 @@ $stage = Join-Path $artifactRoot ('source-export-' + [guid]::NewGuid().ToString(
 
 # Share the exact whitelist (including versioned documents) with the build.
 # release_metadata validates file types and all parent directories for links.
-$listed = & $Python -X utf8 (Join-Path $PSScriptRoot 'release_metadata.py') --source-files
+$listed = & $Python -X utf8 (Join-Path $PSScriptRoot 'release_tools/release_metadata.py') --source-files
 if ($LASTEXITCODE -ne 0) { throw 'Could not read the public build inputs.' }
 $files = New-Object 'System.Collections.Generic.List[string]'
 foreach ($name in @($listed | ConvertFrom-Json)) { $files.Add([string]$name) }

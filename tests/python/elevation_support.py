@@ -6,7 +6,7 @@ import struct
 import time
 import uuid
 
-from core import elevation
+from core.platform import elevation
 
 PLAN_A = "11111111-1111-4111-8111-111111111111"
 PLAN_B = "22222222-2222-4222-8222-222222222222"
@@ -85,7 +85,7 @@ def helper_config(operation="activate", *, parent_pid=None,
 
 
 def elevation_server_config(session, **values):
-    from core.elevation_server import HelperConfig
+    from core.platform.elevation_server import HelperConfig
     return HelperConfig(session=session, **values)
 
 

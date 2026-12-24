@@ -1,0 +1,1 @@
+"""Desktop verification scenarios."""

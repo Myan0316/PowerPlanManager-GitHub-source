@@ -7,7 +7,9 @@ from time import perf_counter
 from unittest.mock import patch
 
 import support
-from core import elevation, power_plans, settings, system
+from core.platform import elevation
+from core.power import power_plans, settings
+from core.platform import system
 
 
 class SimulatedPlan(support.MockPowerCfg):

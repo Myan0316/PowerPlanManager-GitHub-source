@@ -194,7 +194,7 @@ root, archive = map(Path, sys.argv[1:3])
 sys.path[:0] = [str(root / 'scripts'), str(root / 'tests' / 'windows')]
 result = dict(status='FAILED')
 try:
-    from release_metadata import source_snapshot, VERSION
+    from release_tools.release_metadata import source_snapshot, VERSION
     with zipfile.ZipFile(archive) as package:
         items = [x for x in package.infolist() if x.filename == 'PowerPlanManager/BUILD-INFO.json']
         if len(items) != 1 or items[0].file_size > 2097152:
@@ -306,16 +306,16 @@ try {
     $report.preflight.dependencies = @{status='PASS'; venv_outside_source=$true; requirements='requirements.txt'; pywinauto='0.6.9'; Pillow='13.0.0'}
     $canRun = $true
     if ($Mode -in @('Automated','All')) {
-        Invoke-AcceptancePhase 'power' 'tests/windows/power_acceptance.py' 'power-acceptance.json' @('--allow-local-disposable-writes') $true
-        Invoke-AcceptancePhase 'desktop' 'tests/windows/desktop_acceptance.py' 'desktop-acceptance.json' @('--cycles','20') $true
+        Invoke-AcceptancePhase 'power' 'tests/windows/power_cases/power_acceptance.py' 'power-acceptance.json' @('--allow-local-disposable-writes') $true
+        Invoke-AcceptancePhase 'desktop' 'tests/windows/desktop_cases/desktop_acceptance.py' 'desktop-acceptance.json' @('--cycles','20') $true
         $distributionArgs = @('--browser-zip',$zipPath)
         if ($PSVersionTable.PSEdition -eq 'Core') {
             $distributionArgs += @('--powershell-exe',(Join-Path $PSHOME 'pwsh.exe'))
         }
-        Invoke-AcceptancePhase 'distribution' 'tests/windows/distribution_acceptance.py' 'distribution-acceptance.json' $distributionArgs $false
+        Invoke-AcceptancePhase 'distribution' 'tests/windows/distribution_cases/distribution_acceptance.py' 'distribution-acceptance.json' $distributionArgs $false
     }
     if ($Mode -in @('Soak','All')) {
-        Invoke-AcceptancePhase 'soak' 'tests/windows/resource_soak.py' 'resource-soak.json' @('--allow-local-disposable-writes','--hours','8','--sample-seconds','900') $true
+        Invoke-AcceptancePhase 'soak' 'tests/windows/desktop_cases/resource_soak.py' 'resource-soak.json' @('--allow-local-disposable-writes','--hours','8','--sample-seconds','900') $true
     }
     # Detect user/editor/packaging changes over a long run before returning evidence.
     $report.preflight.final_source_snapshot = Invoke-PythonJson -Executable $venvPython -Prefix @() -Code $sourceProbe -Arguments @($sourceRoot,$zipPath)

@@ -24,17 +24,19 @@ DISABLED_EXIT = 78
 REAL_INPUTS = (
     "affinity_launcher.py",
     "desktop/__init__.py",
-    "desktop/local_initial_affinity_host.py",
-    "desktop/local_initial_affinity_image.py",
-    "desktop/local_initial_affinity_selector.py",
-    "desktop/local_initial_affinity_token.py",
-    "desktop/local_initial_affinity_win.py",
-    "desktop/rule_profile_win_interactive.py",
-    "desktop/rule_profile_win_token.py",
+    "desktop/scheduling/__init__.py",
+    "desktop/rules/__init__.py",
+    "desktop/scheduling/local_initial_affinity_host.py",
+    "desktop/scheduling/local_initial_affinity_image.py",
+    "desktop/scheduling/local_initial_affinity_selector.py",
+    "desktop/scheduling/local_initial_affinity_token.py",
+    "desktop/scheduling/local_initial_affinity_win.py",
+    "desktop/rules/rule_profile_win_interactive.py",
+    "desktop/rules/rule_profile_win_token.py",
 )
 GATES = {
-    "desktop/local_initial_affinity_host.py": "_HOST_ENABLED",
-    "desktop/local_initial_affinity_win.py": "_RELEASE_ENABLED",
+    "desktop/scheduling/local_initial_affinity_host.py": "_HOST_ENABLED",
+    "desktop/scheduling/local_initial_affinity_win.py": "_RELEASE_ENABLED",
 }
 ASM1 = "urn:schemas-microsoft-com:asm.v1"
 ASM3 = "urn:schemas-microsoft-com:asm.v3"
@@ -112,7 +114,7 @@ def _fixed_entry(raw):
     if ast.get_docstring(tree) is not None:
         tree.body = tree.body[1:]
     expected = ast.parse(
-        'from desktop.local_initial_affinity_host import main\n'
+        'from desktop.scheduling.local_initial_affinity_host import main\n'
         'if __name__ == "__main__":\n'
         '    raise SystemExit(main())\n'
     )
@@ -123,8 +125,8 @@ def _fixed_entry(raw):
 def _check_known_routes(src):
     guarded = {"affinity_launcher", "local_initial_affinity_host", "local_initial_affinity_win",
                "local_initial_affinity_selector", "run_local_initial_affinity_once"}
-    known = {"affinity_launcher.py", "desktop/local_initial_affinity_host.py",
-             "desktop/local_initial_affinity_selector.py"}
+    known = {"affinity_launcher.py", "desktop/scheduling/local_initial_affinity_host.py",
+             "desktop/scheduling/local_initial_affinity_selector.py"}
     _not_link(src)
     for path in src.rglob("*.py"):
         _not_link(path, stop=src)

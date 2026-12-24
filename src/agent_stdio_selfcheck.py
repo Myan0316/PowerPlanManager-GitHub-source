@@ -261,7 +261,7 @@ def _native_system_windows(kernel):
 def _verified_environment(kernel, *, inherited=None):
     """Only native named roots are returned; env spellings never select paths."""
     import ctypes
-    from desktop.rule_profile_win_localappdata import LocalAppDataStatus, locate_local_app_data
+    from desktop.rules.rule_profile_win_localappdata import LocalAppDataStatus, locate_local_app_data
 
     values = os.environ if inherited is None else inherited
     try:
@@ -289,8 +289,8 @@ def _verified_environment(kernel, *, inherited=None):
 
 def _ordinary_source_token():
     import ctypes
-    from desktop.local_initial_affinity_token import _observe_ordinary
-    from desktop.rule_profile_win_token import _Rejected, _windows_apis
+    from desktop.scheduling.local_initial_affinity_token import _observe_ordinary
+    from desktop.rules.rule_profile_win_token import _Rejected, _windows_apis
 
     try:
         return _observe_ordinary(_windows_apis()) is not None
@@ -318,7 +318,7 @@ def _run():
     environment = _verified_environment(kernel)
     if environment is None:
         return "source_environment_unavailable"
-    from core.read_queries import QUERY_NAMES
+    from core.assistant.read_queries import QUERY_NAMES
 
     if not _ordinary_source_token():
         return "ordinary_user_required"

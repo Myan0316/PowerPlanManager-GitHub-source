@@ -34,7 +34,7 @@ function fixture() {
     planStatus:"ready", el: id => document.getElementById(id), render() {},
     update(...args) { activations.push(args); }, addEventListener() {}});
   ctx.window = ctx;
-  for (const file of ["drafts.js", "editor.js", "features.js"]) {
+  for (const file of ["power/drafts.js", "power/editor.js", "shell/features.js"]) {
     vm.runInContext(fs.readFileSync(path.join(root, "src/web", file), "utf8"), ctx, {filename:file});
   }
   vm.runInContext("globalThis.contract = {parameters, matchesSetting, categoryGroups, drawCategoryNav, updateCategorySelection, differences}", ctx);

@@ -19,7 +19,7 @@
 
 ## 下载与版本状态
 
-本分支开发 **v0.5.1-rc1**，见[本地试用说明](docs/RELEASE_NOTES_v0.5.1-rc1.md)。具体构建版本见 [version.py](src/core/version.py)。下方保留历史下载入口，已公开的预发布版和正式版请以 [GitHub Releases](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases) 的标记为准。请从同一版本下载便携包和校验文件。
+本分支开发 **v0.5.1-rc1**，见[本地试用说明](docs/RELEASE_NOTES_v0.5.1-rc1.md)。具体构建版本见 [version.py](src/core/common/version.py)。下方保留历史下载入口，已公开的预发布版和正式版请以 [GitHub Releases](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases) 的标记为准。请从同一版本下载便携包和校验文件。
 
 **[下载最新稳定版](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases/latest)** · **[试用版使用指南](docs/USER_GUIDE.md)** · [v0.4.0 预览版](https://github.com/Myan0316/PowerPlanManager-GitHub-source/releases/tag/v0.4.0) · [v0.3.2 说明](docs/RELEASE_NOTES_v0.3.2.md)
 
@@ -97,7 +97,7 @@ pwsh -NoProfile -File scripts/export-source.ps1
 pwsh -NoProfile -File scripts/publish-release.ps1
 ```
 
-版本唯一来源为 `src/core/version.py`。GitHub Actions 在推送或 PR 时运行测试并构建便携包。浏览器模拟只验证界面。最终程序包的真实桌面、电源副本、干净机和长稳验证见 [Windows 验收说明](docs/WINDOWS_ACCEPTANCE.md)。
+版本唯一来源为 `src/core/common/version.py`。GitHub Actions 在推送或 PR 时运行测试并构建便携包。浏览器模拟只验证界面。最终程序包的真实桌面、电源副本、干净机和长稳验证见 [Windows 验收说明](docs/WINDOWS_ACCEPTANCE.md)。
 
 内部开发资料独立维护；此处仅公开使用和构建验收必要信息。
 

@@ -42,7 +42,7 @@ jobs:
           import sys
           import unittest
 
-          name = 'test_rule_profile_win_system_existing_fixture.WindowsExistingSystemDirectoryFixtureTests.test_isolated_complete_directory_and_actual_host_profile_separately'
+          name = 'test_rules.test_rule_profile_win_system_existing_fixture.WindowsExistingSystemDirectoryFixtureTests.test_isolated_complete_directory_and_actual_host_profile_separately'
           marker = 'PPM_NATIVE_RULE_SYSTEM_DIRECTORY_FIXTURE_PASS'
           location = os.environ.get('PPM_CI_RULE_SYSTEM_EXISTING_FIXTURE_LOCATION')
           if location not in ('known_folder_temp', 'runner_temp'):
@@ -107,7 +107,7 @@ jobs:
           import sys
           import unittest
 
-          name = 'test_hard_affinity_inherit_windows.OwnedHardAffinityInheritanceWindowsAcceptance.test_only_own_child_initial_mask_survives_launcher_exit'
+          name = 'test_scheduling.test_hard_affinity_inherit_windows.OwnedHardAffinityInheritanceWindowsAcceptance.test_only_own_child_initial_mask_survives_launcher_exit'
           prefix = 'PPM_NATIVE_OWNED_HARD_AFFINITY_INHERIT_PASS'
           wanted = prefix + ' scope=single_group_initial_mask launcher=exited child=normal_exit\n'
           loader = unittest.TestLoader()
@@ -166,7 +166,7 @@ jobs:
           import sys
           import unittest
 
-          name = 'test_rule_profile_win_system_path.WindowsSystemProfilePathTests.test_reads_only_the_real_synthetic_hosts_app_directory'
+          name = 'test_rules.test_rule_profile_win_system_path.WindowsSystemProfilePathTests.test_reads_only_the_real_synthetic_hosts_app_directory'
           marker = 'PPM_NATIVE_RULE_SYSTEM_PATH_PASS'
           wanted = {f'{marker} scope=synthetic_host status={status} writes=none\n'
                     for status in ('observed_directory', 'parent_only')}
@@ -226,7 +226,7 @@ jobs:
           import sys
           import unittest
 
-          name = 'test_rule_profile_relative_child_windows.WindowsRelativeDirectoryChildTests.test_existing_system_child_and_uncreated_sibling'
+          name = 'test_rules.test_rule_profile_relative_child_windows.WindowsRelativeDirectoryChildTests.test_existing_system_child_and_uncreated_sibling'
           wanted = 'PPM_NATIVE_RULE_PROFILE_CHILD_PASS scope=existing_system_child sibling=not_found writes=none\n'
           loader = unittest.TestLoader()
           prepare_out, prepare_errors = io.StringIO(), io.StringIO()
@@ -277,7 +277,7 @@ jobs:
           import sys
           import unittest
 
-          name = 'test_rule_profile_volume_root_windows.WindowsLocalVolumeRootTests.test_existing_local_fixed_ntfs_root_identity'
+          name = 'test_rules.test_rule_profile_volume_root_windows.WindowsLocalVolumeRootTests.test_existing_local_fixed_ntfs_root_identity'
           loader = unittest.TestLoader()
           suite = loader.loadTestsFromName(name)
           tests = list(suite)
@@ -316,7 +316,7 @@ jobs:
           $verify = @'
           import unittest
 
-          name = 'test_cpu_sets_soft_windows.WindowsOwnedCpuSetDefaultTests.test_owned_child_default_cpu_set_roundtrip'
+          name = 'test_scheduling.test_cpu_sets_soft_windows.WindowsOwnedCpuSetDefaultTests.test_owned_child_default_cpu_set_roundtrip'
           suite = unittest.defaultTestLoader.loadTestsFromName(name)
           result = unittest.TextTestRunner(verbosity=2).run(suite)
           if result.testsRun != 1 or result.skipped or not result.wasSuccessful():
@@ -349,7 +349,7 @@ jobs:
           import sys
           import unittest
 
-          name = 'test_app_priority_inspector_windows.OwnedPriorityInspectorWindowsAcceptance.test_native_owned_window_same_handle_read_and_close'
+          name = 'test_scheduling.test_app_priority_inspector_windows.OwnedPriorityInspectorWindowsAcceptance.test_native_owned_window_same_handle_read_and_close'
           wanted = 'PPM_NATIVE_OWNED_PRIORITY_INSPECTOR_PASS scope=backend_owned_window_read_only handle=closed window=destroyed\n'
           loader = unittest.TestLoader()
           prepare_out = io.StringIO()
@@ -397,7 +397,7 @@ jobs:
           import sys
           import unittest
 
-          name = 'test_hard_affinity_windows.OwnedHardAffinityWindowsAcceptance.test_owned_child_hard_mask_roundtrip'
+          name = 'test_scheduling.test_hard_affinity_windows.OwnedHardAffinityWindowsAcceptance.test_owned_child_hard_mask_roundtrip'
           prefix = 'PPM_NATIVE_OWNED_HARD_AFFINITY_PASS'
           wanted = prefix + ' scope=single_group_process_mask assigned=one restored=original child=closed product_reader=query_limited\n'
           loader = unittest.TestLoader()
@@ -462,7 +462,7 @@ jobs:
       - name: Check complete draft copy evidence and preflight without writes
         run: python -X utf8 -m unittest discover -s tests/python -p "test_draft_copy_*.py" -v
       - name: Read real Windows plan and sensor state without writes
-        run: python -X utf8 tests/windows/read_query_smoke.py
+        run: python -X utf8 tests/windows/power_cases/read_query_smoke.py
       - name: Verify native Windows CPU Set home mapping (read only)
         if: ${{ runner.environment == 'github-hosted' && runner.os == 'Windows' && runner.arch == 'X64' }}
         timeout-minutes: 2
@@ -472,7 +472,7 @@ jobs:
         run: |
           $verify = @'
           import unittest
-          from test_cpu_set_map import WindowsCpuSetMapReadOnlyTests
+          from test_scheduling.test_cpu_set_map import WindowsCpuSetMapReadOnlyTests
 
           suite = unittest.defaultTestLoader.loadTestsFromTestCase(WindowsCpuSetMapReadOnlyTests)
           result = unittest.TextTestRunner(verbosity=2).run(suite)
@@ -528,7 +528,7 @@ jobs:
           if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') {
             throw 'Owned manual priority acceptance requires GitHub-hosted Windows x64; not verified.'
           }
-          $evidence = @(python -E -S -B -X utf8 tests/python/test_owned_manual_priority_windows.py --owned-manual-round)
+          $evidence = @(python -E -S -B -X utf8 tests/python/test_scheduling/test_owned_manual_priority_windows.py --owned-manual-round)
           if ($LASTEXITCODE -ne 0 -or $evidence.Count -ne 1) {
             if ($evidence.Count -eq 1 -and $evidence[0] -cmatch '^PPM_OWNED_MANUAL_PRIORITY_NOT_VERIFIED stage=(owned_launch|owned_round|native_admission_or_round|owned_exit_or_cleanup)$') {
               Write-Output $evidence[0]
@@ -557,31 +557,31 @@ jobs:
           $env:PPM_BROWSER_OUTPUT = Join-Path $env:RUNNER_TEMP 'ppm-workspace-layout'
           node tests/web/workspace-flow.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/web/cpu-topology.cjs
+          node tests/web/browser/cpu-topology.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --test tests/web/personal-draft.test.mjs
+          node --test tests/web/contracts/personal-draft.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/web/personal-draft-entry.cjs
+          node tests/web/browser/personal-draft-entry.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/web/feedback-motion.cjs
+          node tests/web/browser/feedback-motion.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/web/personal-preset-entry.cjs
+          node tests/web/browser/personal-preset-entry.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/web/personal-preset-file-entry.cjs
+          node tests/web/browser/personal-preset-file-entry.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/web/login-startup-verification.cjs
+          node tests/web/browser/login-startup-verification.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/web/agent-config-entry.cjs
+          node tests/web/browser/agent-config-entry.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/web/app-priority-results.cjs
+          node tests/web/browser/app-priority-results.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/web/manual-priority-local-flow.cjs
+          node tests/web/browser/manual-priority-local-flow.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/web/sleep-wake-timeline.cjs
+          node tests/web/browser/sleep-wake-timeline.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --test tests/web/monitor-cpu-history.test.mjs
+          node --test tests/web/contracts/monitor-cpu-history.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/web/monitor-cpu-history.cjs
+          node tests/web/browser/monitor-cpu-history.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test and build portable ZIP
         env:
@@ -594,7 +594,7 @@ jobs:
           ./scripts/export-source.ps1 -Python (Get-Command python).Source
           $archives = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-dist" -Filter '*.zip' -File)
           if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
-          python -X utf8 scripts/release_check.py --zip $archives[0].FullName --source-zip dist/PowerPlanManager-GitHub-source.zip |
+          python -X utf8 scripts/release_tools/release_check.py --zip $archives[0].FullName --source-zip dist/PowerPlanManager-GitHub-source.zip |
             Tee-Object -FilePath "$env:RUNNER_TEMP/ppm-dist/release-validation.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload layout evidence
@@ -755,7 +755,7 @@ jobs:
         run: |
           $archives = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-dist" -Filter '*.zip' -File)
           if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
-          python -X utf8 tests/windows/power_acceptance.py --zip $archives[0].FullName --output-dir "$env:RUNNER_TEMP/ppm-power-evidence" --allow-disposable-ci-writes
+          python -X utf8 tests/windows/power_cases/power_acceptance.py --zip $archives[0].FullName --output-dir "$env:RUNNER_TEMP/ppm-power-evidence" --allow-disposable-ci-writes
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Exercise the isolated native multi-rule transaction
         if: ${{ !cancelled() && steps.power_acceptance.outcome == 'success' }}
@@ -763,7 +763,7 @@ jobs:
         env:
           PPM_CI_OWNED_RULE_TRANSACTION: '1'
         run: |
-          $raw = @(python -E -B -X utf8 tests/windows/rule_transaction_acceptance.py --allow-disposable-ci-rule-transaction)
+          $raw = @(python -E -B -X utf8 tests/windows/power_cases/rule_transaction_acceptance.py --allow-disposable-ci-rule-transaction)
           $code = $LASTEXITCODE
           if ($raw.Count -ne 1) { throw 'Missing native rule transaction evidence.' }
           $evidence = $raw[0] | ConvertFrom-Json
@@ -802,14 +802,14 @@ jobs:
           PPM_ARTIFACT_ID: ${{ steps.portable.outputs.artifact-id }}
         run: |
           $env:NODE_PATH = Join-Path $env:RUNNER_TEMP 'ppm-layout/node_modules'
-          node tests/windows/browser_download.cjs "$env:RUNNER_TEMP/ppm-distribution-evidence"
+          node tests/windows/distribution_cases/browser_download.cjs "$env:RUNNER_TEMP/ppm-distribution-evidence"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify download marks and runtime failure behavior
         if: ${{ !cancelled() && steps.acceptance_tools.outcome == 'success' }}
         run: |
           $archives = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/ppm-dist" -Filter '*.zip' -File)
           if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
-          python -X utf8 tests/windows/distribution_acceptance.py --zip $archives[0].FullName --output-dir "$env:RUNNER_TEMP/ppm-distribution-evidence" --download-report "$env:RUNNER_TEMP/ppm-distribution-evidence/browser-download.json"
+          python -X utf8 tests/windows/distribution_cases/distribution_acceptance.py --zip $archives[0].FullName --output-dir "$env:RUNNER_TEMP/ppm-distribution-evidence" --download-report "$env:RUNNER_TEMP/ppm-distribution-evidence/browser-download.json"
           $distributionExit = $LASTEXITCODE
           $distributionResult = Get-Content -LiteralPath "$env:RUNNER_TEMP/ppm-distribution-evidence/distribution-acceptance.json" -Raw | ConvertFrom-Json
           if ($distributionExit -eq 2 -and $distributionResult.implemented_checks_status -eq 'PASS') {
@@ -869,7 +869,7 @@ jobs:
           if ($sources.Count -ne 1 -or $archives.Count -ne 1) { throw 'Expected exactly one portable ZIP and one source ZIP from this run.' }
           $checksums = @($files | Where-Object {$_.Name -eq ($archives[0].Name + '.sha256')})
           if ($checksums.Count -ne 1 -or $checksums[0].DirectoryName -ne $archives[0].DirectoryName) { throw 'Expected exactly one checksum beside the portable ZIP.' }
-          python -X utf8 scripts/release_check.py --zip $archives[0].FullName --source-zip $sources[0].FullName
+          python -X utf8 scripts/release_tools/release_check.py --zip $archives[0].FullName --source-zip $sources[0].FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "PPM_ACCEPTANCE_ZIP=$($archives[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Install native desktop acceptance tooling
@@ -879,12 +879,12 @@ jobs:
       - name: Exercise packaged desktop and tray for 20 cycles
         id: desktop_acceptance
         run: |
-          python -X utf8 tests/windows/desktop_acceptance.py --zip "$env:PPM_ACCEPTANCE_ZIP" --output-dir "$env:RUNNER_TEMP/ppm-desktop-evidence" --cycles 20
+          python -X utf8 tests/windows/desktop_cases/desktop_acceptance.py --zip "$env:PPM_ACCEPTANCE_ZIP" --output-dir "$env:RUNNER_TEMP/ppm-desktop-evidence" --cycles 20
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Validate continuous resource collector with a three-minute probe
         if: ${{ !cancelled() && steps.desktop_acceptance.outcome == 'success' }}
         run: |
-          python -X utf8 tests/windows/resource_soak.py --zip "$env:PPM_ACCEPTANCE_ZIP" --output-dir "$env:RUNNER_TEMP/ppm-soak-evidence" --allow-disposable-ci-writes --hours 0.05 --sample-seconds 20
+          python -X utf8 tests/windows/desktop_cases/resource_soak.py --zip "$env:PPM_ACCEPTANCE_ZIP" --output-dir "$env:RUNNER_TEMP/ppm-soak-evidence" --allow-disposable-ci-writes --hours 0.05 --sample-seconds 20
           $probeExit = $LASTEXITCODE
           $probe = Get-Content -LiteralPath "$env:RUNNER_TEMP/ppm-soak-evidence/resource-soak.json" -Raw | ConvertFrom-Json
           if ($probeExit -ne 2 -or $probe.status -ne 'INCOMPLETE' -or $probe.collection_status -ne 'COMPLETED' -or $probe.power.restoration_status -ne 'PASS' -or $probe.samples.Count -lt 10) {
@@ -898,7 +898,7 @@ jobs:
       - name: Collect read-only source tray diagnostics after desktop failure
         if: ${{ !cancelled() && steps.desktop_acceptance.outcome == 'failure' }}
         run: |
-          python -X utf8 tests/windows/tray_diagnostic.py --zip "$env:PPM_ACCEPTANCE_ZIP" --output-dir "$env:RUNNER_TEMP/ppm-tray-diagnostic"
+          python -X utf8 tests/windows/desktop_cases/tray_diagnostic.py --zip "$env:PPM_ACCEPTANCE_ZIP" --output-dir "$env:RUNNER_TEMP/ppm-tray-diagnostic"
           $diagnosticExit = $LASTEXITCODE
           if (-not (Test-Path -LiteralPath "$env:RUNNER_TEMP/ppm-tray-diagnostic/tray-diagnostic.json" -PathType Leaf)) { throw 'The read-only source tray diagnostic did not produce its public report.' }
           Write-Warning 'This read-only source diagnostic is not packaged GUI acceptance. The desktop acceptance failure remains unresolved.'
@@ -912,12 +912,12 @@ jobs:
           $run = $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch'
           if (-not $run -and $env:BASE_SHA -match '^[0-9a-f]{40}$' -and $env:BASE_SHA -notmatch '^0+$') {
             $paths = @(
-              'tests/windows/ui_resources.py', 'tests/windows/native_ci.py',
-              'tests/windows/resource_soak.py', 'tests/windows/desktop_acceptance.py',
-              'tests/python/test_ui_resources.py', 'requirements.txt',
-              'src/core/hardware.py', 'src/core/processes.py',
-              'src/desktop/api.py', 'src/desktop/autoswitch.py', 'src/desktop/window.py',
-              'src/desktop/tray.py', 'src/web'
+              'tests/windows/desktop_cases/ui_resources.py', 'tests/windows/native_ci.py',
+              'tests/windows/desktop_cases/resource_soak.py', 'tests/windows/desktop_cases/desktop_acceptance.py',
+              'tests/python/test_release/test_ui_resources.py', 'requirements.txt',
+              'src/core/monitoring/hardware.py', 'src/core/scheduling/processes.py',
+              'src/desktop/app/api.py', 'src/desktop/rules/autoswitch.py', 'src/desktop/app/window.py',
+              'src/desktop/app/tray.py', 'src/web'
             )
             $changed = @(git diff "--name-only" $env:BASE_SHA HEAD -- @paths)
             if ($LASTEXITCODE -ne 0) { throw 'Could not compare UI-05 input paths.' }
@@ -933,7 +933,7 @@ jobs:
           New-Item -ItemType Directory -Path $private,$public -ErrorAction Stop | Out-Null
           $summary = Join-Path $public 'ui05-summary.json'
           $PSNativeCommandUseErrorActionPreference = $false
-          python -X utf8 tests/windows/ui_resources.py --source . --output-dir $private --public-summary $summary --rule on --modes tray --warmup 60 --duration 300 *> (Join-Path $private 'console.txt')
+          python -X utf8 tests/windows/desktop_cases/ui_resources.py --source . --output-dir $private --public-summary $summary --rule on --modes tray --warmup 60 --duration 300 *> (Join-Path $private 'console.txt')
           $code = $LASTEXITCODE
           if (-not (Test-Path -LiteralPath $summary -PathType Leaf)) { throw 'UI-05 did not produce its public summary.' }
           $status = (Get-Content -LiteralPath $summary -Raw | ConvertFrom-Json).status

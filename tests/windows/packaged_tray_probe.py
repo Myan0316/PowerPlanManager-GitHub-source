@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 
-import desktop_acceptance as desktop
+from desktop_cases import desktop_acceptance as desktop
 import native_ci as native
 
 
@@ -179,7 +179,7 @@ def observe(archive, expected, output, draft_close, capture_home=False, check_sn
             raise ValueError("ZIP changed during extraction.")
         report.update(zip_sha256=actual, version=build["version"])
         sys.path.insert(0, str(desktop.ROOT / "src"))
-        from core.version import TITLE, VERSION
+        from core.common.version import TITLE, VERSION
         if build["version"] != VERSION:
             raise native.Blocked("Use the probe for the same product version.")
         before = native.power_state()

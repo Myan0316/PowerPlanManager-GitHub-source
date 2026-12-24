@@ -4,7 +4,7 @@ import json
 import sys
 
 from query_cli import DRAFT_QUERIES, PLAN_QUERIES, execute
-from core.validation import GUID_TEXT, resolve_guid
+from core.common.validation import GUID_TEXT, resolve_guid
 
 
 def build_server(run_query=execute):

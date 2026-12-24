@@ -6,11 +6,11 @@ Run as python src/query_cli.py <query>. This entry never starts desktop code.
 import json
 import sys
 
-from core import app_settings
-from core.preset_draft import preview_draft, propose_preset
-from core.read_queries import QUERY_NAMES, ReadOnlyQueries
-from core.setting_explanation import UnsupportedSettingError, explain_setting
-from core.validation import resolve_guid
+from core.common import app_settings
+from core.power.preset_draft import preview_draft, propose_preset
+from core.assistant.read_queries import QUERY_NAMES, ReadOnlyQueries
+from core.assistant.setting_explanation import UnsupportedSettingError, explain_setting
+from core.common.validation import resolve_guid
 
 
 PLAN_QUERIES = ("list_power_settings", "review_plan")

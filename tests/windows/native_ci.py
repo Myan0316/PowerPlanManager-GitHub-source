@@ -656,7 +656,7 @@ def helper_test_child(output):
             raise Blocked("Helper rejection test was not launched with the required token.")
         sys.path.insert(0, str(ROOT / "tests" / "python"))
         suite = unittest.defaultTestLoader.loadTestsFromName(
-            "test_elevation_routes.EntryPointTests.test_helper_rejects_non_elevated_entry")
+            "test_security.test_elevation_routes.EntryPointTests.test_helper_rejects_non_elevated_entry")
         stream = io.StringIO()
         result = unittest.TextTestRunner(stream=stream, verbosity=2).run(suite)
         passed = result.wasSuccessful() and result.testsRun == 1 and not result.skipped
@@ -967,7 +967,7 @@ def run_checks(archive, output):
         # This uses the real normal entry point, fresh preferences, and the
         # native close event; the hidden smoke path does not exercise the tray.
         sys.path.insert(0, str(ROOT / "src"))
-        from core.version import TITLE
+        from core.common.version import TITLE
         gui_environment = isolated_environment(base / "gui-profile")
         settings = Path(gui_environment["LOCALAPPDATA"]) / "PowerPlanManager" / "settings.json"
         if settings.exists():
