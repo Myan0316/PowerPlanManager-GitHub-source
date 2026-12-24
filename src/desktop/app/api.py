@@ -1050,8 +1050,8 @@ class PlanApi:
         return app_list.preview(names, incoming)
 
     @staticmethod
-    def _rule_preview_snapshot():
-        """Read process names once, between two complete plan inventories."""
+    def _rule_preview_snapshot(observe=None):
+        """Capture process/condition evidence between complete plan inventories."""
         def fingerprint(rows):
             if not isinstance(rows, (list, tuple)):
                 return None
@@ -1069,10 +1069,13 @@ class PlanApi:
             if before is None:
                 return [], None, True
             try:
-                names = processes.process_names()
-                observed = ([{"name": name} for name in names]
-                            if isinstance(names, (list, tuple, set, frozenset))
-                            and all(type(name) is str for name in names) else None)
+                if observe is not None:
+                    observed = observe()
+                else:
+                    names = processes.process_names()
+                    observed = ([{"name": name} for name in names]
+                                if isinstance(names, (list, tuple, set, frozenset))
+                                and all(type(name) is str for name in names) else None)
             except (OSError, RuntimeError, ValueError):
                 observed = None
             after = power_plans.list_plans()
@@ -1277,7 +1280,9 @@ class PlanApi:
         from dataclasses import replace
         from core.common.paths import data_directory
         from core.rules.rule_book import DraftRuleStore
+        from core.rules.rule_conditions import saved_conditions
         from core.rules.rule_preview import preview_rules
+        from desktop.rules.rule_observations import preview_observer
 
         if hypothetical is not True:
             raise ValueError("请选择假设启用预演；不会启用已存草稿。")
@@ -1287,12 +1292,18 @@ class PlanApi:
         _, book = DraftRuleStore(data_directory() / "auto-rule-drafts.json").read()
         if not book.rules:
             return {**scenario, "status": "idle", "reason": "no_saved_drafts"}
-        plans, observed, stable = self._rule_preview_snapshot()
+        rules = [replace(rule, enabled=True) for rule in book.rules]
+        conditions = saved_conditions(rules)
+        condition_snapshot = None
+        if conditions:
+            plans, inputs, stable = self._rule_preview_snapshot(lambda: preview_observer.read(rules))
+            observed, condition_snapshot = ((inputs.rows, inputs.conditions) if inputs is not None else (None, None))
+        else:
+            plans, observed, stable = self._rule_preview_snapshot()
         if self._unknown_state or not stable:
             return {**scenario, "status": "blocked", "reason": "snapshot_changed"}
-        rules = [replace(rule, enabled=True) for rule in book.rules]
         # Do not merge saved drafts into an already-running legacy round.
-        result = preview_rules(rules, plans, observed)
+        result = preview_rules(rules, plans, observed, conditions=conditions, condition_snapshot=condition_snapshot)
         return {**result, **scenario, "plan_names": {row["id"]: row["name"] for row in plans}}
 
     def preview_saved_auto_rule_sequence(self, steps, expected_revision, conditions=None):
@@ -1728,17 +1739,26 @@ class PlanApi:
     def save_auto_rule_draft(self, name, draft):
         """Append a disabled filename draft; never update live AutoSwitch."""
         candidate = app_settings.validate_autoswitch(draft)
-        if "Supply" in candidate:
-            raise ValueError("独立草稿尚不支持供电条件，未省略条件或另存。")
+        return self.save_auto_rule_draft_with_condition(name, candidate,
+                                                        {"app_match": "running", "power": candidate.get("Supply", "any")})
+
+    def save_auto_rule_draft_with_condition(self, name, draft, condition):
+        """Append one filename draft with explicitly chosen conjunctive conditions."""
+        from core.rules.rule_conditions import parse_condition
+
+        checked = parse_condition(condition)
+        candidate = app_settings.validate_autoswitch(draft)
+        if "Supply" in candidate and candidate["Supply"] != condition["power"]:
+            raise ValueError("旧单规则供电字段与独立草稿条件冲突，未另存。")
         matches = [{"kind": "name", "value": item} for item in candidate["Processes"]]
-        return self._append_auto_rule_draft(name, candidate, matches)
+        return self._append_auto_rule_draft(name, candidate, matches, condition=checked)
 
     def save_auto_rule_path_draft(self, name, draft):
         """Save exact path text as an inactive local draft, without opening any EXE."""
         epoch = self._rule_backup_visibility_epoch()
         if epoch is None:
             raise ValueError("请在可见的本机窗口另存草稿。")
-        candidate, paths, names = self._local_rule_match_fields(draft, require_path=True)
+        candidate, paths, names, condition = self._local_rule_match_fields(draft, require_path=True)
         matches = [{"kind": "path", "value": item.path} for item in paths]
         matches.extend({"kind": "name", "value": item.name} for item in names)
 
@@ -1749,22 +1769,26 @@ class PlanApi:
                     raise ValueError("窗口状态已变化，未另存草稿。")
                 yield
 
-        saved = self._append_auto_rule_draft(name, candidate, matches, publish_guard=visible_publication)
+        saved = self._append_auto_rule_draft(name, candidate, matches, condition=condition,
+                                           publish_guard=visible_publication)
         return {**saved, "status": "saved", "activation_available": False}
 
     @staticmethod
     def _local_rule_match_fields(draft, *, require_path):
+        from core.rules.rule_conditions import parse_condition
         from core.rules.rule_preview import Match
 
         settings = {"TargetPlan", "Restore", "RestorePlan", "CooldownSeconds", "IntervalSeconds"}
-        if type(draft) is not dict or set(draft) != settings | {"Paths", "FileNames"}:
+        required = settings | {"Paths", "FileNames"}
+        if type(draft) is not dict or set(draft) not in (required, required | {"Condition"}):
             raise ValueError("规则草稿字段无效。")
         paths, names = draft["Paths"], draft["FileNames"]
         if (type(paths) is not list or type(names) is not list or (require_path and not paths)
                 or not 1 <= len(paths) + len(names) <= app_settings.MAX_PROCESSES):
             raise ValueError("请填写匹配应用，合计不超过 64 个；完整路径规则须保留完整路径。")
         return (app_settings.validate_autoswitch({key: draft[key] for key in settings}),
-                tuple(Match.exact(value) for value in paths), tuple(Match.filename(value) for value in names))
+                tuple(Match.exact(value) for value in paths), tuple(Match.filename(value) for value in names),
+                parse_condition(draft["Condition"]) if "Condition" in draft else None)
 
     def update_auto_rule_draft_locally(self, rule_id, expected_revision, name, draft):
         """Replace one explicitly selected stopped draft without touching staged or live rules."""
@@ -1794,7 +1818,8 @@ class PlanApi:
             try:
                 original_paths = {item.name for item in original.matches if item.path is not None}
                 original_names = {item.name for item in original.matches if item.path is None}
-                settings, paths, filenames = self._local_rule_match_fields(draft, require_path=bool(original_paths))
+                settings, paths, filenames, condition = self._local_rule_match_fields(
+                    draft, require_path=bool(original_paths))
                 if ({item.name for item in filenames} - original_names) & original_paths:
                     return {"status": "path_downgrade"}
                 if (type(name) is not str or settings["IntervalSeconds"] != book.interval_seconds
@@ -1815,7 +1840,8 @@ class PlanApi:
                 matches.extend(queues[False])
                 edited = replace(original, name=name, matches=tuple(matches), target=settings["TargetPlan"],
                                  restore=settings["Restore"], restore_plan=settings["RestorePlan"],
-                                 cooldown=settings["CooldownSeconds"])
+                                 cooldown=settings["CooldownSeconds"],
+                                 condition=condition if "Condition" in draft else original.condition)
                 candidate = parse_book(to_object(RuleBook(book.interval_seconds, tuple(
                     edited if row.id == rule_id else row for row in book.rules))))
             except ValueError:
@@ -1852,7 +1878,7 @@ class PlanApi:
             return {"status": "updated", "updated_id": rule_id, "revision": view["revision"],
                     "draft": next(row for row in view["rules"] if row["id"] == rule_id)}
 
-    def _append_auto_rule_draft(self, name, candidate, matches, *, publish_guard=nullcontext):
+    def _append_auto_rule_draft(self, name, candidate, matches, *, condition=None, publish_guard=nullcontext):
         from core.rules.rule_book import DraftRuleStore, MAX_RULES, draft_book_view, parse_book, to_object
 
         if type(name) is not str:
@@ -1883,6 +1909,8 @@ class PlanApi:
                 "id": str(uuid.uuid4()), "order": order, "name": name, "enabled": False, "matches": matches,
                 "target": candidate["TargetPlan"], "restore": candidate["Restore"],
                 "restore_plan": candidate["RestorePlan"], "cooldown": candidate["CooldownSeconds"],
+                **({"condition": {"app_match": condition.app_match, "power": condition.power}}
+                   if condition is not None else {}),
             })
             raw, stored = store.save(parse_book(saved), expected=seen, publish_guard=publish_guard)
             return draft_book_view(raw, stored)

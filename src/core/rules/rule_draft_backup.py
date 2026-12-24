@@ -119,6 +119,11 @@ def preview_migration(backup, local_book, verified_plan_ids):
             issues.append("no_application")
         if path_count:
             issues.append("paths_unverified")
+        if rule.condition is not None:
+            # The current migration editor is for filename-only legacy
+            # drafts. Keep exact conditions in the file, never drop them
+            # while reconstructing a legacy form on another machine.
+            issues.append("editor_cannot_preserve_conditions")
         if target != "verified":
             issues.append("target_" + target)
         if restore not in ("previous", "verified"):
@@ -154,7 +159,8 @@ def single_editor_draft(backup, order, verified_plan_ids, *, reviewed_plan_repla
     if rule is not None and reviewed_plan_replacements is not None:
         rule = replace(rule, target=reviewed_plan_replacements.get("target", rule.target),
                        restore_plan=reviewed_plan_replacements.get("restore_plan", rule.restore_plan))
-    if (rule is None or rule.enabled or not rule.matches or any(match.path is not None for match in rule.matches)
+    if (rule is None or rule.enabled or rule.condition is not None or not rule.matches
+            or any(match.path is not None for match in rule.matches)
             or any(char in rule.name for char in "\\/:") or verified_plan_ids is None
             or rule.target not in verified_plan_ids
             or (rule.restore_plan is not None and rule.restore_plan not in verified_plan_ids)):

@@ -1,4 +1,4 @@
-"""Pure foreground and supply predicates for read-only rule simulation."""
+"""Shared pure foreground and supply predicates for preview and execution."""
 from dataclasses import dataclass
 
 
@@ -6,6 +6,20 @@ from dataclasses import dataclass
 class RuleCondition:
     app_match: str
     power: str
+
+
+def parse_condition(value):
+    """Validate the two supported predicates, without interpreting missing evidence."""
+    if (type(value) is not dict or value.keys() != {"app_match", "power"}
+            or type(value["app_match"]) is not str or value["app_match"] not in ("running", "foreground")
+            or type(value["power"]) is not str or value["power"] not in ("any", "ac", "battery")):
+        raise ValueError("请选择程序运行或前台匹配，以及有效供电条件。")
+    return (None if value == {"app_match": "running", "power": "any"}
+            else RuleCondition(value["app_match"], value["power"]))
+
+
+def saved_conditions(rules):
+    return {rule.id: rule.condition for rule in rules if rule.condition is not None}
 
 
 @dataclass(frozen=True)

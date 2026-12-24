@@ -9,7 +9,7 @@ from dataclasses import replace
 from core.common.app_settings import validate_process_name
 from core.rules.rule_activation_review import _inventory
 from core.rules.rule_book import MAX_RULES
-from core.rules.rule_conditions import ConditionSnapshot, RuleCondition
+from core.rules.rule_conditions import ConditionSnapshot, RuleCondition, saved_conditions
 from core.rules.rule_preview import preview_rules
 from core.rules.rule_runtime import LiveState, confirm_write, note_override, plan_tick
 from core.common.validation import resolve_guid
@@ -111,7 +111,8 @@ def preview_sequence(book, plans, steps, conditions=None):
     if not book.rules:
         return {**scope, "status": "blocked", "reason": "no_saved_drafts", "steps": []}
     rules = tuple(replace(rule, enabled=True) for rule in book.rules)
-    conditions = _conditions(conditions, rules)
+    # A hypothesis can override the saved trigger for this simulation only.
+    conditions = saved_conditions(rules) | _conditions(conditions, rules)
     known = {match.name for rule in rules for match in rule.matches}
     restore_basis = {rule.id: "previous" if rule.restore == "previous" else "explicit" for rule in rules}
     snapshots = _inputs(steps, known, names)

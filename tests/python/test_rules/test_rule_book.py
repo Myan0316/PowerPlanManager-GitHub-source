@@ -49,6 +49,27 @@ class RuleBookTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "全部停用"):
             move_draft(parse_book(original), other, "up")
 
+    def test_persisted_conditions_roundtrip_and_backup_never_drops_them(self):
+        from core.rules.rule_draft_backup import parse_backup, prepare_backup, preview_migration
+
+        value = to_object(self.disabled)
+        condition = {"app_match": "foreground", "power": "battery"}
+        value["rules"][0]["condition"] = condition
+        raw, stored = self.store.save(parse_book(value), expected=None)
+        self.assertEqual(self.store.read(), (raw, stored))
+        self.assertEqual(to_object(stored), value)
+        backup = parse_backup(prepare_backup(stored, "complete").payload)
+        self.assertEqual(backup.book, stored)
+        review = preview_migration(backup, replace(stored, rules=()), {support.PLAN_A, support.PLAN_B})
+        self.assertEqual(review["rows"][0]["issues"], ["editor_cannot_preserve_conditions"])
+        for invalid in (None, {"app_match": "foreground"}, {**condition, "script": "invalid"},
+                        {"app_match": "foreground", "power": "unknown"}):
+            value["rules"][0]["condition"] = invalid
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                parse_book(value)
+        self.assertEqual(to_object(migrate_legacy({**self.legacy, "Supply": "ac"}, ID))["rules"][0]["condition"],
+                         {"app_match": "running", "power": "ac"})
+
     def test_rejects_unknown_flags_duplicates_and_unsupported_versions(self):
         real = to_object(self.book)
         for candidate in ({**real, "version": True}, {**real, "version": 2},

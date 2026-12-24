@@ -117,7 +117,10 @@ function appendRuleSequence(library, bridge, currentPlans) {
     // The existing two-argument sequence method predates these conditions.
     // Only a positive flag on the already-read draft snapshot opts in.
     conditional = book.condition_preview_available === true;
-    conditions = new Map();
+    conditions = new Map(conditional ? book.rules.filter(rule =>
+      ["running", "foreground"].includes(rule.condition?.app_match) &&
+      ["any", "ac", "battery"].includes(rule.condition?.power)).map(rule =>
+      [rule.id, {rule_id: rule.id, app_match: rule.condition.app_match, power: rule.condition.power}]) : []);
     pickedRule = book.rules[0].id;
     conditionsOpen = false;
     // A path-based draft can contribute its EXE name, never its path. The
@@ -264,7 +267,7 @@ function appendRuleSequence(library, bridge, currentPlans) {
   function drawConditions(parent, updateSteps) {
     const choices = element("details");
     const caption = element("summary");
-    choices.append(caption, element("p", "只为这次预演临时设置条件。应用和供电条件都满足才匹配；不会读取实际前台或供电，也不会改写草稿。"));
+    choices.append(caption, element("p", "预演从已存条件开始，也可临时修改。应用和供电条件都满足才匹配；这里不读取实际前台或供电，不改写草稿。"));
     const rule = selector(choices, "要设条件的草稿", [...rules.values()].sort((a,b) => a.order - b.order)
       .map(item => [item.id, ruleLabel(item.id)]), pickedRule);
     const app = selector(choices, "应用条件", [["running", "应用在运行"], ["foreground", "应用在前台"]]);
@@ -279,7 +282,7 @@ function appendRuleSequence(library, bridge, currentPlans) {
       title();
     }
     function apply() {
-      if (app.value === "running" && power.value === "any") conditions.delete(pickedRule);
+      if (app.value === "running" && power.value === "any" && !rules.get(pickedRule)?.condition) conditions.delete(pickedRule);
       else conditions.set(pickedRule, {rule_id: pickedRule, app_match: app.value, power: power.value});
       title();
       updateSteps();

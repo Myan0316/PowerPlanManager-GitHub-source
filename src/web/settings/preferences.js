@@ -800,6 +800,19 @@ const preferences = (() => {
       const draftName = field(library, "独立草稿名称", element("input"));
       draftName.type = "text";
       draftName.maxLength = 64;
+      const canSaveConditions = typeof api.save_auto_rule_draft_with_condition === "function";
+      const draftTrigger = canSaveConditions ? selector(library, "独立草稿的应用条件",
+        [["running", "应用在运行"], ["foreground", "应用在前台"]], "running") : null;
+      const draftSupply = canSaveConditions ? selector(library, "独立草稿的供电条件",
+        [...(supply ? [["inherit", "沿用上面的供电选择"]] : []),
+          ["any", "不限供电"], ["ac", "仅插电时"], ["battery", "仅使用电池时"]], supply ? "inherit" : "any") : null;
+      const conditionLabel = condition => {
+        const mode = condition?.app_match === "foreground" ? "应用在前台" : "应用在运行";
+        const power = condition?.power === "ac" ? "仅插电" : condition?.power === "battery" ? "仅电池" : "不限供电";
+        return mode + " · " + power;
+      };
+      if (canSaveConditions) library.append(element("p",
+        "这里的两项条件用于独立草稿，须同时满足。另存不启用；下方「保存规则」不会保存这里的前台条件。"));
       const drafts = element("ol");
       drafts.setAttribute("aria-label", "已保存的独立规则草稿");
       const simulation = element("section");
@@ -830,6 +843,12 @@ const preferences = (() => {
         const previous = importedDraft;
         importedDraft = undefined;
         enabled.disabled = false;
+        if (supply) supply.disabled = false;
+        if (draftTrigger) {
+          draftTrigger.disabled = draftSupply.disabled = false;
+          draftTrigger.value = previous.conditions.trigger;
+          draftSupply.value = previous.conditions.supply;
+        }
         importLane.replaceChildren();
         importLane.hidden = true;
         draftName.value = "";
@@ -856,15 +875,22 @@ const preferences = (() => {
           samePlan(draft.TargetPlan, target) && ["previous", "plan"].includes(draft.Restore) &&
           (draft.Restore === "previous" && draft.RestorePlan === null || samePlan(draft.RestorePlan, fallback)) &&
           Number.isInteger(draft.CooldownSeconds) && draft.CooldownSeconds >= 3 && draft.CooldownSeconds <= 120 &&
-          [3, 4, 5].includes(draft.IntervalSeconds);
+          [3, 4, 5].includes(draft.IntervalSeconds) && draft.Supply === undefined;
       }
       function beginImportedDraft(result, mappedLabels = []) {
-        importedDraft = {config:current(), selectedNames:new Set(selectedNames), saveId:result.save_id, mayCorrect:true};
+        importedDraft = {config:current(), selectedNames:new Set(selectedNames), saveId:result.save_id, mayCorrect:true,
+          conditions:draftTrigger && {trigger:draftTrigger.value,supply:draftSupply.value}};
         selectedNames.clear();
         enabled.disabled = true;
+        if (supply) supply.disabled = true;
+        if (draftTrigger) {
+          draftTrigger.value = "running";
+          draftSupply.value = "any";
+          draftTrigger.disabled = draftSupply.disabled = true;
+        }
         draftName.value = result.draft_name;
         importLane.hidden = false;
-        importLane.replaceChildren(element("p", "已载入一条未保存、停用的独立草稿，只能另存为新草稿。正在生效的规则未变。"),
+        importLane.replaceChildren(element("p", "已载入一条未保存、停用的独立草稿，只能另存为新草稿。迁移入口不编辑触发条件，正在生效的规则未变。"),
           button("放弃已载入草稿", () => {
             finishImportedDraft();
             note("已放弃未保存的备份草稿，原规则编辑器已恢复。");
@@ -932,10 +958,11 @@ const preferences = (() => {
         let refocus;
         drafts.replaceChildren(...book.rules.map((rule, index) => {
           const targetName = plans.find(plan => plan.id === rule.target)?.name || "目标待核对";
-          const item = element("li", "优先级 " + rule.order + " · " + rule.name + " · " + targetName + " · " + rule.matches.length + " 个匹配项");
+          const item = element("li", "优先级 " + rule.order + " · " + rule.name + " · " + targetName + " · " +
+            rule.matches.length + " 个匹配项" + (rule.condition ? " · " + conditionLabel(rule.condition) : ""));
           const hasPath = rule.matches.some(m => m.kind === "path");
           const load = button(hasPath ? "载入路径副本" : "载入为副本", () => {
-            if (hasPath) return pathDraft?.load(rule, book);
+            if (hasPath || rule.condition) return pathDraft?.load(rule, book);
             if (importedDraft) return note("请先另存或放弃已载入的备份草稿。当前编辑未改变。");
             if (dirty && !confirm("用这份草稿替换尚未保存的编辑内容？当前运行的规则不会改变。")) return;
             enabled.checked = false;
@@ -943,6 +970,8 @@ const preferences = (() => {
             restore.value = rule.restore;
             fallback.value = rule.restore_plan || "";
             if (supply) supply.value = "any";
+            if (draftTrigger) draftTrigger.value = rule.condition?.app_match || "running";
+            if (draftSupply) draftSupply.value = rule.condition?.power || "any";
             cooldown.value = rule.cooldown;
             interval.value = book.interval_seconds;
             draftName.value = rule.name.slice(0, 58).replace(/[\uD800-\uDBFF]$/, "") + " 副本";
@@ -954,6 +983,7 @@ const preferences = (() => {
             load.disabled = !pathDraft;
             item.append(element("span", " · 含完整路径，当前版本不能启用。"));
           }
+          if (rule.condition && !hasPath) load.disabled = !canSaveConditions || !pathDraft;
           item.append(load);
           if (pathDraft && typeof api.update_auto_rule_draft_locally === "function" &&
               validDraftRevision(book.revision) && rule.enabled === false) {
@@ -1042,8 +1072,16 @@ const preferences = (() => {
           renderDrafts(result.book);
           finishImportedDraft();
         } else {
-          if (current().Supply) return "独立草稿尚不支持供电条件，未另存。";
-          renderDrafts(await api.save_auto_rule_draft(draftName.value, current()));
+          if (canSaveConditions) {
+            const condition = {app_match: draftTrigger.value,
+              power: draftSupply.value === "inherit" ? supply.value : draftSupply.value};
+            const draft = current();
+            delete draft.Supply; // The independent choice is the only supply field sent.
+            renderDrafts(await api.save_auto_rule_draft_with_condition(draftName.value, draft, condition));
+          } else {
+            if (current().Supply) return "当前桌面连接不支持把供电条件另存为独立草稿，未另存。";
+            renderDrafts(await api.save_auto_rule_draft(draftName.value, current()));
+          }
           draftName.value = "";
         }
         return "已另存为停用草稿，当前规则未改变。";
@@ -1171,6 +1209,7 @@ const preferences = (() => {
             interval_conflict: "与已有草稿共用的检查间隔不同。",
             capacity_conflict: "与已有草稿合计可能超过数量上限。",
             editor_cannot_preserve: "当前单条编辑器不能安全保留这条草稿，只提供核对。",
+            editor_cannot_preserve_conditions: "备份保留了原有条件；迁移入口当前不支持带条件的规则，不会删减条件另存。",
           };
           const reference = {verified:"已核对 GUID",missing:"GUID 在本机不存在",unverified:"本机计划清单未核对",
             not_set:"未指定",previous:"仍为本轮之前的计划，未猜测具体计划"};
@@ -1190,7 +1229,7 @@ const preferences = (() => {
             } else {
               output.append(element("p", `可作为新草稿核对 ${result.can_review_count} 条，待核 ${result.needs_review_count} 条。尚未导入或启用。`));
               if (result.scope === "redacted") output.append(element("p", "隐私备份中替换的原名称和排除的完整路径规则无法恢复。"));
-              output.append(element("p", "本版本不包含前台或供电条件，不会推测补齐。完整路径不会在此显示或检查。"));
+              output.append(element("p", "带前台或供电条件的规则仅核对，暂不迁移。完整路径不会在此显示或检查。"));
               const rows = element("ol");
               rows.setAttribute("aria-label", "备份迁移结果");
               const batch = result.batch;
@@ -1371,7 +1410,7 @@ const preferences = (() => {
               no_saved_drafts: "没有已保存的规则草稿。",
               snapshot_changed: "读取期间计划已变化，请重新预演。",
               inventory_unverified: "未能核对当前计划。",
-              no_match: "没有草稿匹配当前进程。",
+              no_match: "当前没有草稿满足匹配条件。",
               higher_priority_unverified: "优先草稿的匹配无法确认，不能选用后续草稿。",
               target_missing: "获胜草稿没有可用的目标计划。",
               restore_missing: "缺少本轮恢复目标，不能预测切换。",
@@ -1383,7 +1422,8 @@ const preferences = (() => {
               const decision = result.status === "switch" ? "预计切换到" : "已经在目标计划";
               simulation.append(element("p", `优先采用「${winner.name}」：${decision}「${planName(result.target)}」。`));
               const basis = result.restore_basis === "explicit" ? "该草稿指定的计划" : "新一轮开始前的计划";
-              simulation.append(element("p", `若此时开启新一轮，将沿用首胜草稿的恢复策略。所有匹配应用退出后冷却 ${result.cooldown_seconds} 秒，预计恢复到「${planName(result.restore_target)}」（${basis}）。`));
+              const exit = states.some(row => row.condition) ? "所有匹配条件确认不再满足后" : "所有匹配应用退出后";
+              simulation.append(element("p", `若此时开启新一轮，将沿用首胜草稿的恢复策略。${exit}冷却 ${result.cooldown_seconds} 秒，预计恢复到「${planName(result.restore_target)}」（${basis}）。`));
             } else simulation.append(element("p", labels[result.reason] || "无法核对草稿预演。"));
             if (states.length) {
               const order = element("ol");
@@ -1392,7 +1432,11 @@ const preferences = (() => {
                 const names = row.matched_names.join("、");
                 const state = row.state === "unverified" ? "匹配待核对" : row.state === "not_running" ? "未匹配" :
                   row.id === result.winner ? "优先匹配" : result.waiting.includes(row.id) ? "已匹配，等待" : "已匹配";
-                order.append(element("li", `第 ${row.order} 位 · ${row.name} · ${state}${names ? "：" + names : ""}`));
+                const f = row.condition;
+                const app = {matched:"应用已匹配",not_matched:"应用未匹配",unverified:"应用状态待核对"}[f?.app_state];
+                const power = {met:"供电满足",not_met:"供电不满足",unverified:"供电待核对",not_required:"不限供电"}[f?.power_state];
+                const why = f ? ` · ${conditionLabel(f)}：${app || "应用状态待核对"}，${power || "供电待核对"}` : "";
+                order.append(element("li", `第 ${row.order} 位 · ${row.name} · ${state}${names ? "：" + names : ""}${why}`));
               }
               simulation.append(order);
             }
@@ -1420,7 +1464,7 @@ const preferences = (() => {
           const restoreId = showIds && row.restore === "plan" && row.restore_plan ?
             "（已存 GUID：" + row.restore_plan + "）" : "";
           item.append(element("p", "目标：" + targetName + targetId + "；恢复：" + restoreName + restoreId +
-            "；冷却 " + row.cooldown + " 秒。"));
+            "；冷却 " + row.cooldown + " 秒；触发：" + conditionLabel(row.condition) + "。"));
           if (row.matches?.length) item.append(element("p", "匹配：" +
             row.matches.map(match => match.kind === "path" ? "完整路径（在路径草稿中查看）" : "文件名 " + match.value).join("、")));
           for (const finding of row.findings || []) {

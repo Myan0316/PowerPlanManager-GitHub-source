@@ -22,6 +22,7 @@ from core.rules.rule_preview import _observations
 from core.rules.rule_write_journal import LocalJournalChoice, PlanObservation, RuleWriteJournal
 from desktop.rules.autoswitch import activate_unprivileged
 from desktop.rules.rule_mode_controller import RuleModeController, SessionSnapshot
+from desktop.rules.rule_observations import RuleConditionReader, process_rows
 
 _LEASE_NAME = r"Local\PowerPlanManager.DesktopWriter.v1"
 _MACHINE_LEASE_NAME = r"Global\PowerPlanManager.DesktopWriter.v2"
@@ -142,10 +143,11 @@ class NativeRuleRuntimePorts:
         self._lease, self._app_guard, self._legacy = lease, app_guard, legacy
         self._candidate, self._interlock, self._clock = read_candidate, read_interlock, clock
         self._begin, self._confirmed, self._unknown = begin, confirmed, unknown
-        self._submit = submit or (lambda target, expected: activate_unprivileged(target, expected))
+        self._submit = submit or self._submit_unprivileged
         self._operation_owner = None
         self._readback_target = None
         self._process_evidence = self._candidate_evidence = None
+        self._rule_observer = RuleConditionReader()
         self._fault = False
         self._fingerprint = None
         self._inventory_generation = 0
@@ -198,18 +200,34 @@ class NativeRuleRuntimePorts:
 
     @staticmethod
     def _process_rows():
-        names = processes.process_names()
-        if type(names) is not set or any(type(name) is not str or not name for name in names):
-            raise ValueError("Complete process-name observation unavailable.")
-        return tuple({"name": name} for name in sorted(names))
+        return process_rows(processes.process_names())
+
+    def _observe_rule_inputs(self, book):
+        return self._rule_observer.read(book.rules if book is not None else (), scan=self._process_rows)
 
     def _verify_process_evidence(self):
         self._assert_guard()
         if self._process_evidence is None:
             raise ValueError("Process membership for this decision is unavailable.")
-        watched, matched = self._process_evidence
-        if watched.intersection(_observations(self._process_rows())) != matched:
+        watched, matched, condition, instance = self._process_evidence
+        fresh = self._observe_rule_inputs(self._candidate_evidence[1])
+        if fresh.rows is None or watched.intersection(_observations(fresh.rows)) != matched:
             raise ValueError("Relevant process membership changed after the rule decision.")
+        if fresh.conditions != condition or fresh.focused_instance != instance:
+            raise ValueError("Relevant rule conditions changed after the rule decision.")
+
+    def _verify_conditional_decision(self):
+        # Ordinary focus changes should not typically produce pending recovery.
+        # The post-publication check remains necessary because durability may
+        # take longer than a single foreground or power transition.
+        if self._process_evidence is not None and self._process_evidence[2] is not None:
+            self._verify_candidate_evidence()
+            self._verify_process_evidence()
+
+    def _submit_unprivileged(self, target, expected):
+        if self._process_evidence is not None and self._process_evidence[2] is not None:
+            return activate_unprivileged(target, expected, before_submit=self._verify_conditional_decision)
+        return activate_unprivileged(target, expected)
 
     def _verify_candidate_evidence(self):
         self._assert_guard()
@@ -228,10 +246,8 @@ class NativeRuleRuntimePorts:
             self._legacy_generation += 1
         legacy_round = LegacyRound(seq, target, restore, overridden) if engaged else None
         _, before = self._plans()
-        try:
-            running = self._process_rows()
-        except (OSError, ValueError, RuntimeError):
-            running = None
+        inputs = self._observe_rule_inputs(book)
+        running = inputs.rows
         rows, after = self._plans()
         final_pending, final_unknown = self._flags()
         if before != after or (pending, unknown) != (final_pending, final_unknown):
@@ -250,10 +266,11 @@ class NativeRuleRuntimePorts:
             patterns = tuple(match for rule in book.rules for match in rule.matches)
             if patterns and all(match.path is None for match in patterns):
                 watched = frozenset(match.name for match in patterns)
-                self._process_evidence = watched, watched.intersection(_observations(running))
+                self._process_evidence = (watched, watched.intersection(_observations(running)),
+                                          inputs.conditions, inputs.focused_instance)
         return SessionSnapshot(revision, book, rows, LiveEvidence(
             "legacy", self._legacy_generation, self._inventory_generation, unknown, legacy_round,
-        ), running, self._clock(), pending)
+        ), running, self._clock(), pending, inputs.conditions)
 
     def _stop_legacy(self):
         self._assert_guard()
@@ -276,6 +293,10 @@ class NativeRuleRuntimePorts:
             raise WriteRejectedBeforeEffect("Cannot verify latest plan inventory.") from error
         if current != expected_active or target not in labels or current == target:
             raise WriteRejectedBeforeEffect("Active or target plan changed before submission.")
+        try:
+            self._verify_conditional_decision()
+        except (OSError, ValueError, RuntimeError) as error:
+            raise WriteRejectedBeforeEffect("Rule conditions changed before publication.") from error
         try:
             if self._begin(target, expected_active) is not None:
                 raise ValueError("Write intent was not acknowledged.")
@@ -402,6 +423,7 @@ class JournaledRuleRuntime:
         # Failure here leaves the already-published intent for reconciliation.
         if power_plans.get_active_plan_id() != expected_active:
             raise ValueError("Active plan changed during journal publication.")
+        self._ports._verify_candidate_evidence()
         self._ports._verify_process_evidence()
         system.powercfg("/setactive", target)
 

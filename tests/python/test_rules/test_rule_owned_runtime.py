@@ -113,8 +113,14 @@ class OwnedRuleRuntimeTests(TestCase):
         self.enterContext(patch.object(production.power_plans, "get_active_plan_id", side_effect=lambda: active[0]))
         self.enterContext(patch("core.scheduling.processes.process_names", return_value={"game.exe"}))
         api = app.PlanApi()
-        api.save_auto_rule_draft("Game", {"Enabled": False, "Processes": ["game.exe"], "TargetPlan": _B,
-                                        "CooldownSeconds": 8})
+        self.enterContext(patch("core.platform.system_power.read",
+                                return_value={"source": "ac", "battery_present": True}))
+        draft = {"Enabled": False, "Processes": ["game.exe"], "TargetPlan": _B, "CooldownSeconds": 8, "Supply": "ac"}
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            api.save_auto_rule_draft_with_condition("Conflict", draft, {"app_match": "foreground", "power": "any"})
+        self.assertEqual(api.list_auto_rule_drafts()["rules"], [])
+        saved = api.save_auto_rule_draft("Game", draft)
+        self.assertEqual(saved["rules"][0]["condition"], {"app_match": "running", "power": "ac"})
         staged = api.review_saved_auto_rule_configuration(True)
         api.stage_saved_auto_rule_configuration(staged["stage_review_id"])
         self.assertEqual(api.prepare_local_rule_session()["reason"], "runtime_not_admitted")

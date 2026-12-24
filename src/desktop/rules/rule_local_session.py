@@ -122,7 +122,8 @@ class LocalRuleSession:
                 result = controller.review_enable()
                 shown = result.review
                 title = "启用本次多规则会话"
-                text = "仅本次运行启用多规则。下一次检查可能按规则切换电源计划。重启后不会自动启用。继续吗？"
+                text = ("仅本次运行启用已核对的多规则。下一次检查可能按规则切换电源计划；"
+                        "已保存的程序触发和供电条件须同时满足。重启后不会自动启用。继续吗？")
             elif action == "stop_keep":
                 result = controller.review_stop()
                 shown = result.stop_review

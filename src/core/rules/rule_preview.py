@@ -5,7 +5,7 @@ import ntpath
 import re
 
 from core.common.app_settings import validate_autoswitch, validate_process_name
-from core.rules.rule_conditions import evaluate_condition
+from core.rules.rule_conditions import RuleCondition, evaluate_condition
 from core.common.validation import resolve_guid
 
 
@@ -45,6 +45,8 @@ class Rule:
     restore: str
     restore_plan: str | None
     cooldown: int
+    # Missing means the historical running/any behavior.
+    condition: RuleCondition | None = None
 
 
 @dataclass(frozen=True)

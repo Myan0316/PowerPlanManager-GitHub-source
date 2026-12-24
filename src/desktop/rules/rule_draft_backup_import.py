@@ -260,7 +260,7 @@ def append_editor_draft(offer, order, name, draft, *, visible_epoch, draft_sourc
         return blocked("mapped_draft_changed")
     try:
         candidate = validate_autoswitch(draft)
-        if not candidate["Processes"] or not candidate["TargetPlan"]:
+        if "Supply" in candidate or not candidate["Processes"] or not candidate["TargetPlan"]:
             return blocked("backup_rule_not_loadable")
         if candidate["Restore"] == "plan" and not candidate["RestorePlan"]:
             return blocked("backup_rule_not_loadable")

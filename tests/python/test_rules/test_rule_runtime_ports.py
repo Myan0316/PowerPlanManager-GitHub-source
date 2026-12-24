@@ -134,9 +134,11 @@ class RuntimePortTests(unittest.TestCase):
         self.calls.append(("legacy", plan))
         self.active = plan
 
-    def write_native(self, target, expected):
+    def write_native(self, target, expected, *, before_submit=None):
         self.assertTrue(self.held and self.pending and self.legacy.handoff_quiescent())
         self.assertEqual(self.active, expected)
+        if before_submit is not None:
+            before_submit()
         self.calls.append(("native", target, expected))
         self.active = target
 
@@ -177,6 +179,53 @@ class RuntimePortTests(unittest.TestCase):
         self.assertEqual(self.controller.tick().status, "applied")
         self.assertEqual(self.calls, [("begin", B, A), ("native", B, A), ("confirmed", B)])
         self.assertEqual(self.read.call_count, 2)
+
+    def test_saved_foreground_and_supply_trigger_and_recheck_instance_before_effect(self):
+        from core.rules.rule_book import to_object
+        from desktop.rules import rule_observations as observations
+
+        value = to_object(self.book)
+        value["rules"][0]["condition"] = {"app_match": "foreground", "power": "ac"}
+        self.book = parse_book(value)
+        native = Mock()
+        native.current.return_value = (10, 11, 12)
+        native.identify.return_value = (10, 11, 12, 101)
+        self.runtime._rule_observer = observations.RuleConditionReader(lambda: native)
+        supply = {"source": "battery", "battery_present": True}
+        now = [0.0]
+        self.runtime._clock = lambda: now[0]
+        with (patch.object(ports.processes, "_snapshot", return_value={12: "game.exe", 22: "other.exe"}),
+              patch.object(observations.system_power, "read", side_effect=lambda: dict(supply))):
+            self.enable()
+            self.assertEqual(self.controller.tick().status, "idle")  # foreground alone isn't enough
+            supply["source"] = "ac"
+            native.current.return_value = None
+            self.assertEqual(self.controller.tick().status, "blocked")  # unknown focus isn't absence
+            native.current.return_value = (10, 11, 12)
+            self.assertEqual(self.controller.tick().status, "applied")
+            self.assertEqual(self.active, B)
+            self.assertEqual(self.calls, [("begin", B, A), ("native", B, A), ("confirmed", B)])
+            native.current.return_value = (20, 21, 22)
+            self.assertEqual(self.controller.tick().reason, "conditions_not_met")
+            now[0] = 10.0
+
+            def read_after_inventory():
+                # The previously running app comes back to the foreground
+                # during the submitter's active-plan read after publication,
+                # not at the earlier pre-publication check.
+                if self.pending:
+                    native.current.return_value = (10, 11, 12)
+                    native.identify.return_value = (10, 11, 12, 202)
+                return self.active
+
+            self.read.side_effect = read_after_inventory
+            self.write.side_effect = activate_unprivileged
+            with patch.object(ports.system, "powercfg") as command:
+                self.assertEqual(self.controller.tick().reason, "write_outcome_unknown")
+            command.assert_not_called()
+            self.assertEqual(self.active, B)
+            self.assertEqual(self.calls[-2:], [("begin", A, B), ("unknown", A)])
+            self.assertEqual(self.write.call_count, 2)
 
     def test_bridge_uses_real_unprivileged_expected_active_path(self):
         from core.platform import system

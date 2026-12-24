@@ -11,6 +11,7 @@ import unicodedata
 from uuid import uuid4
 
 from core.common.app_settings import MAX_BYTES, MAX_PROCESSES, validate_autoswitch
+from core.rules.rule_conditions import parse_condition
 from core.rules.rule_preview import Match, Rule
 from core.common.validation import resolve_guid
 
@@ -42,7 +43,7 @@ def _guid(value, label, optional=False):
 
 
 def _parse_rule(row):
-    if type(row) is not dict or set(row) != _RULE_FIELDS:
+    if type(row) is not dict or set(row) not in (_RULE_FIELDS, _RULE_FIELDS | {"condition"}):
         raise ValueError("规则字段不完整或含未知字段。")
     name = row["name"]
     if (type(name) is not str or not name.strip() or len(name) > 64
@@ -71,7 +72,8 @@ def _parse_rule(row):
     if enabled and (not matches or target is None or (restore == "plan" and restore_plan is None)):
         raise ValueError("启用规则需填写应用、目标和必要的恢复计划。")
     return Rule(_guid(row["id"], "规则"), name.strip(), enabled, _integer(row["order"], 1, MAX_RULES, "排序"),
-                tuple(matches), target, restore, restore_plan, _integer(row["cooldown"], 3, 120, "冷却秒数"))
+                tuple(matches), target, restore, restore_plan, _integer(row["cooldown"], 3, 120, "冷却秒数"),
+                parse_condition(row["condition"]) if "condition" in row else None)
 
 
 def parse_book(data):
@@ -92,7 +94,9 @@ def to_object(book):
          "matches": [{"kind": "path", "value": match.path} if match.path is not None
                      else {"kind": "name", "value": match.name} for match in row.matches],
          "target": row.target, "restore": row.restore, "restore_plan": row.restore_plan,
-         "cooldown": row.cooldown} for row in book.rules]}
+         "cooldown": row.cooldown,
+         **({"condition": {"app_match": row.condition.app_match, "power": row.condition.power}}
+            if row.condition is not None else {})} for row in book.rules]}
 
 
 def draft_book_view(raw, book):
@@ -122,13 +126,12 @@ def move_draft(book, rule_id, direction):
 def migrate_legacy(legacy, identifier):
     """Preview an exact legacy equivalent as a draft; do not change legacy config."""
     old = validate_autoswitch(legacy)
-    if "Supply" in old:
-        raise ValueError("独立草稿不支持供电条件，不能省略条件后迁移。")
     return parse_book({"version": VERSION, "interval_seconds": old["IntervalSeconds"], "rules": [
         {"id": identifier, "name": "原有规则", "enabled": old["Enabled"], "order": 1,
          "matches": [{"kind": "name", "value": name} for name in old["Processes"]],
          "target": old["TargetPlan"], "restore": old["Restore"], "restore_plan": old["RestorePlan"],
-         "cooldown": old["CooldownSeconds"]}]})
+         "cooldown": old["CooldownSeconds"],
+         **({"condition": {"app_match": "running", "power": old["Supply"]}} if "Supply" in old else {})}]})
 
 
 def _unique(pairs):

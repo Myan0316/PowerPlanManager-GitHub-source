@@ -2503,6 +2503,7 @@ function geometry(scale) {
             draft:{Enabled:false,Processes:["game.exe"],TargetPlan:fixture.plans[1].id,Restore:"plan",
               RestorePlan:fixture.plans[0].id,CooldownSeconds:11,IntervalSeconds:4}};
         };
+        api.save_auto_rule_draft_with_condition=async()=>{throw Error("backup drafts must not use the conditional editor");};
         api.save_loaded_rule_draft_from_backup=async (saveId,name,draft)=>{
           fixture.backupDraftSaves.push([saveId,name,structuredClone(draft)]);
           if (fixture.rejectBackupSave) return {status:"blocked",reason:"no_tail_rule_order",persisted:false};
@@ -2644,6 +2645,10 @@ function geometry(scale) {
       assert.equal(await draftName.inputValue(),"");
       assert.equal(await settings.getByRole("button",{name:"放弃已载入草稿",exact:true}).count(),0);
 
+      const draftTrigger = settings.getByRole("combobox",{name:"独立草稿的应用条件",exact:true});
+      const draftSupply = settings.getByRole("combobox",{name:"独立草稿的供电条件",exact:true});
+      await draftTrigger.selectOption("foreground");
+      await draftSupply.selectOption("battery");
       await pick.click();
       await load.click();
       await settings.getByText(/只能另存为新草稿/).waitFor();
@@ -2651,10 +2656,18 @@ function geometry(scale) {
       assert.equal(await enabled.isDisabled(),true);
       assert.equal(await enabled.isChecked(),false);
       assert.equal(await liveSave.isDisabled(),true);
+      assert.equal(await draftTrigger.isDisabled(),true);
+      assert.equal(await draftSupply.isDisabled(),true);
+      assert.equal(await draftTrigger.inputValue(),"running");
+      assert.equal(await draftSupply.inputValue(),"any");
       assert.deepEqual(await backupPage.evaluate(()=>fixture.ruleDrafts),[]);
       await settings.getByRole("button",{name:"放弃已载入草稿",exact:true}).click();
       assert.equal(await draftName.inputValue(),"");
       assert.equal(await enabled.isEnabled(),true);
+      assert.equal(await draftTrigger.isEnabled(),true);
+      assert.equal(await draftSupply.isEnabled(),true);
+      assert.equal(await draftTrigger.inputValue(),"foreground");
+      assert.equal(await draftSupply.inputValue(),"battery");
       assert.equal(await settings.locator("#rule-target-plan").inputValue(),oldState.TargetPlan || "");
 
       await pick.click();
@@ -2798,6 +2811,65 @@ function geometry(scale) {
       assert.deepEqual(await backupPage.evaluate(()=>fixture.writes),[]);
       await backupPage.close();
       report.checks.push("independent rule backup, explicit local mapping, stopped copy and explicitly selected batch without touching live rules");
+    }
+
+    {
+      const conditionsPage = await testPage();
+      await conditionsPage.setViewportSize({width:364,height:490});
+      await conditionsPage.evaluate(() => {
+        const bridge = pywebview.api, store = bridge.save_auto_rule_draft;
+        fixture.settings.AutoSwitch.Processes = ["game.exe"];
+        fixture.settings.AutoSwitch.TargetPlan = fixture.plans[1].id;
+        fixture.conditionCapability = true;
+        bridge.save_auto_rule_draft_with_condition = async (name, draft, condition) => {
+          const stored = await store(name, draft);
+          fixture.ruleDrafts.at(-1).condition = structuredClone(condition);
+          stored.rules.at(-1).condition = structuredClone(condition);
+          return stored;
+        };
+        // Enables the existing independent editor, not the runtime.
+        bridge.save_auto_rule_path_draft = async () => { throw Error("not used"); };
+        bridge.update_auto_rule_draft_locally = async (id, revision, name, input) => {
+          const draft = fixture.ruleDrafts.find(row => row.id === id);
+          fixture.conditionEdited = structuredClone(input.Condition);
+          draft.condition = structuredClone(input.Condition);
+          fixture.draftRevision++;
+          return {status:"updated",updated_id:id,draft:structuredClone(draft),
+                  revision:fixture.draftRevision.toString(16).padStart(64,"0")};
+        };
+      });
+      const settings = conditionsPage.getByRole("dialog");
+      await conditionsPage.locator("#configure-rule").click();
+      await settings.getByText("独立规则草稿（不会运行）",{exact:true}).click();
+      const trigger = settings.getByRole("combobox",{name:"独立草稿的应用条件",exact:true});
+      const supply = settings.getByRole("combobox",{name:"独立草稿的供电条件",exact:true});
+      await settings.getByLabel("独立草稿名称",{exact:true}).fill("前台游戏");
+      await trigger.selectOption("foreground");
+      await supply.selectOption("battery");
+      await settings.getByRole("button",{name:"另存为独立草稿",exact:true}).click();
+      const rows = settings.getByRole("list",{name:"已保存的独立规则草稿"});
+      await rows.getByText(/前台游戏.*应用在前台.*仅电池/).waitFor();
+      assert.deepEqual(await conditionsPage.evaluate(()=>fixture.ruleDrafts[0].condition),
+        {app_match:"foreground",power:"battery"});
+      await rows.getByRole("button",{name:"编辑此草稿 前台游戏",exact:true}).click();
+      const editor = settings.locator("#rule-path-draft");
+      const editTrigger = editor.getByRole("combobox",{name:"独立草稿的应用条件",exact:true});
+      const editSupply = editor.getByRole("combobox",{name:"独立草稿的供电条件",exact:true});
+      assert.equal(await editTrigger.inputValue(),"foreground");
+      assert.equal(await editSupply.inputValue(),"battery");
+      await editSupply.selectOption("ac");
+      await editor.getByRole("button",{name:"保存此草稿的修改",exact:true}).click();
+      await rows.getByText(/前台游戏.*应用在前台.*仅插电/).waitFor();
+      assert.deepEqual(await conditionsPage.evaluate(()=>fixture.conditionEdited),{app_match:"foreground",power:"ac"});
+      await rows.getByRole("button",{name:"载入为副本 前台游戏",exact:true}).click();
+      assert.equal(await editTrigger.inputValue(),"foreground");
+      assert.equal(await editSupply.inputValue(),"ac");
+      await editor.getByRole("button",{name:"另存为独立草稿副本",exact:true}).click();
+      await rows.getByText(/前台游戏 副本.*应用在前台.*仅插电/).waitFor();
+      assert.deepEqual(await conditionsPage.evaluate(()=>[fixture.rules,fixture.writes,fixture.settings.AutoSwitch.Enabled]),
+        [[],[],false]);
+      await conditionsPage.close();
+      report.checks.push("saved multi-rule foreground and supply conditions round-trip in the editable local draft without enabling or writing a power plan");
     }
 
     for (const scale of [1,1.25,1.5,2]) {

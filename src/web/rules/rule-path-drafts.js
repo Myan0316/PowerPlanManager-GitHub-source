@@ -19,13 +19,19 @@ function appendRulePathDraft(parent, api, {button, work, renderDrafts, invalidat
   const grid = element("div", "", "fields");
   const options = () => [["", "请选择计划"], ...planOptions()];
   const target = selector(grid, "草稿目标计划", options(), "");
-  const policy = selector(grid, "草稿退出后", [["previous", "恢复上一个计划"], ["plan", "切换至指定计划"]]);
+  const hasConditions = typeof api.save_auto_rule_draft_with_condition === "function";
+  const application = hasConditions ? selector(grid, "独立草稿的应用条件",
+    [["running", "应用在运行"], ["foreground", "应用在前台"]], "running") : null;
+  const supply = hasConditions ? selector(grid, "独立草稿的供电条件",
+    [["any", "不限供电"], ["ac", "仅插电时"], ["battery", "仅使用电池时"]], "any") : null;
+  const policy = selector(grid, hasConditions ? "草稿不再满足条件后" : "草稿退出后",
+    [["previous", "恢复上一个计划"], ["plan", "切换至指定计划"]]);
   const fallback = selector(grid, "草稿恢复计划", options(), "");
   const cooldown = field(grid, "草稿冷却秒数", element("input"));
   Object.assign(cooldown, {type: "number", min: 3, max: 120, required: true, value: 8});
   const interval = selector(grid, "独立草稿共用检查间隔（秒）", [3, 4, 5].map(n => [n, n]), "4");
   panel.append(grid);
-  let changed = false, sharedInterval = null, epoch = 0, editing;
+  let changed = false, sharedInterval = null, epoch = 0, editing, copyingFilename = false;
   const invalidate = () => { ++epoch; };
   document.addEventListener("visibilitychange", invalidate);
   window.addEventListener("ppm-desktop-visibility", invalidate);
@@ -36,12 +42,15 @@ function appendRulePathDraft(parent, api, {button, work, renderDrafts, invalidat
   function reset() {
     name.value = paths.value = filenames.value = target.value = fallback.value = "";
     editing = undefined;
+    copyingFilename = false;
     namesLabel.hidden = true;
     summary.textContent = "按完整 EXE 路径建立草稿";
     save.textContent = "另存为完整路径草稿";
     save.disabled = false;
     timing.textContent = "只在本机保存停用草稿。当前版本不能核对或启用完整路径匹配，不会把路径改成文件名匹配。";
     policy.value = "previous";
+    if (application) application.value = "running";
+    if (supply) supply.value = "any";
     cooldown.value = "8";
     interval.value = String(sharedInterval ?? 4);
     showFallback();
@@ -60,7 +69,7 @@ function appendRulePathDraft(parent, api, {button, work, renderDrafts, invalidat
   const save = button("另存为完整路径草稿", () => work(async () => {
     const full = lines(paths), names = lines(filenames);
     if (!name.value.trim()) return "请填写草稿名称。";
-    const requiresPath = !editing || editing.rule.matches.some(match => match.kind === "path");
+    const requiresPath = editing ? editing.rule.matches.some(match => match.kind === "path") : !copyingFilename;
     if (!full.length && !requiresPath && !names.length) return "请至少填写一个应用匹配项。";
     if ((!full.length && requiresPath) || full.length + names.length > 64 || full.some(value =>
       value.length > 520 || !/^[a-z]:\\[^<>:"/|?*\x00-\x1f]+\.exe$/i.test(value) ||
@@ -75,6 +84,7 @@ function appendRulePathDraft(parent, api, {button, work, renderDrafts, invalidat
       Paths: full, FileNames: names, TargetPlan: target.value,
       Restore: policy.value, RestorePlan: policy.value === "plan" ? fallback.value : null,
       CooldownSeconds: Number(cooldown.value), IntervalSeconds: Number(interval.value),
+      ...(hasConditions ? {Condition: {app_match: application.value, power: supply.value}} : {}),
     };
     if (editing) {
       const {book, rule, revision, currentRevision} = editing;
@@ -118,19 +128,26 @@ function appendRulePathDraft(parent, api, {button, work, renderDrafts, invalidat
       return "已更新停用草稿。正在运行的规则、待用配置和电源计划未变。";
     }
     let book;
+    const pathSave = !copyingFilename || full.length > 0;
     try {
-      book = await api.save_auto_rule_path_draft(name.value, draft);
+      book = pathSave ? await api.save_auto_rule_path_draft(name.value, draft)
+        : await api.save_auto_rule_draft_with_condition(name.value, {
+          Enabled:false, Processes:names, TargetPlan:draft.TargetPlan,
+          Restore:draft.Restore, RestorePlan:draft.RestorePlan,
+          CooldownSeconds:draft.CooldownSeconds, IntervalSeconds:draft.IntervalSeconds,
+        }, draft.Condition);
     } catch {
       // Do not surface raw exceptions which can carry client or system paths.
       return "未收到可核对的另存结果。请先查看已存草稿，再核对名称、匹配项和共用间隔。";
     }
-    if (sentAt !== epoch || !visible() || book?.status !== "saved" || book.activation_available !== false ||
-        !Array.isArray(book.rules)) {
+    if (sentAt !== epoch || !visible() || (pathSave && (book?.status !== "saved" || book.activation_available !== false)) ||
+        !Array.isArray(book?.rules)) {
       return "未收到可核对的另存结果。请先查看已存草稿，不要直接重试。";
     }
     renderDrafts(book);
     finish();
-    return "已另存为停用的完整路径草稿，运行中的规则未改变。";
+    return pathSave ? "已另存为停用的完整路径草稿，运行中的规则未改变。"
+      : "已另存为停用草稿副本，运行中的规则未改变。";
   }));
   panel.append(element("div", "", "actions"));
   panel.lastElementChild.append(save, button("放弃本次草稿编辑", () => {
@@ -168,6 +185,11 @@ function appendRulePathDraft(parent, api, {button, work, renderDrafts, invalidat
         summary.textContent = "编辑已存停用草稿";
         save.textContent = "保存此草稿的修改";
         timing.textContent = "保存只更新这份停用草稿，不改顺序、正在运行的规则或待用配置。";
+      } else if (hasConditions && !rule.matches.some(match => match.kind === "path")) {
+        copyingFilename = true;
+        summary.textContent = "另存已存草稿的独立副本";
+        save.textContent = "另存为独立草稿副本";
+        timing.textContent = "这个副本保留触发条件；不会改变运行中的规则或电源计划。";
       }
       name.value = forEdit ? rule.name : rule.name.slice(0, 58).replace(/[\uD800-\uDBFF]$/, "") + " 副本";
       paths.value = rule.matches.filter(match => match.kind === "path").map(match => match.value).join("\n");
@@ -178,6 +200,8 @@ function appendRulePathDraft(parent, api, {button, work, renderDrafts, invalidat
         select.value = value || "";
       }
       policy.value = rule.restore;
+      if (application) application.value = rule.condition?.app_match || "running";
+      if (supply) supply.value = rule.condition?.power || "any";
       cooldown.value = rule.cooldown;
       showFallback();
       revise(true);

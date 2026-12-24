@@ -11,6 +11,7 @@ import re
 from threading import Lock
 
 from core.rules.rule_book import RuleBook
+from core.rules.rule_conditions import ConditionSnapshot
 from core.rules.rule_driver import DriverResult, RuleDriver, Snapshot, WriteRejectedBeforeEffect
 from core.rules.rule_mode_change import (
     LiveEvidence, LocalChoice, ReviewedModeChange, plan_mode_change, review_mode_change,
@@ -36,6 +37,7 @@ class SessionSnapshot:
     processes: tuple | list | None
     now: float
     legacy_pending: bool = False
+    condition_snapshot: ConditionSnapshot | None = None
 
 
 @dataclass(frozen=True)
@@ -256,7 +258,7 @@ class RuleModeController:
         # Transform copies in memory only. The staged book remains disabled
         # and cannot be the authority for resuming after a restart.
         rules = tuple(replace(rule, enabled=True) for rule in result.review.observation.drafts.rules)
-        return Snapshot(rules, sample.plans, sample.processes, sample.now)
+        return Snapshot(rules, sample.plans, sample.processes, sample.now, sample.condition_snapshot)
 
     def _driver_write(self, target, expected_active):
         if not self._writer_is_quiescent():

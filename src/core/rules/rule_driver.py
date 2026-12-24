@@ -8,6 +8,7 @@ and stopping/replacing a running configuration belong to future integration.
 from dataclasses import dataclass, replace
 from threading import Lock
 
+from core.rules.rule_conditions import ConditionSnapshot, saved_conditions
 from core.rules.rule_runtime import LiveState, WriteIntent, confirm_write, note_override, plan_stop_restore, plan_tick
 from core.common.validation import resolve_guid
 
@@ -26,6 +27,7 @@ class Snapshot:
     plans: tuple | list
     processes: tuple | list | None
     now: float
+    condition_snapshot: ConditionSnapshot | None = None
 
 
 @dataclass(frozen=True)
@@ -87,7 +89,12 @@ class RuleDriver:
             source = self._source()
             if type(source) is not Snapshot:
                 raise TypeError("Invalid snapshot.")
-            decision = plan_tick(self._state, source.rules, source.plans, source.processes, source.now)
+            conditions = saved_conditions(source.rules)
+            if conditions and source.processes is None:
+                raise ValueError("Process evidence unavailable for a conditional rule.")
+            decision = plan_tick(self._state, source.rules, source.plans, source.processes, source.now,
+                                 conditions=conditions,
+                                 condition_snapshot=source.condition_snapshot)
         except Exception:
             self._interrupt_absence()
             return self._result("blocked", "snapshot_unavailable")
