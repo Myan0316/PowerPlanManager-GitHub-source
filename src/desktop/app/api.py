@@ -438,10 +438,16 @@ class PlanApi:
 
         return save_process_groups(config)
 
-    def apply_process_group_rules(self, targets):
-        from core.scheduling.process_metrics import apply_process_rules
+    def get_process_group_write_capabilities(self):
+        """Group drafts are read-only until exact-instance confirmation is available."""
+        return {"affinity": "read_only", "cpuset": "read_only",
+                "reason": "instance_confirmation_required"}
 
-        return apply_process_rules(targets)
+    def apply_process_group_rules(self, targets):
+        """Reject legacy name-based requests, including from older WebViews."""
+        # A native manual-mode gate does not grant authority to match by name.
+        # Older renderers treat every normal return as “applied.”
+        raise RuntimeError("当前仅支持保存分组方案，不能按文件名修改进程。")
 
     def tray_card_snapshot(self):
         """Lightweight snapshot for the tray hover card; samples only while card is visible."""

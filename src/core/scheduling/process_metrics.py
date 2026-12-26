@@ -1,4 +1,4 @@
-"""Live process metrics (CPU%, memory, thread count) and group policy application."""
+"""Read live process metrics and store process-group drafts without applying them."""
 
 import ctypes
 from ctypes import wintypes
@@ -11,19 +11,6 @@ from core.common.paths import data_directory
 from core.scheduling.processes import PROCESSENTRY32W, TH32CS_SNAPPROCESS
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-PROCESS_SET_INFORMATION = 0x0200
-PROCESS_SET_LIMITED_INFORMATION = 0x2000
-
-PRIORITY_CLASSES = {
-    "idle": 0x00000040,
-    "low": 0x00000040,
-    "below": 0x00004000,
-    "below_normal": 0x00004000,
-    "normal": 0x00000020,
-    "above": 0x00008000,
-    "above_normal": 0x00008000,
-    "high": 0x00000080,
-}
 
 SYSTEM_PROCESS_NAMES = frozenset({
     "[system process]", "system", "registry", "memory compression",
@@ -193,134 +180,6 @@ class ProcessMetricsSampler:
             "cpu_count": self._cpu_count,
             "per_core": self._sample_per_core(),
         }
-
-
-def apply_process_rules(targets):
-    """Apply affinity / default CPU sets / priority to matching running processes.
-
-    targets: list of {"name": "foo.exe", "processors": [0, 1, ...], "mode": "cpuset"|"affinity", "priority": "normal"}
-    Returns {"applied": int, "skipped": int, "matched": int}.
-    """
-    if os.name != "nt" or not isinstance(targets, list):
-        return {"applied": 0, "skipped": 0, "matched": 0}
-
-    by_name = {}
-    for t in targets:
-        if not isinstance(t, dict):
-            continue
-        name = str(t.get("name") or "").strip().lower()
-        procs = [int(p) for p in (t.get("processors") or []) if isinstance(p, int) and 0 <= p < 64]
-        if not name or not procs:
-            continue
-        by_name[name] = {
-            "processors": sorted(set(procs)),
-            "mode": "affinity" if t.get("mode") == "affinity" else "cpuset",
-            "priority": str(t.get("priority") or "normal").lower(),
-        }
-    if not by_name:
-        return {"applied": 0, "skipped": 0, "matched": 0}
-
-    kernel32 = ctypes.WinDLL("kernel32.dll", winmode=0x800)
-    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-    kernel32.Process32FirstW.restype = wintypes.BOOL
-    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-    kernel32.Process32NextW.restype = wintypes.BOOL
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-    kernel32.SetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_size_t]
-    kernel32.SetProcessAffinityMask.restype = wintypes.BOOL
-    kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-    kernel32.SetPriorityClass.restype = wintypes.BOOL
-
-    set_cpu_sets = getattr(kernel32, "SetProcessDefaultCpuSets", None)
-    if set_cpu_sets is not None:
-        set_cpu_sets.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.ULONG), wintypes.ULONG]
-        set_cpu_sets.restype = wintypes.BOOL
-
-    # Map logical processor number -> CPU Set ID (0x100 + proc_num on single-group Windows, or query via GetSystemCpuSetInformation)
-    cpu_set_ids = _query_cpu_set_id_map(kernel32)
-
-    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-    if snap in (None, 0, ctypes.c_void_p(-1).value):
-        return {"applied": 0, "skipped": 0, "matched": 0}
-
-    matched = applied = skipped = 0
-    entry = PROCESSENTRY32W()
-    entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-    try:
-        ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
-        while ok:
-            pid = int(entry.th32ProcessID)
-            rule = by_name.get(entry.szExeFile.lower())
-            if pid > 4 and rule:
-                matched += 1
-                access = PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION
-                handle = kernel32.OpenProcess(access, False, pid)
-                if not handle:
-                    handle = kernel32.OpenProcess(PROCESS_SET_LIMITED_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-                if not handle:
-                    skipped += 1
-                else:
-                    try:
-                        wrote = False
-                        if rule["mode"] == "cpuset" and set_cpu_sets is not None and cpu_set_ids:
-                            ids = [cpu_set_ids[p] for p in rule["processors"] if p in cpu_set_ids]
-                            if ids:
-                                arr = (wintypes.ULONG * len(ids))(*ids)
-                                wrote = bool(set_cpu_sets(handle, arr, len(ids)))
-                        if not wrote:
-                            mask = 0
-                            for p in rule["processors"]:
-                                mask |= 1 << p
-                            wrote = bool(kernel32.SetProcessAffinityMask(handle, mask))
-                        prio_val = PRIORITY_CLASSES.get(rule["priority"])
-                        if prio_val is not None:
-                            kernel32.SetPriorityClass(handle, prio_val)
-                        if wrote:
-                            applied += 1
-                        else:
-                            skipped += 1
-                    finally:
-                        kernel32.CloseHandle(handle)
-            ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
-    finally:
-        kernel32.CloseHandle(snap)
-
-    return {"applied": applied, "skipped": skipped, "matched": matched}
-
-
-def _query_cpu_set_id_map(kernel32):
-    """Map group-0 logical processor index -> Windows CPU Set ID."""
-    fn = getattr(kernel32, "GetSystemCpuSetInformation", None)
-    if fn is None:
-        return {}
-    fn.argtypes = [ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG), wintypes.HANDLE, wintypes.ULONG]
-    fn.restype = wintypes.BOOL
-    needed = wintypes.ULONG(0)
-    fn(None, 0, ctypes.byref(needed), None, 0)
-    if not 32 <= needed.value <= 2 * 1024 * 1024:
-        return {}
-    buf = (ctypes.c_ubyte * needed.value)()
-    if not fn(buf, needed.value, ctypes.byref(needed), None, 0):
-        return {}
-    raw = bytes(buf[:needed.value])
-    mapping = {}
-    offset = 0
-    import struct
-    while offset + 20 <= len(raw):
-        size, kind = struct.unpack_from("<II", raw, offset)
-        if not 20 <= size <= len(raw) - offset:
-            break
-        if kind == 0:  # CpuSetInformation
-            cs_id, group, lp_idx = struct.unpack_from("<IHB", raw, offset + 8)
-            if group == 0:
-                mapping[lp_idx] = cs_id
-        offset += size
-    return mapping
 
 
 def groups_config_path():

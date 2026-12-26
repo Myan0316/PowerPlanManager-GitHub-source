@@ -13,8 +13,8 @@
     ["high", "高"],
   ];
   const MODE_HINT = {
-    affinity: "进程只能在所选处理器上运行。适合让游戏独占性能核或 3D V-Cache CCD；选得太少可能掉帧。",
-    cpuset: "Windows 优先把进程放到所选处理器，繁忙时仍可借用其他核心。更安全，推荐默认使用。",
+    affinity: "限制进程可使用的逻辑处理器；不表示独占核心。",
+    cpuset: "设置进程默认 CPU 集合（CPU Sets）；不代表线程只在该集合中运行。",
   };
 
   let arch = null;
@@ -27,6 +27,10 @@
   let painting = null;
   let paintOn = true;
   let isDragging = false;
+  let writeCapabilities = null;
+  let draftRevision = 0;
+  let pendingSaves = 0;
+  let saveQueue = Promise.resolve();
 
   const state = {
     group: "all",
@@ -35,7 +39,7 @@
     filter: "all",
     sel: new Set(),
     sort: {k: "cpu", dir: -1},
-    optimizing: true,
+    optimizing: true, // Keep the legacy file field; it does not authorize runtime changes.
     dirty: false,
     statusText: "",
   };
@@ -165,10 +169,9 @@
         <div class="pa-side-foot">
           <div class="pa-master">
             <div style="flex:1;min-width:0">
-              <b>启用核心优化</b>
-              <small id="pa-master-note">等待加载进程</small>
+              <b>核心优化暂不可用</b>
+              <small>可查看进程、预览和保存分组方案</small>
             </div>
-            <button type="button" class="pa-sw" role="switch" aria-checked="true" id="pa-master-sw" aria-label="启用核心优化"></button>
           </div>
           <div class="pa-row">
             <button type="button" class="pa-btn ghost sm" id="pa-import">导入方案</button>
@@ -245,11 +248,6 @@
       list.append(buildGroupButton(g, count, allNums));
     }
 
-    const applied = allProcs.filter(p => procAssignments[p.name.toLowerCase()]).length;
-    $id("pa-master-note").textContent = state.optimizing
-      ? `已分组 ${applied} 个进程`
-      : "核心优化已暂停";
-
     requestAnimationFrame(syncGroupIndicator);
   }
 
@@ -307,7 +305,6 @@
     btn.onclick = () => {
       state.group = g.id;
       state.sel.clear();
-      state.dirty = false;
       renderSide();
       renderTable();
       renderDetail();
@@ -321,9 +318,8 @@
       procAssignments[exe.toLowerCase()] = groupId;
     }
     state.sel.clear();
-    const g = groupOf(groupId);
-    setStatus(`已将 ${exeNames.length} 个进程分配到「${g?.name || groupId}」`);
-    persistConfig();
+    markDraftChanged();
+    saveDraft();
     renderSide();
     renderTable();
     renderDetail();
@@ -397,7 +393,6 @@
         pill.className = "pa-pill";
         const dot = document.createElement("span");
         dot.className = "dot";
-        dot.style.background = state.optimizing ? "var(--ok)" : "var(--muted)";
         const gname = document.createElement("span");
         gname.textContent = g.name;
         pill.append(dot, gname);
@@ -564,7 +559,7 @@
     else g.cores.delete(lp);
     node.classList.toggle("on", paintOn);
     node.setAttribute("aria-pressed", String(paintOn));
-    state.dirty = true;
+    markDraftChanged();
     renderSide();
     updateDetailMeta();
   }
@@ -636,8 +631,9 @@
       if (arch?.sections?.length) detail.append(buildVendorBar(), buildCoreMap(null, false));
       const hint = document.createElement("p");
       hint.className = "pa-hint";
-      hint.textContent = "选择分组可编辑核心分配，也可以将进程拖到对应分组。";
-      detail.append(hint);
+      hint.textContent = "分组草稿暂按文件名关联，同名进程可能同时出现；不会改变系统设置。";
+      detail.append(hint, buildDraftFooter(null));
+      updateDetailMeta();
       return;
     }
 
@@ -670,7 +666,7 @@
       b.textContent = label;
       b.onclick = () => {
         g.cores = new Set(set);
-        state.dirty = true;
+        markDraftChanged();
         renderSide();
         renderDetail();
       };
@@ -702,7 +698,7 @@
     initSeg(modeSeg, v => {
       g.mode = v;
       modeHint.textContent = MODE_HINT[v];
-      state.dirty = true;
+      markDraftChanged();
       renderSide();
       updateDetailMeta();
     });
@@ -719,17 +715,22 @@
     for (const [v, l] of PRIOS) prioSel.append(new Option(l, v, false, v === g.prio));
     prioSel.onchange = () => {
       g.prio = prioSel.value;
-      state.dirty = true;
+      markDraftChanged();
       updateDetailMeta();
     };
     prioField.append(prioLabel, prioSel);
 
+    detail.append(head, buildVendorBar(), buildCoreMap(g, true), quick, modeField, prioField, buildDraftFooter(g));
+    updateDetailMeta();
+  }
+
+  function buildDraftFooter(group) {
     const foot = document.createElement("div");
     foot.className = "pa-detail-foot";
     const dirtyEl = document.createElement("span");
     dirtyEl.className = "pa-dirty";
     dirtyEl.id = "pa-dirty";
-    dirtyEl.textContent = "● 有未应用的修改";
+    dirtyEl.textContent = "● 有未保存的修改";
     dirtyEl.hidden = !state.dirty;
     const statusEl = document.createElement("p");
     statusEl.className = "pa-status";
@@ -738,27 +739,52 @@
     statusEl.textContent = state.statusText;
     const actions = document.createElement("div");
     actions.className = "pa-row";
-    const applyBtn = document.createElement("button");
-    applyBtn.type = "button";
-    applyBtn.className = "pa-btn primary";
-    applyBtn.textContent = "应用到此分组";
-    applyBtn.onclick = () => applyGroup(g);
-    actions.append(applyBtn);
-    foot.append(dirtyEl, statusEl, actions);
-
-    detail.append(head, buildVendorBar(), buildCoreMap(g, true), quick, modeField, prioField, foot);
-    updateDetailMeta();
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.id = "pa-save-draft";
+    saveBtn.className = "pa-btn primary";
+    saveBtn.textContent = "保存分组方案";
+    saveBtn.onclick = saveDraft;
+    actions.append(saveBtn);
+    foot.append(dirtyEl, statusEl);
+    if (group) {
+      const writeHint = document.createElement("p");
+      writeHint.id = "pa-write-hint";
+      writeHint.className = "pa-hint";
+      const applyBtn = document.createElement("button");
+      applyBtn.type = "button";
+      applyBtn.className = "pa-btn";
+      applyBtn.disabled = true;
+      applyBtn.textContent = "应用到此分组";
+      applyBtn.setAttribute("aria-describedby", writeHint.id);
+      actions.append(applyBtn);
+      foot.append(writeHint);
+    }
+    foot.append(actions);
+    return foot;
   }
 
   function updateDetailMeta() {
     const meta = $id("pa-detail-meta");
-    if (!meta) return;
     const g = groupOf(state.group);
-    if (!g) return;
-    const count = allProcs.filter(p => procAssignments[p.name.toLowerCase()] === g.id).length;
-    meta.textContent = `${count} 个运行进程 · 已选 ${g.cores.size} / ${arch?.logical_count || 0} 线程`;
+    if (meta && g) {
+      const count = allProcs.filter(p => procAssignments[p.name.toLowerCase()] === g.id).length;
+      meta.textContent = `${count} 个同名匹配实例 · 已选 ${g.cores.size} / ${arch?.logical_count || 0} 线程`;
+    }
     const dirtyEl = $id("pa-dirty");
     if (dirtyEl) dirtyEl.hidden = !state.dirty;
+    const saveBtn = $id("pa-save-draft");
+    if (saveBtn) saveBtn.disabled = pendingSaves > 0 || !bridge()?.save_process_groups;
+    const writeHint = $id("pa-write-hint");
+    if (writeHint && g) {
+      const mode = g.mode === "affinity" ? "硬绑定" : "软偏好";
+      const reason = writeCapabilities?.reason === "instance_confirmation_required"
+        ? "尚不能确认具体进程实例。" : "";
+      const text = writeCapabilities?.[g.mode] === "read_only"
+        ? `${mode}：当前版本仅支持预览和保存此方案。${reason}`
+        : `${mode}：无法确认写入能力，不会应用到进程。`;
+      if (writeHint.textContent !== text) writeHint.textContent = text;
+    }
   }
 
   function setStatus(text) {
@@ -767,61 +793,43 @@
     if (elStatus) elStatus.textContent = text;
   }
 
-  async function persistConfig() {
-    const api = bridge();
-    if (!api?.save_process_groups) return;
-    try {
-      await api.save_process_groups({
-        optimizing: state.optimizing,
-        assignments: procAssignments,
-        groups: groups.map(g => ({
-          id: g.id, name: g.name, mode: g.mode, prio: g.prio, cores: [...g.cores].sort((a, b) => a - b),
-        })),
-      });
-    } catch {}
+  function markDraftChanged() {
+    draftRevision++;
+    state.dirty = true;
+    setStatus("");
   }
 
-  async function applyGroup(g) {
-    if (!g.cores.size) {
-      setStatus("请至少选择 1 个逻辑处理器。");
-      return;
-    }
-    await persistConfig();
+  async function saveDraft() {
     const api = bridge();
-    const names = Object.entries(procAssignments)
-      .filter(([, gid]) => gid === g.id)
-      .map(([name]) => name);
-    if (!state.optimizing) {
-      state.dirty = false;
-      updateDetailMeta();
-      setStatus("已保存分组配置（启用核心优化开关后生效）。");
+    if (!api?.save_process_groups) {
+      setStatus("当前连接无法保存分组方案。");
       return;
     }
-    if (!api?.apply_process_group_rules) {
-      state.dirty = false;
-      updateDetailMeta();
-      setStatus("已保存本地分组配置。");
-      return;
-    }
-    if (!names.length) {
-      state.dirty = false;
-      updateDetailMeta();
-      setStatus("配置已保存；当前分组内还没有分配进程。");
-      return;
-    }
+    const revision = draftRevision;
+    const config = {
+      optimizing: state.optimizing,
+      assignments: {...procAssignments},
+      groups: groups.map(g => ({
+        id: g.id, name: g.name, mode: g.mode, prio: g.prio, cores: [...g.cores].sort((a, b) => a - b),
+      })),
+    };
+    pendingSaves++;
+    setStatus("正在保存分组方案…");
+    updateDetailMeta();
+    const write = saveQueue.then(() => api.save_process_groups(config));
+    saveQueue = write.catch(() => {});
+    let saved = false;
     try {
-      const targets = names.map(name => ({
-        name,
-        processors: [...g.cores].sort((a, b) => a - b),
-        mode: g.mode,
-        priority: g.prio,
-      }));
-      const res = await api.apply_process_group_rules(targets);
-      state.dirty = false;
+      saved = (await write)?.saved === true;
+    } catch {
+      // Keep the draft available to retry.
+    } finally {
+      pendingSaves--;
+      if (revision === draftRevision) {
+        if (saved) state.dirty = false;
+        setStatus(saved ? "已保存分组方案，未修改系统设置。" : "未能确认分组方案已保存，请重试。");
+      }
       updateDetailMeta();
-      setStatus(`已应用：成功 ${res.applied} 个，跳过 ${res.skipped} 个受保护进程。`);
-    } catch (err) {
-      setStatus("应用失败：" + (err?.message || String(err)));
     }
   }
 
@@ -831,13 +839,6 @@
   $id("pa-sys-sw").onclick = () => {
     state.showSys = !state.showSys;
     $id("pa-sys-sw").setAttribute("aria-checked", String(state.showSys));
-    renderSide();
-    renderTable();
-  };
-  $id("pa-master-sw").onclick = () => {
-    state.optimizing = !state.optimizing;
-    $id("pa-master-sw").setAttribute("aria-checked", String(state.optimizing));
-    persistConfig();
     renderSide();
     renderTable();
   };
@@ -867,7 +868,8 @@
     groups.push({id, name: "新分组 " + (groups.length + 1), cores: new Set(secondSec), mode: "cpuset", prio: "normal"});
     state.group = id;
     fillBulkMove();
-    persistConfig();
+    markDraftChanged();
+    saveDraft();
     renderSide();
     renderTable();
     renderDetail();
@@ -903,11 +905,11 @@
         }));
         procAssignments = parsed.assignments && typeof parsed.assignments === "object" ? {...parsed.assignments} : {};
         fillBulkMove();
-        persistConfig();
+        markDraftChanged();
+        saveDraft();
         renderSide();
         renderTable();
         renderDetail();
-        setStatus("已导入分组方案。");
       } catch {
         setStatus("导入失败：请选择有效的 JSON 分组方案文件。");
       }
@@ -922,8 +924,21 @@
       !document.hidden && window.desktopVisible !== false;
   }
 
+  async function readWriteCapabilities(api, generation) {
+    let result = null;
+    try {
+      result = await api?.get_process_group_write_capabilities?.();
+    } catch {}
+    if (generation !== pollGeneration) return;
+    writeCapabilities = result ?? null;
+    updateDetailMeta();
+  }
+
   async function loadInitial(generation) {
     const api = bridge();
+    // Capability reporting must not stall process metrics or draft editing.
+    writeCapabilities = null;
+    void readWriteCapabilities(api, generation);
     if (!arch && api?.get_cpu_architecture) {
       try {
         const result = await api.get_cpu_architecture();
@@ -946,7 +961,6 @@
         }));
         procAssignments = saved.assignments && typeof saved.assignments === "object" ? {...saved.assignments} : {};
         state.optimizing = saved.optimizing !== false;
-        $id("pa-master-sw").setAttribute("aria-checked", String(state.optimizing));
       } else {
         groups = defaultGroupsForArch();
       }
@@ -965,10 +979,6 @@
       const elCnt = root.querySelector(`.pa-grp[data-id="${CSS.escape(g.id)}"] .pa-cnt`);
       if (elCnt) elCnt.textContent = String(cnt);
     }
-    const applied = allProcs.filter(p => procAssignments[p.name.toLowerCase()]).length;
-    $id("pa-master-note").textContent = state.optimizing
-      ? `已分组 ${applied} 个进程`
-      : "核心优化已暂停";
   }
 
   function updateCoreChipsInPlace() {
@@ -1038,7 +1048,6 @@
     renderTable();
     updateSideCountsInPlace();
     $id("pa-empty").textContent = "暂时无法读取进程列表。";
-    $id("pa-master-note").textContent = "进程状态待核对";
   }
 
   // Schedule after completion so a slow bridge cannot queue overlapping reads.

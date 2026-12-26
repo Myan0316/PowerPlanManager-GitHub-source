@@ -575,6 +575,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node tests/web/browser/app-priority-results.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests/web/browser/process-group-write-guard.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node tests/web/browser/manual-priority-local-flow.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node tests/web/browser/sleep-wake-timeline.cjs

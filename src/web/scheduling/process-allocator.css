@@ -209,6 +209,7 @@
               color var(--dur-fast) var(--ease-out),
               transform var(--dur-fast) var(--ease-out);
 }
+.pa-btn:disabled { opacity: .55; cursor: default; }
 .pa-btn:hover:enabled { border-color: var(--control); background: var(--surface); }
 .pa-btn:active:enabled { transform: scale(.97); }
 .pa-btn.primary {
@@ -412,7 +413,7 @@
   border: 1px solid var(--line);
   color: var(--text);
 }
-.pa-pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
+.pa-pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
 .pa-cbar {
   display: inline-block;
   width: 42px;

@@ -50,7 +50,7 @@ const sample = snapshot("available", [
     page.on("pageerror", error => errors.push(error.message));
     await page.addInitScript(fixture);
     await page.goto(url, {waitUntil:"domcontentloaded", timeout:Number(process.env.PPM_TIMELINE_NAVIGATION_MS || 5000)});
-    const start = page.getByRole("button", {name:"查看睡眠和唤醒记录"});
+    const start = page.getByRole("button", {name:"睡眠和唤醒记录", exact:true});
     const dialog = page.getByRole("dialog", {name:"睡眠和唤醒记录"});
     const status = page.locator("#sleep-wake-status");
     const rows = page.locator("#sleep-wake-records");
