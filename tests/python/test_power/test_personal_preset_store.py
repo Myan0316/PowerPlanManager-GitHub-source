@@ -162,6 +162,9 @@ class PersonalPresetDesktopTests(unittest.TestCase):
         self.api._priority_inspector = Mock()
         self.api._grant = None
         self.api._monitor_issued_session = 0
+        self.api._inventory_issued_session = 0
+        self.api._inventory_min_session = 1
+        self.api._inventory_active_session = None
         self.api._monitor = None
         self.token = self.enterContext(patch("desktop.app.api.elevation.is_process_elevated", return_value=False))
         self.api.list_draft_parameters_locally = Mock(return_value=baseline())

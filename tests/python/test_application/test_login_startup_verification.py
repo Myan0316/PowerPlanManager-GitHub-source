@@ -139,7 +139,7 @@ def _visibility_bridge():
     # and WebView dependencies that are unrelated to this scoped protocol.
     source = Path(__file__).resolve().parents[3] / "src/desktop/app/api.py"
     names = {"_display_changed", "_visible_desktop_epoch", "preferences", "read_login_registration_locally",
-             "open_windows_startup_apps_locally"}
+             "open_windows_startup_apps_locally", "_invalidate_monitor_sessions_locked"}
     api = next(node for node in ast.parse(source.read_bytes()).body
                if isinstance(node, ast.ClassDef) and node.name == "PlanApi")
     methods = [node for node in api.body if isinstance(node, ast.FunctionDef) and node.name in names]
@@ -158,6 +158,9 @@ class BridgeVisibilityEpochTests(unittest.TestCase):
         self.api._priority_inspector = Mock()
         self.api._grant = self.api._monitor = None
         self.api._monitor_issued_session = 0
+        self.api._inventory_issued_session = 0
+        self.api._inventory_min_session = 1
+        self.api._inventory_active_session = None
         self.api._settings = {"CloseAction":"exit"}
         self.api._tray = None
         self.api._config_issue = ""

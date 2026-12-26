@@ -237,6 +237,9 @@ class WorkspaceBridgeTests(unittest.TestCase):
         self.api._priority_inspector = Mock()
         self.api._grant = self.api._monitor = None
         self.api._monitor_issued_session = 0
+        self.api._inventory_issued_session = 0
+        self.api._inventory_min_session = 1
+        self.api._inventory_active_session = None
         self.window = object()
         self.enterContext(patch("desktop.app.api.webview.windows", [self.window]))
         self.choose = self.enterContext(patch.object(agent, "choose_directory", return_value=object()))
