@@ -9,7 +9,7 @@ window.workspace = (() => {
   const shortDaily = matchMedia("(max-height: 520px)");
   const routeMotion = matchMedia("(prefers-reduced-motion: no-preference) and (forced-colors: none)");
   const routePages = {normal:"normal-view", overview:"pro-overview", tasks:"pro-tasks", plans:"pro-view",
-    editor:"editor-view", monitor:"monitor-view", rules:"pro-rules", processes:"pro-processes"};
+    editor:"editor-view", monitor:"monitor-view", rules:"pro-rules", processes:"pro-processes", hardware:"pro-hardware"};
   let visiblePage;
   let home = {};
   let statusSequence = 0;
@@ -86,7 +86,7 @@ window.workspace = (() => {
     const mainSlot = el("normal-view").parentElement;
     if (statusBar && mainSlot && statusBar.parentElement !== mainSlot) mainSlot.append(statusBar);
     const title = {overview:"概览", tasks:"高级任务", plans:"电源计划", editor:"电源计划 / 高级设置", monitor:"实时监控",
-      rules:"应用规则", processes:"进程核心分配"}[screen];
+      rules:"应用规则", processes:"进程核心分配", hardware:"硬件信息"}[screen];
     el("professional-breadcrumb").textContent = title ? "专业模式 / " + title : "";
     el("workspace-nav").hidden = !pro;
     for (const [name, page] of Object.entries(routePages)) el(page).hidden = route !== name;
@@ -108,6 +108,7 @@ window.workspace = (() => {
     }
     scheduleIndicators();
     syncMonitor();
+    window.hardwareInventoryView?.sync();
   }
 
   async function mode(value, persist = true, resume = true) {
@@ -175,7 +176,7 @@ window.workspace = (() => {
     layout();
     renderStatus();
     const id = {overview: "pro-overview-title", tasks: "pro-tasks-title", rules: "pro-rules-title", processes: "pro-processes-title",
-                monitor: "monitor-title"}[next];
+                monitor: "monitor-title", hardware:"pro-hardware-title"}[next];
     if (id) el(id).focus();
   }
 

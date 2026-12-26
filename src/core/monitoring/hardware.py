@@ -119,22 +119,32 @@ class Counters:
         self.dll = ct.WinDLL("pdh.dll", winmode=0x800)
         self.query = HANDLE()
         self.handles = {}
-        if self.dll.PdhOpenQueryW(None, 0, ref(self.query)):
+        self.close_uncertain = False
+        if self.dll.PdhOpenQueryW(None, 0, ref(self.query)) != 0:
+            self.query = HANDLE()  # no successful ownership transfer
             return
-        for key, path in {
-            "gpu": r"\GPU Engine(*)\Utilization Percentage",
-            "thermal": r"\Thermal Zone Information(*)\Temperature",
-            "performance": r"\Processor Information(*)\% Processor Performance",
-        }.items():
-            counter = HANDLE()
-            if not self.dll.PdhAddEnglishCounterW(self.query, path, 0, ref(counter)):
-                self.handles[key] = counter
+        try:
+            for key, path in {
+                "gpu": r"\GPU Engine(*)\Utilization Percentage",
+                "thermal": r"\Thermal Zone Information(*)\Temperature",
+                "performance": r"\Processor Information(*)\% Processor Performance",
+            }.items():
+                counter = HANDLE()
+                if self.dll.PdhAddEnglishCounterW(self.query, path, 0, ref(counter)) == 0:
+                    self.handles[key] = counter
+        except Exception:
+            # Once open succeeded, do not discard the only owner if setup or
+            # native cleanup failed. Monitor will fence and retry its close.
+            try:
+                self.close()
+            except Exception:
+                pass
 
     def collect(self):
-        return self.query.value and self.dll.PdhCollectQueryData(self.query) == 0
+        return not self.close_uncertain and self.query.value and self.dll.PdhCollectQueryData(self.query) == 0
 
     def read(self, key):
-        if key not in self.handles:
+        if self.close_uncertain or key not in self.handles:
             return {}
         size, count = UINT(), UINT()
         read = self.dll.PdhGetFormattedCounterArrayW
@@ -151,8 +161,12 @@ class Counters:
 
     def close(self):
         if self.query.value:
-            self.dll.PdhCloseQuery(self.query)
+            self.close_uncertain = True
+            if self.dll.PdhCloseQuery(self.query) != 0:
+                raise OSError("PDH query release not confirmed.")
             self.query = HANDLE()
+        self.handles.clear()
+        self.close_uncertain = False
 
 
 class Nvidia:
@@ -166,6 +180,7 @@ class Nvidia:
 
     def __init__(self):
         self.denied = False
+        self.close_uncertain = False
         self.devices = []
         self.dll = ct.CDLL("nvml.dll", winmode=0x800)  # system driver only
         if not self._success(self.dll.nvmlInit_v2()):
@@ -178,8 +193,13 @@ class Nvidia:
                     handle = HANDLE()
                     if self._success(self.dll.nvmlDeviceGetHandleByIndex_v2(index, ref(handle))):
                         self.devices.append((handle, self._identity(handle)))
-        except (OSError, AttributeError):
-            self.close()
+        except Exception:
+            # nvmlInit succeeded: even if discovery fails, retain the owned
+            # reference until nvmlShutdown explicitly acknowledges release.
+            try:
+                self.close()
+            except Exception:
+                pass
 
     def _identity(self, device):
         identity = {}
@@ -209,6 +229,8 @@ class Nvidia:
 
     def read(self):
         readings = []
+        if self.close_uncertain:
+            return readings
         for device, identity in self.devices:
             data = {}
             for key, name, args in (
@@ -228,9 +250,12 @@ class Nvidia:
 
     def close(self):
         if self.dll:
-            self.dll.nvmlShutdown()
+            self.close_uncertain = True
+            if self.dll.nvmlShutdown() != 0:
+                raise OSError("NVML shutdown not confirmed.")
             self.dll = None
         self.devices.clear()
+        self.close_uncertain = False
 
 
 def engine_loads(values, identified=False):
@@ -331,6 +356,7 @@ class Monitor:
         self.power_info = ct.WinDLL("powrprof.dll", winmode=0x800).CallNtPowerInformation
         self.processors = (Processor * (os.cpu_count() or 1))()
         self.active = False
+        self._optional_release_pending = False
         self.denied = set()
         self._desktop_cpu_history = desktop_cpu_history is True
         self._history_cpu_counters = None
@@ -365,8 +391,13 @@ class Monitor:
                     self.denied.add(attr)
                 setattr(self, attr, None)
         self.active = True
+        # Constructors may have acquired a native provider, then failed setup
+        # and failed its initial close. Do not read or replace these providers.
+        if any(getattr(getattr(self, attr), "close_uncertain", False) is True
+               for attr in ("counters", "nvidia")):
+            self._release_optional_providers()
 
-    def _cpu(self, data, performance):
+    def _cpu(self, data, performance, *, frequencies=True):
         comparison_times = None
         idle, kernel, user = ct.c_ulonglong(), ct.c_ulonglong(), ct.c_ulonglong()
         history = getattr(self, "_desktop_cpu_history", False)
@@ -406,6 +437,8 @@ class Monitor:
         elif history:
             self._history_cpu_counters = None
             data["cpuHistoryBasis"] = "unverified_delta"
+        if not frequencies:
+            return comparison_times
         if self.power_info(11, None, 0, self.processors, ct.sizeof(self.processors)):
             return comparison_times
         frequencies = []
@@ -462,6 +495,37 @@ class Monitor:
                 return
         data["thermalNote"] = "热区读数尚无变化" if self.zones else "系统未提供有效热区读数"
 
+    def _release_optional_providers(self):
+        # Optional provider lifecycle is independent of GetSystemTimes
+        # baselines. Retain a provider whose close failed so we can retry,
+        # and never instantiate a second provider until the old one drains.
+        released = True
+        for attr in ("counters", "nvidia", "addresses"):
+            provider = getattr(self, attr)
+            if provider:
+                try:
+                    provider.close()
+                except Exception:
+                    released = False
+                    continue
+            setattr(self, attr, None)
+        self.zones.clear()
+        self.denied.clear()
+        self.active = False
+        self._optional_release_pending = not released
+        return released
+
+    def sample_cpu_history_only(self):
+        """Keep the one desktop CPU history baseline without optional sensors."""
+        with self.lock:
+            if self.active or getattr(self, "_optional_release_pending", False):
+                self._release_optional_providers()
+            start = time.perf_counter()
+            data = {"cold": False, "sampledAt": time.time_ns() // 1_000_000, "gpu": []}
+            self._cpu(data, {}, frequencies=False)
+            data["sampleMs"] = round((time.perf_counter() - start) * 1000, 1)
+            return data
+
     def sample(self):
         return self._sample(comparison=False)[0]
 
@@ -475,15 +539,16 @@ class Monitor:
             observed_at = time.time_ns() // 1_000_000
             first = not self.active
             if first:
-                self._start()
+                if not getattr(self, "_optional_release_pending", False) or self._release_optional_providers():
+                    self._start()
             data = {"cold": first}
-            collected = self.counters and self.counters.collect()
+            collected = self.active and self.counters and self.counters.collect()
             cpu_times = self._cpu(data, self.counters.read("performance") if collected else {})
             supply = self._power(data, comparison=True) if comparison else self._power(data)
             self._temperature(data, self.counters.read("thermal") if collected else {})
-            nvidia = self.nvidia.read() if self.nvidia else []
+            nvidia = self.nvidia.read() if self.active and self.nvidia else []
             windows = engine_loads(self.counters.read("gpu"), identified=True) if collected else []
-            data["gpu"] = merge_gpus(nvidia, windows, self.addresses)
+            data["gpu"] = merge_gpus(nvidia, windows, self.addresses if self.active else None)
             if "counters" in self.denied:
                 data["thermalNote"] = "没有读取系统性能计数器的权限"
             if "nvidia" in self.denied or getattr(self.nvidia, "denied", False):
@@ -496,11 +561,7 @@ class Monitor:
 
     def close(self):
         with self.lock:
-            for provider in (self.counters, self.nvidia, self.addresses):
-                if provider:
-                    provider.close()
-            self.counters = self.nvidia = self.addresses = self.previous = None
-            self.zones.clear()
-            self.denied.clear()
+            if not self._release_optional_providers():
+                raise OSError("Optional monitoring provider release failed.")
+            self.previous = None
             self._history_cpu_counters = None
-            self.active = False

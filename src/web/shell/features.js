@@ -617,6 +617,7 @@ let monitorSession;
 let monitorStart;
 let monitorGeneration = 0;
 let monitorRunning;
+let monitorSessionInvalid = false;
 let samplingGeneration;
 let monitorFocused = document.hasFocus?.() !== false;
 let comparisonFocused = false;
@@ -645,6 +646,17 @@ async function sampleHardware(generation = monitorGeneration) {
         }
       }
       window.monitorCpuHistory?.observe(historyTicket, data);
+      if (!data) {
+        // A native lock/suspend can revoke a session without a visible JS
+        // hide event. Never keep polling the retired token or arm comparisons.
+        monitorSessionInvalid = true;
+        syncComparisonLifetime(true);
+        clearTimeout(hardwareExpiry);
+        hardwareExpiry = undefined;
+        el("sample-time").textContent = "采样会话已结束";
+        el("monitor").textContent = "正在重新连接实时监控…";
+        api?.pause_hardware?.(generation, session)?.catch(() => {});
+      }
     }
   } catch {
     if (generation === monitorGeneration && session === monitorSession && monitorVisible()) {
@@ -658,27 +670,49 @@ async function sampleHardware(generation = monitorGeneration) {
   } finally {
     if (samplingGeneration === generation) samplingGeneration = undefined;
     if (generation === monitorGeneration && monitorVisible()) {
-      monitorTimer = setTimeout(() => sampleHardware(generation), 2000);
+      monitorTimer = setTimeout(() => {
+        if (generation !== monitorGeneration || !monitorVisible()) return;
+        if (monitorSessionInvalid) renewMonitor(generation, session);
+        else sampleHardware(generation);
+      }, 2000);
     }
   }
 }
 
-function syncMonitor() {
+function renewMonitor(generation, session) {
+  if (generation !== monitorGeneration || session !== monitorSession || !monitorVisible()) return;
+  monitorStart = monitorSession = null;
+  monitorRunning = false;
+  startMonitor();
+}
+
+function retryMonitorStart() {
+  clearTimeout(monitorTimer);
+  if (monitorVisible() && monitorSession == null) {
+    monitorTimer = setTimeout(() => {
+      if (monitorVisible() && monitorSession == null) startMonitor();
+    }, 2000);
+  }
+}
+
+function syncMonitor(preserveDisclosure = false) {
   const visible = !!monitorVisible();
   if (monitorSession == null && visible) return startMonitor();
   if (monitorSession == null) return;
   if (visible === monitorRunning) return syncComparisonLifetime();
   monitorRunning = visible;
   monitorGeneration++;
+  const recover = visible && preserveDisclosure === true;
   syncComparisonLifetime(true);
-  window.monitorCpuHistory?.lifetime(visible ? monitorGeneration : null, visible ? monitorSession : null);
+  window.monitorCpuHistory?.lifetime(visible ? monitorGeneration : null, visible ? monitorSession : null, recover);
   clearTimeout(monitorTimer);
   clearTimeout(hardwareExpiry);
   hardwareExpiry = undefined;
   if (visible) {
     el("sample-time").textContent = "正在更新…";
     el("monitor").textContent = "正在读取当前设备…";
-    sampleHardware(monitorGeneration);
+    if (monitorSessionInvalid) renewMonitor(monitorGeneration, monitorSession);
+    else sampleHardware(monitorGeneration);
   } else {
     const stamp = el("sample-time");
     stamp.textContent = "后台采样中";
@@ -694,18 +728,24 @@ function startMonitor() {
   el("sample-time").textContent = "正在更新…";
   el("monitor").textContent = "正在读取当前设备…";
   const task = Promise.resolve(api.begin_hardware()).then(session => {
-    if (task !== monitorStart || session == null) {
-      if (session != null) api.pause_hardware(monitorGeneration, session).catch(() => {});
-      if (task === monitorStart) monitorStart = null;
+    if (task !== monitorStart || !Number.isSafeInteger(session) || session <= 0) {
+      if (Number.isSafeInteger(session) && session > 0) api.pause_hardware(monitorGeneration, session).catch(() => {});
+      if (task === monitorStart) {
+        monitorStart = null;
+        retryMonitorStart();
+      }
       return;
     }
+    const recovered = monitorSessionInvalid;
     monitorSession = session;
-    syncMonitor();
+    monitorSessionInvalid = false;
+    syncMonitor(recovered);
   }).catch(() => {
     if (task === monitorStart) {
       el("monitor").textContent = "无法初始化基础监控，请重新进入此页。";
       el("sample-time").textContent = "不可用";
       monitorStart = null;
+      retryMonitorStart();
     }
   });
   monitorStart = task;
@@ -715,7 +755,7 @@ function startMonitor() {
 function syncComparisonLifetime(viewChanged = false) {
   // A modal may suspend the opt-in comparison, but the passive view and
   // its history stay live while that WebView remains visible.
-  const active = monitorRunning && monitorFocused && !document.querySelector?.("dialog[open]");
+  const active = monitorRunning && !monitorSessionInvalid && monitorFocused && !document.querySelector?.("dialog[open]");
   if (!viewChanged && active === comparisonFocused) return;
   comparisonFocused = active;
   ++comparisonRevision;
@@ -757,6 +797,8 @@ window.desktopEvent = async event => {
     if (!event.visible) {
       monitorStart = monitorSession = null;
       monitorRunning = false;
+      monitorSessionInvalid = false;
+      clearTimeout(monitorTimer);
     } else if (wasHidden) {
       window.workspace?.needRefresh();
       if (window.workspace && parameterEditor.visible()) parameterEditor.authorization();

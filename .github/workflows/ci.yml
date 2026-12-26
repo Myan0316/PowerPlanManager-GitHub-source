@@ -587,6 +587,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node tests/web/browser/tray-card.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests/web/browser/hardware-inventory.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests/web/browser/hardware-image.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test and build portable ZIP
         env:
           PPM_CI_OWNED_PRIORITY_TEST: '1'

@@ -6,7 +6,7 @@ const {chromium} = require("playwright");
 const app = pathToFileURL(path.resolve(__dirname, "../../../src/web/index.html")).href;
 
 function fixture() {
-  const t = window.cpuHistoryAudit = {requests: [], pending: [], paused: [], session: 0, comparisonCalls: []};
+  const t = window.cpuHistoryAudit = {requests: [], pending: [], paused: [], session: 0, comparisonCalls: [], beginAttempts:0, beginBlocked:false};
   window.pywebview = {api:{
     operation: async action => {
       if (action !== "appearance") throw Error("unexpected operation");
@@ -15,7 +15,7 @@ function fixture() {
     plan_overview: async () => ({status:"ready", plans:[{name:"测试计划", active:true,
       id:"00000000-0000-4000-8000-000000000001",
       timeouts:{display:{ac:30, dc:30}, sleep:{ac:60, dc:60}}}]}),
-    begin_hardware: async () => ++t.session,
+    begin_hardware: async () => {t.beginAttempts++;return t.beginBlocked?null:++t.session;},
     hardware_status: (generation, session) => new Promise(resolve => {
       t.requests.push([generation, session]);
       t.pending.push(resolve);
@@ -180,6 +180,8 @@ function fixture() {
     await empty();
 
     await advance();
+    assert.notEqual(await page.evaluate(()=>cpuHistoryAudit.requests[11][1]),await page.evaluate(()=>cpuHistoryAudit.requests[10][1]));
+    assert.equal(await details.evaluate(n=>n.open),true);
     await answer(11, 25, "valid");
     await waitStatus("1 条 · Windows 系统计时（单处理器组）");
     await advance();
@@ -302,6 +304,24 @@ function fixture() {
     await waitStatus("3 条 · Windows 系统计时（单处理器组）");
     assert.match((await rows())[2], /11\.0%/);
     assert.equal(await n(),17);
+    // A native lock retires the current session without an intervening JS
+    // visibility event. A rejected re-handshake must not spin or sample using
+    // the old token, and an eventual unlock resumes the existing open view.
+    await advance();
+    const oldSession=await page.evaluate(()=>cpuHistoryAudit.requests.at(-1)[1]);
+    await page.evaluate(()=>{cpuHistoryAudit.beginBlocked=true;});
+    await answer(17, 0, "null");
+    const beforeRetry=await page.evaluate(()=>cpuHistoryAudit.beginAttempts);
+    await page.clock.runFor(1999);
+    assert.equal(await page.evaluate(()=>cpuHistoryAudit.beginAttempts),beforeRetry);
+    await page.clock.runFor(1);
+    assert.equal(await page.evaluate(()=>cpuHistoryAudit.beginAttempts),beforeRetry+1);
+    assert.equal(await n(),18);
+    await page.evaluate(()=>{cpuHistoryAudit.beginBlocked=false;});
+    await page.clock.runFor(2000); await count(19);
+    assert.notEqual(await page.evaluate(()=>cpuHistoryAudit.requests.at(-1)[1]),oldSession);
+    await answer(18, 33, "valid");
+    await waitStatus("1 条 · Windows 系统计时（单处理器组）");
     assert.deepEqual(errors, []);
     console.log("CPU history: existing monitor cadence, bounded/cleared readings, and narrow keyboard-only Chromium view passed");
     await page.close();

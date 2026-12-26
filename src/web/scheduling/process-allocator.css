@@ -669,3 +669,39 @@ button.pa-chip:active { transform: scale(.94); }
 .pa-chip[data-utilization="unknown"] .u { display: none; }
 .pa-chip[data-utilization="unknown"] { grid-template-rows: 1fr auto; }
 .pa-chip-unknown { font-size: 9px; line-height: 10px; opacity: .8; }
+
+.pa-group-actions { display:flex; flex-wrap:wrap; gap:5px; margin-top:6px; }
+.pa-app-parent { background:var(--surface-2); }
+.pa-app-expand { max-width:100%; font:inherit; font-weight:600; text-align:left; white-space:normal; overflow-wrap:anywhere; padding:4px 6px; }
+.pa-app-child .pa-pname { padding-inline-start:12px; }
+#pa-group-dialog { width:min(440px,calc(100vw - 24px)); max-height:calc(100vh - 28px); overflow:auto; }
+#pa-group-dialog form { display:grid; gap:10px; }
+#pa-dialog-description { white-space:pre-line; overflow-wrap:anywhere; max-height:42vh; overflow:auto; }
+#pa-group-dialog h2,#pa-group-dialog p { margin:0; }
+#pa-name-field { display:grid; gap:5px; }
+#pa-name-input { width:100%; box-sizing:border-box; }
+#pa-dialog-error { color:var(--warn); min-height:1em; }
+.pa-dialog-actions { display:flex; justify-content:flex-end; gap:8px; }
+.pa-dialog-actions .danger { background:var(--warn); color:var(--text); }
+.pa-bulk {
+  position:static; flex:none; flex-wrap:wrap; align-items:center;
+  transform:none; opacity:1; pointer-events:auto;
+  border-radius:0; border-width:1px 0 0; box-shadow:none;
+}
+.pa-bulk.show { transform:none; }
+.pa-bulk[hidden] { display:none !important; }
+
+#pa-preview-config,#pa-preview-results { display:grid; gap:6px; }
+#pa-preview-config[hidden],#pa-preview-results[hidden] { display:none !important; }
+.pa-preview-cores { display:grid; gap:6px; max-height:220px; overflow:auto; }
+.pa-preview-section { min-width:0; margin:0; padding:6px; border:1px solid var(--line); display:flex; flex-wrap:wrap; gap:4px; }
+.pa-preview-pair { display:flex; flex-wrap:wrap; gap:4px; padding:2px; border:1px solid var(--line); border-radius:var(--radius-s); }
+.pa-preview-thread { display:flex; align-items:center; gap:3px; font-size:var(--fs-xs); }
+#pa-preview-results { max-height:240px; overflow:auto; }
+.pa-preview-result { display:grid; gap:3px; border:1px solid var(--line); border-radius:var(--radius-s); padding:6px; overflow-wrap:anywhere; }
+
+#pa-group-dialog .pa-dialog-actions { position:sticky; bottom:-1px; background:var(--surface); padding-block:6px; }
+
+.pa-app-expand { display:flex; align-items:center; gap:6px; }
+.pa-picon img { width:100%; height:100%; object-fit:contain; }
+.pa-app-expand .pa-picon { flex:none; }

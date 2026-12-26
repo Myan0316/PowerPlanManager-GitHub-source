@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 import os
+import threading
 import time
 
 from core.monitoring.gpu_observations import NVML, PDH_GPU_ENGINE
@@ -40,14 +41,48 @@ def _local_power_settings(plan_id):
     return snapshot(plan_id)
 
 
-def _local_sample():
-    from core.monitoring.hardware import Monitor
+# Long-lived stdio clients can perform multiple independent one-shot reads.
+# Retain the only Monitor owner across requests if native close fails; never
+# instantiate another provider while this previous release is unconfirmed.
+_local_sample_lock = threading.Lock()
+_pending_local_monitor = None
 
-    monitor = Monitor()
+
+class _LocalSampleUnavailable(RuntimeError):
+    """Only fixed reasons are emitted; do not expose native provider errors."""
+
+
+def _close_local_monitor():
+    global _pending_local_monitor
+    if _pending_local_monitor is not None:
+        try:
+            # Monitor.close returns None only on acknowledged release; an
+            # unresolved native provider is retained by Monitor on failure.
+            if _pending_local_monitor.close() is not None:
+                raise RuntimeError("Unexpected monitor close result")
+        except Exception:
+            raise _LocalSampleUnavailable("provider_release_pending") from None
+        _pending_local_monitor = None
+
+
+def _local_sample():
+    global _pending_local_monitor
+    if not _local_sample_lock.acquire(blocking=False):
+        raise _LocalSampleUnavailable("sensor_sample_busy")
     try:
-        return monitor.sample()
+        # Retry only the exact previous Monitor's cleanup, under the same
+        # process-local lock; a failed retry aborts before any new sample.
+        _close_local_monitor()
+        from core.monitoring.hardware import Monitor
+
+        _pending_local_monitor = Monitor()
+        try:
+            return _pending_local_monitor.sample()
+        finally:
+            # Do not emit even a successful sample unless cleanup succeeded.
+            _close_local_monitor()
     finally:
-        monitor.close()
+        _local_sample_lock.release()
 
 
 def _clock_ms():
@@ -216,6 +251,10 @@ class ReadOnlyQueries:
         try:
             data = self._read_sample()
             now = self._clock()
+        except _LocalSampleUnavailable as error:
+            reason = str(error)
+            return result("unavailable", reason if reason in ("provider_release_pending", "sensor_sample_busy")
+                          else "read_failed")
         except PermissionError:
             return result("unavailable", "permission_denied")
         except (AttributeError, OSError, RuntimeError, ValueError):

@@ -4,6 +4,8 @@ import copy
 import threading
 import unittest
 from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from desktop.app.tray import Tray
 
 import support
 from core.common import app_settings
@@ -44,6 +46,7 @@ class MonitorLifecycleTests(unittest.TestCase):
             return {**self.reading, "sampledAt": at, "cpuHistoryBasis": "single_group_system_times"}
 
         self.monitor.sample.side_effect = sample
+        self.monitor.sample_cpu_history_only.side_effect = sample
         self.api.pause_hardware(1, self.session)
         self.api._display_changed(False)
         self.api._start_realtime_monitor()
@@ -61,6 +64,8 @@ class MonitorLifecycleTests(unittest.TestCase):
             self.api.pause_hardware(2, session)
             self.monitor.close.assert_not_called()
             self.open_monitor.assert_called_once()
+            self.assertEqual(self.monitor.sample_cpu_history_only.call_count, 2)
+            self.monitor.sample.assert_called_once()
         finally:
             self.api._shutdown()
         self.assertFalse(self.api._monitor_worker.is_alive())
@@ -79,6 +84,108 @@ class MonitorLifecycleTests(unittest.TestCase):
         self.assertIsNone(tray["cpu"])
         self.open_monitor.assert_called_once()
         self.monitor.sample.assert_called_once()
+
+    def test_inventory_readings_share_existing_sampler_and_expire_without_resampling(self):
+        self.api._monitor_worker = Mock()
+        first = self.api.hardware_status(1, self.session)["sensorSnapshot"]
+        memory = {"status":"available","observed_at_ms":10123,"source":"windows.global_memory_status_ex","utilization":43}
+        with patch("core.monitoring.physical_memory.read_memory", return_value=memory):
+            packet = self.api.hardware_inventory_readings()
+        self.assertEqual(packet["memoryReading"], memory)
+        self.assertEqual(packet["sensorSnapshot"], first)
+        self.assertEqual(packet["cpuHistory"][0]["at"], 10000)
+        with patch("desktop.app.api.time.time_ns", return_value=15_001_000_000), \
+                patch("core.monitoring.physical_memory.read_memory", return_value=memory):
+            stale = self.api.hardware_inventory_readings()
+        self.assertEqual(stale["sensorSnapshot"]["status"], "stale")
+        self.assertEqual(stale["cpuHistory"], [])
+        self.monitor.sample.assert_called_once()
+        self.open_monitor.assert_called_once()
+
+    def test_full_monitor_lease_is_independent_of_cpu_history_and_native_hide(self):
+        self.api._monitor = self.monitor
+        self.assertFalse(self.api._full_monitor_requested())
+        lease = self.api.begin_inventory_readings()
+        self.assertTrue(self.api._full_monitor_requested())
+        replacement = self.api.begin_inventory_readings()
+        self.api.end_inventory_readings(lease)
+        self.assertTrue(self.api._inventory_view_current(replacement))
+        self.api._display_changed(False)
+        self.assertFalse(self.api._full_monitor_requested())
+        self.api._display_changed(True)
+        self.assertIsNone(self.api.hardware_inventory_readings(replacement))
+        newer = self.api.begin_inventory_readings()
+        self.assertTrue(self.api._full_monitor_requested())
+        self.api.end_inventory_readings(newer)
+        self.assertFalse(self.api._full_monitor_requested())
+        self.api._tray = Mock(_card_visible=True, locked=False, suspended=False, exiting=False)
+        self.assertTrue(self.api._full_monitor_requested())
+        self.api._tray.suspended = True
+        self.assertFalse(self.api._full_monitor_requested())
+        self.api._tray.suspended = False
+        self.api._tray._card_visible = False
+        self.assertFalse(self.api._full_monitor_requested())
+        self.assertIsNotNone(self.api.hardware_status(1, self.api.begin_hardware()))
+        self.assertTrue(self.api._full_monitor_requested())
+
+
+    def test_native_lock_vetoes_active_main_and_hardware_before_visibility_callback(self):
+        tray=Tray(None,self.api)
+        self.api._tray=tray
+        tray._dispatch=Mock() # queued visibility delivery intentionally withheld
+        self.assertIsNotNone(self.api.hardware_status(1,self.session))
+        lease=self.api.begin_inventory_readings()
+        self.assertTrue(self.api._full_monitor_requested())
+        tray._session(None,SimpleNamespace(Reason="SessionLock"))
+        self.assertTrue(self.api._desktop_visible)
+        self.assertFalse(self.api._full_monitor_requested())
+        self.assertIsNone(self.api.begin_hardware())
+        self.assertIsNone(self.api.begin_inventory_readings())
+        self.assertIsNone(self.api.hardware_status(2,self.session))
+        tray._session(None,SimpleNamespace(Reason="SessionUnlock"))
+        self.assertFalse(self.api._full_monitor_requested())
+        self.assertIsNone(self.api.hardware_inventory_readings(lease))
+        new=self.api.begin_hardware()
+        self.assertIsNotNone(self.api.hardware_status(1,new))
+        tray._power(None,SimpleNamespace(Mode="Suspend"))
+        self.assertFalse(self.api._full_monitor_requested())
+        self.assertIsNone(self.api.hardware_status(2,new))
+
+    def test_worker_discards_optional_sample_completed_after_tray_dismissal_and_reopen(self):
+        tray=Tray(None,self.api)
+        self.api._tray=tray
+        tray._card_visible=True
+        self.api._display_changed(False)
+        # Simulate the exact in-flight full sample crossing two native card
+        # transitions while the monitor worker owns its lock.
+        tray._publish_card_state=Mock()
+        def sample():
+            tray._hide_card()
+            tray._card_visible=True
+            return dict(self.reading,cpu=28,cpuHistoryBasis="single_group_system_times")
+        self.monitor.sample.side_effect=sample
+        self.api._monitor_stop=Mock()
+        self.api._monitor_stop.wait.side_effect=[False,True]
+        self.api._monitor_loop()
+        self.assertEqual(self.api._monitor_reading["cpu"],28)
+        self.assertNotIn("thermal",self.api._monitor_reading)
+        self.assertEqual(len(self.api._cpu_history),1)
+        self.assertEqual(self.api._cpu_history[0]["metrics"][0]["value"],28)
+        self.assertNotIn("thermal",self.api._current_monitor_reading())
+
+    def test_direct_sample_crossing_hide_show_retains_cpu_history_only(self):
+        self.api._monitor_worker=Mock()
+        def sample():
+            self.api._display_changed(False)
+            self.api._display_changed(True)
+            return dict(self.reading,cpu=28,cpuHistoryBasis="single_group_system_times")
+        self.monitor.sample.side_effect=sample
+        self.assertIsNone(self.api.hardware_status(1,self.session))
+        self.assertEqual(self.api._monitor_reading["cpu"],28)
+        self.assertNotIn("thermal",self.api._monitor_reading)
+        self.assertEqual(len(self.api._cpu_history),1)
+        self.assertIsNone(self.api.hardware_status(2,self.session))
+        self.assertGreater(self.api.begin_hardware(), self.session)
 
     def test_stale_sampler_exposes_no_verified_desktop_values(self):
         with patch("desktop.app.api.time.time_ns", return_value=15_001_000_000):

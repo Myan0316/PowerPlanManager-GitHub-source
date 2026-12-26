@@ -51,7 +51,7 @@ class HelperCloseBlocked(RuntimeError):
 
 
 class PlanApi:
-    def __init__(self):
+    def __init__(self, *, catalog_store=None):
         self._lock = threading.Lock()
         self._appearance_lock = threading.Lock()
         self._unknown_state = False
@@ -91,15 +91,26 @@ class PlanApi:
                                                without_source_writes=self._rule_backup_source_guard)
         from core.monitoring.hardware_inventory import HardwareInventory
         self._hardware_inventory = HardwareInventory()
+        from desktop.monitoring.hardware_image import HardwareImagePreview
+        self._hardware_image = HardwareImagePreview()
+        self._hardware_image_epoch = object()
+        from core.scheduling.cpu_catalog_store import CpuCatalogStore
+        # Native constructor injection is for a qualified catalog store.
+        # The production default has no trusted source/key and cannot write.
+        self._cpu_catalog_store = CpuCatalogStore() if catalog_store is None else catalog_store
         self._monitor = None
         self._monitor_stop = threading.Event()
         self._monitor_worker = None
         self._monitor_last = None
         self._monitor_reading = None
+        self._monitor_reading_scope = None
         self._cpu_history = deque(maxlen=60)
         self._monitor_min_session = 1
         self._monitor_lock = threading.Lock()
         self._monitor_issued_session = 0
+        self._inventory_issued_session = 0
+        self._inventory_min_session = 1
+        self._inventory_active_session = None
         self._monitor_session = 0
         self._monitor_generation = -1
         self._monitor_paused = False
@@ -117,6 +128,15 @@ class PlanApi:
         from desktop.scheduling.app_priority_inspector import PriorityInspector
         self._priority_inspector = PriorityInspector()
         self._priority_epoch = object()
+        from desktop.scheduling.process_group_preview_bridge import ProcessGroupPreviewBridge
+        self._process_preview_bridge = ProcessGroupPreviewBridge(
+            visible=self._process_preview_visible,
+            sampler=lambda: getattr(self, "_process_metrics_sampler", None),
+            store=self._process_group_store,
+            read_architecture=self._read_cpu_architecture_pair)
+        from desktop.scheduling.process_application_icons import ProcessApplicationIcons
+        self._process_icon_service = ProcessApplicationIcons()
+        self._process_icon_epoch = object()
         self._grant = None
         from desktop.scheduling.scheduling_policy_coordinator import SchedulingPolicyCoordinator
         self._bound_affinity_policy = SchedulingPolicyCoordinator(self)
@@ -198,6 +218,8 @@ class PlanApi:
         policy = getattr(self, "_bound_affinity_policy", None)
         scheduling_drained = drained is True and (policy is None or policy.close() is True)
         self._priority_inspector.close()
+        if (bridge := getattr(self, "_process_preview_bridge", None)) is not None:
+            bridge.close()
         if (migration := getattr(self, "_personal_preset_rebase", None)):
             migration.clear()
         self._end_grant()
@@ -223,6 +245,12 @@ class PlanApi:
 
     def _display_changed(self, visible):
         if not visible:
+            self._process_icon_epoch = object()
+            self._hardware_image_epoch = object()
+            if (image := getattr(self, "_hardware_image", None)) is not None:
+                image.clear()
+            if (bridge := getattr(self, "_process_preview_bridge", None)) is not None:
+                bridge.close()
             if (combination := getattr(self, "_performance_combination", None)):
                 combination.revoke()
             # Latch on arrival even if an automatic native check is holding
@@ -234,6 +262,7 @@ class PlanApi:
             if not visible:
                 self._priority_epoch = object()
                 self._desktop_visibility_epoch += 1
+                self._invalidate_monitor_sessions_locked()
                 if (migration := getattr(self, "_personal_preset_rebase", None)):
                     migration.clear()
             self._desktop_visible = visible
@@ -243,8 +272,6 @@ class PlanApi:
                 self._grant.revoke()
             # Reject requests issued before the native hide even if the JS
             # visibility event cannot be delivered until after the next show.
-            self._monitor_min_session = self._monitor_issued_session + 1
-
             def pause():
                 with self._monitor_lock:
                     if self._monitor_session < self._monitor_min_session:
@@ -410,10 +437,44 @@ class PlanApi:
         return ReadOnlyQueries().get_cpu_topology()
 
     def get_cpu_architecture(self):
-        """Read CPU vendor, model, Intel hybrid P/E cores, and AMD L3 CCD layout."""
+        """Read CPU architecture facts using the same catalog as native-local preview."""
         from core.scheduling.cpu_architecture import get_cpu_architecture
 
-        return get_cpu_architecture()
+        return get_cpu_architecture(catalog_store=self._cpu_catalog_store)
+
+    def _read_cpu_architecture_pair(self):
+        from core.scheduling.cpu_architecture import _get_cpu_architecture_with_topology
+
+        return _get_cpu_architecture_with_topology(catalog_store=self._cpu_catalog_store)
+
+    def get_cpu_catalog_status(self):
+        """Report the active catalog and unavailable operations, without a check or write."""
+        from core.scheduling.cpu_model_catalog import CATALOG_VERSION
+
+        catalog, _ = self._cpu_catalog_store.load()
+        unconfigured = "update_source_not_configured"
+        # No online endpoint or renderer import/rollback authorization has
+        # been enabled. A trusted offline fixture can have historical data,
+        # but does not confer permission to activate it via this bridge.
+        offline_reason = (unconfigured if catalog.update_status == unconfigured
+                          else "desktop_catalog_activation_not_enabled")
+        return {
+            "schema_version": 1,
+            "builtin_version": CATALOG_VERSION,
+            "active_version": catalog.version,
+            "active_source": "builtin" if catalog.version == CATALOG_VERSION else "signed_offline",
+            "status": catalog.update_status,
+            "update_source_status": unconfigured,
+            "last_check_at_ms": None,  # No completed update check.
+            "rollback_available": catalog.rollback_available,
+            "operations": {
+                "check_update": {"enabled": False, "reason": unconfigured},
+                "import_offline": {"enabled": False, "reason": offline_reason},
+                "rollback": {"enabled": False, "reason": (
+                    offline_reason if catalog.rollback_available or offline_reason == unconfigured
+                    else "no_verified_previous_version")},
+            },
+        }
 
     def list_process_metrics(self):
         """Sample live process list with CPU%, memory MB, and thread counts."""
@@ -427,7 +488,13 @@ class PlanApi:
                 if sampler is None:
                     sampler = ProcessMetricsSampler(identity_factory=ProcessInstanceObserver)
                     self._process_metrics_sampler = sampler
-        return sampler.sample()
+        result = sampler.sample()
+        try:
+            session = self._process_group_store().refresh_members(sampler._current_observed_instances())
+            result.update(group_members=session["members"], group_session_revision=session["session_revision"])
+        except (OSError, RuntimeError, ValueError):
+            result.update(group_members={}, group_session_revision=None)
+        return result
 
     def get_per_core_utilization(self):
         """Sample per-logical-processor CPU utilization percentages."""
@@ -439,19 +506,128 @@ class PlanApi:
             self._per_core_sampler = sampler
         return {"per_core": sampler._sample_per_core()}
 
-    def load_process_groups(self):
-        from core.scheduling.process_metrics import load_process_groups
+    def _process_group_store(self):
+        from core.scheduling.process_group_config import ProcessGroupStore
 
-        return load_process_groups()
+        store = getattr(self, "_process_group_config_store", None)
+        if store is None:
+            with self._lock:
+                store = getattr(self, "_process_group_config_store", None)
+                if store is None:
+                    store = ProcessGroupStore()
+                    self._process_group_config_store = store
+        return store
+
+    def load_process_groups(self):
+        store = self._process_group_store()
+        sampler = getattr(self, "_process_metrics_sampler", None)
+        if sampler is not None:
+            store.refresh_members(sampler._current_observed_instances())
+        return store.load()
 
     def save_process_groups(self, config):
-        from core.scheduling.process_metrics import save_process_groups
+        """Reject older blind overwrite requests; group drafts require a revision."""
+        raise RuntimeError("分组配置需要重新读取后按修订号保存。")
 
-        return save_process_groups(config)
+    def edit_process_groups(self, expected_revision, action, payload):
+        sampler = getattr(self, "_process_metrics_sampler", None)
+        current = sampler._current_observed_instances if sampler is not None else lambda: frozenset()
+        return self._process_group_store().edit(expected_revision, action, payload, current=current)
+
+    def import_process_groups(self, expected_revision, config):
+        return self._process_group_store().import_config(expected_revision, config)
+
+    def export_process_groups(self):
+        return self._process_group_store().export_config()
+
+    def move_process_group_instances(self, expected_revision, expected_session_revision, group_id, targets):
+        sampler = getattr(self, "_process_metrics_sampler", None)
+        if sampler is None:
+            return {"status": "invalid", "reason": "instance_changed"}
+        return self._process_group_store().move(expected_revision, expected_session_revision, group_id, targets,
+                                                 sampler._observed_instance, sampler._current_observed_instances)
+
+    def _process_preview_visible(self):
+        tray = getattr(self, "_tray", None)
+        native_scope = getattr(tray, "scheduling_scope_observed", None)
+        return bool(self._priority_visible() and native_scope and native_scope() is True)
+
+    def open_process_preview_view(self):
+        """Create a short native-visible workbench read scope; never grant a write."""
+        return self._process_preview_bridge.open()
+
+    def close_process_preview_view(self, view):
+        if type(view) is str:
+            return self._process_preview_bridge.close(view)
+
+    def preview_process_group_assignment(self, view, request):
+        """Read explicit live-instance settings against one verified topology."""
+        result = self._process_preview_bridge.preview(view, request)
+        if result.get("status") == "ready":
+            from desktop.scheduling.process_instance_write_bridge import mode_available, MAX_NATIVE_TARGETS
+
+            token = result.get("preview_token")
+            if (mode_available(self, result.get("mode")) and 1 <= result.get("target_count", 0) <= MAX_NATIVE_TARGETS
+                    and self._process_preview_bridge._receipt(view, token) is not None):
+                result["write_available"] = True
+        return result
+
+    def _process_instance_writer(self):
+        from desktop.scheduling.process_instance_write_bridge import ProcessInstanceWriteBridge
+
+        writer = getattr(self, "_process_instance_write_bridge", None)
+        if writer is None:
+            with self._lock:
+                writer = getattr(self, "_process_instance_write_bridge", None)
+                if writer is None:
+                    writer = ProcessInstanceWriteBridge(self)
+                    self._process_instance_write_bridge = writer
+        return writer
+
+    def apply_process_group_preview_locally(self, view, preview_token):
+        """Staged exact-instance write route; release-disabled before any work."""
+        from desktop.scheduling.process_instance_write_bridge import any_mode_released, _blocked
+
+        if not any_mode_released():
+            return _blocked("read_only")
+        return self._process_instance_writer().apply(view, preview_token)
+
+    def read_process_group_restore_candidate_locally(self, view, target):
+        """Read-only first-original/last-verified/current comparison."""
+        from desktop.scheduling.process_instance_write_bridge import any_mode_released
+
+        if not any_mode_released():
+            return {"status": "blocked", "reason": "read_only", "write_available": False}
+        return self._process_instance_writer().read_restore_candidate(view, target)
+
+    def recheck_process_group_instance_locally(self, view, target):
+        """Read an unresolved exact-process result; never admit another write."""
+        writer = getattr(self, "_process_instance_write_bridge", None)
+        if writer is None:
+            return {"status": "blocked", "reason": "unconfirmed_record_unavailable",
+                    "write_available": False, "restore_available": False}
+        return writer.recheck_unknown(view, target)
+
+    def restore_process_group_instance_locally(self, view, target):
+        """Staged local exact-instance restore; no persistent recovery authority."""
+        from desktop.scheduling.process_instance_write_bridge import any_mode_released, _blocked
+
+        if not any_mode_released():
+            return _blocked("read_only")
+        return self._process_instance_writer().restore(view, target)
+
+    def get_process_application_icons(self, targets):
+        """Read icon pixels of verified local process images; accept no file paths."""
+        epoch = self._process_icon_epoch
+        return self._process_icon_service.get(targets, sampler=getattr(self, "_process_metrics_sampler", None),
+            allowed=lambda: self._process_icon_epoch is epoch and self._process_preview_visible())
 
     def get_process_group_write_capabilities(self):
         """Group drafts are read-only until exact-instance confirmation is available."""
-        return {"affinity": "read_only", "cpuset": "read_only",
+        from desktop.scheduling.process_instance_write_bridge import mode_available
+
+        return {"affinity": "available" if mode_available(self, "affinity") else "read_only",
+                "cpuset": "available" if mode_available(self, "cpu_sets") else "read_only",
                 "reason": "instance_confirmation_required"}
 
     def apply_process_group_rules(self, targets):
@@ -463,7 +639,7 @@ class PlanApi:
     def tray_card_snapshot(self):
         """Read the desktop monitor projection without a second native sampler."""
         with self._monitor_lock:
-            reading = self._monitor_reading
+            reading = self._current_monitor_reading()
         current = project_sample(reading, time.time_ns() // 1_000_000)
         hw = reading if current["status"] == "available" else {}
         now = time.monotonic()
@@ -602,9 +778,21 @@ class PlanApi:
             self._priority_epoch = object()
             self._workspace = workspace
         if workspace != "pro":
+            self._process_icon_epoch = object()
+            self._hardware_image_epoch = object()
+            if (image := getattr(self, "_hardware_image", None)) is not None:
+                image.clear()
+            if (bridge := getattr(self, "_process_preview_bridge", None)) is not None:
+                bridge.close()
             self._priority_inspector.close()
 
     def _revoke_scheduling_policy(self):
+        self._process_icon_epoch = object()
+        self._hardware_image_epoch = object()
+        if (image := getattr(self, "_hardware_image", None)) is not None:
+            image.clear()
+        if (bridge := getattr(self, "_process_preview_bridge", None)) is not None:
+            bridge.close()
         if (combination := getattr(self, "_performance_combination", None)):
             combination.revoke()
         # Native session events may be queued to the UI after a fast
@@ -2457,9 +2645,76 @@ class PlanApi:
                     "categories": [], "reason": "closing"}
         return self._hardware_inventory.scan(category)
 
+    def begin_inventory_readings(self):
+        """A visible hardware view leases full samples from the one desktop worker."""
+        with self._monitor_lock, self._desktop_visibility_lock:
+            if self._closing or not self._desktop_visible or self._monitor_native_blocked():
+                return None
+            self._inventory_issued_session += 1
+            self._inventory_active_session = self._inventory_issued_session
+            return self._inventory_active_session
+
+    def end_inventory_readings(self, session):
+        with self._monitor_lock:
+            if type(session) is int and self._inventory_active_session == session:
+                self._inventory_active_session = None
+
+    def _inventory_view_current(self, session):
+        return (not self._closing and self._desktop_visible and not self._monitor_native_blocked()
+                and type(session) is int and self._inventory_active_session == session and session >= self._inventory_min_session)
+
+    def hardware_inventory_readings(self, session=None):
+        """Read shared desktop cache; never start another optional sensor provider."""
+        with self._monitor_lock:
+            if session is not None and not self._inventory_view_current(session):
+                return None
+            reading = self._current_monitor_reading()
+            history = list(self._cpu_history)
+        snapshot = project_sample(reading, time.time_ns() // 1_000_000)
+        at = snapshot["observed_at_ms"]
+        fresh = snapshot["status"] == "available"
+        from core.monitoring.physical_memory import read_memory
+        memory = read_memory()
+        if session is not None:
+            with self._monitor_lock:
+                if not self._inventory_view_current(session):
+                    return None
+        return {"sensorSnapshot": snapshot, "expiresAt": at + MAX_SAMPLE_AGE_MS if at is not None else None,
+                "cpuHistoryBasis": reading.get("cpuHistoryBasis") if fresh else None,
+                "cpuHistory": history if fresh else [],
+                # This is a separately observed local-only memory reading,
+                # not an extra hardware sampler or a shared Agent metric.
+                "memoryReading": memory}
+
     def hardware_inventory_summary_preview(self):
         """Preview the default redacted summary without copying or saving."""
         return self._hardware_inventory.summary_preview()
+
+    def _hardware_image_gate(self):
+        epoch = self._hardware_image_epoch
+        def allowed():
+            try:
+                return (self._hardware_image_epoch is epoch and self._process_preview_visible()
+                        and elevation.is_process_elevated() is False)
+            except (AttributeError, OSError, RuntimeError, ValueError):
+                return False
+        return epoch, allowed
+
+    def preview_hardware_inventory_image(self):
+        """Render only the authoritative sanitized local facts and cached projections."""
+        epoch, allowed = self._hardware_image_gate()
+        return self._hardware_image.preview(self._hardware_inventory.summary_preview,
+            self.hardware_inventory_readings, scope=epoch, allowed=allowed)
+
+    def cancel_hardware_inventory_image(self, preview_id):
+        if type(preview_id) is str:
+            self._hardware_image.clear(preview_id)
+
+    def save_hardware_inventory_image(self, preview_id):
+        epoch, allowed = self._hardware_image_gate()
+        visibility = self._visible_desktop_epoch()
+        return self._hardware_image.save(preview_id, scope=epoch, allowed=allowed,
+            native_publication=lambda: self._personal_preset_publication(visibility))
 
     def _start_realtime_monitor(self):
         # WebView timers may be suspended while the desktop is in the tray.
@@ -2469,6 +2724,54 @@ class PlanApi:
             self._monitor_worker = threading.Thread(
                 target=self._monitor_loop, name="RealtimeMonitor", daemon=True)
             self._monitor_worker.start()
+
+    def _invalidate_monitor_sessions_locked(self):
+        # Session allocation and the native hide boundary share visibility lock.
+        # The monitor lock is never acquired by this callback.
+        self._monitor_min_session = self._monitor_issued_session + 1
+        self._inventory_min_session = self._inventory_issued_session + 1
+
+    def _monitor_native_invalidate(self):
+        # Lock/suspend may be followed by unlock/resume before the queued UI
+        # visibility callback. Revoke renderer sessions at the native event.
+        with self._desktop_visibility_lock:
+            self._invalidate_monitor_sessions_locked()
+
+    def _monitor_native_blocked(self):
+        tray = getattr(self, "_tray", None)
+        return (tray is not None and (tray.locked is True or tray.suspended is True or tray.exiting is True))
+
+    def _monitor_scope(self):
+        tray = getattr(self, "_tray", None)
+        return (self._desktop_visibility_epoch, self._monitor_view_key,
+                self._inventory_active_session, getattr(tray, "_card_visible", False),
+                getattr(tray, "_monitor_visibility_revision", None))
+
+    @staticmethod
+    def _cpu_only_reading(result):
+        if result is None:
+            return None
+        return {**{key: result[key] for key in ("cpu", "cpuHistoryBasis", "sampledAt", "sampleMs", "cold")
+                   if key in result}, "gpu": []}
+
+    def _current_monitor_reading(self):
+        if (self._monitor_reading_scope != self._monitor_scope() or
+                not self._full_monitor_requested()):
+            return self._cpu_only_reading(self._monitor_reading)
+        return self._monitor_reading
+
+    def _full_monitor_requested(self):
+        # Native event flags veto every lease immediately, even before a queued
+        # main-window visibility callback has been dispatched.
+        if self._closing or self._monitor_native_blocked():
+            return False
+        if self._monitor_view_key is not None and self._monitor_view_current(*self._monitor_view_key):
+            return True
+        if self._inventory_view_current(self._inventory_active_session):
+            return True
+        tray = getattr(self, "_tray", None)
+        return (tray is not None and getattr(tray, "_card_visible", False) is True
+                and tray.locked is False and tray.suspended is False and tray.exiting is False)
 
     def _monitor_loop(self):
         delay = 0
@@ -2486,8 +2789,14 @@ class PlanApi:
                 try:
                     if self._monitor is None:
                         self._monitor = hardware.Monitor(desktop_cpu_history=True)
-                    result = self._monitor.sample()
-                    self._record_cpu(result, project_sample(result, time.time_ns() // 1_000_000))
+                    scope = self._monitor_scope()
+                    full = self._full_monitor_requested()
+                    result = (self._monitor.sample() if full else self._monitor.sample_cpu_history_only())
+                    # Optional results started before native invalidation must
+                    # not appear current after hide/lock/dismiss and reopen.
+                    if not full or scope != self._monitor_scope() or not self._full_monitor_requested():
+                        result, scope = self._cpu_only_reading(result), None
+                    self._record_cpu(result, project_sample(result, time.time_ns() // 1_000_000), scope)
                 except Exception:
                     # Never bridge a failed sensor read with an invented line.
                     self._monitor_reading = None
@@ -2495,8 +2804,9 @@ class PlanApi:
                 self._monitor_last = time.monotonic()
                 delay = 2.0
 
-    def _record_cpu(self, result, current):
+    def _record_cpu(self, result, current, scope=None):
         self._monitor_reading = result
+        self._monitor_reading_scope = scope
         at = current["observed_at_ms"]
         if at is None or current["status"] != "available":
             self._cpu_history.clear()
@@ -2518,8 +2828,8 @@ class PlanApi:
 
     def begin_hardware(self):
         """Give a new renderer its own sequence without revoking the old one yet."""
-        with self._monitor_lock:
-            if self._closing or not self._desktop_visible:
+        with self._monitor_lock, self._desktop_visibility_lock:
+            if self._closing or not self._desktop_visible or self._monitor_native_blocked():
                 return None
             self._monitor_issued_session += 1
             return self._monitor_issued_session
@@ -2528,7 +2838,8 @@ class PlanApi:
         # Called only while holding the independent monitor lifecycle lock.
         if any(type(value) is not int or value < 0 for value in (generation, session)):
             raise ValueError("采样代次无效。")
-        if (self._closing or not self._desktop_visible or session < self._monitor_min_session
+        if (self._closing or not self._desktop_visible or self._monitor_native_blocked()
+                or session < self._monitor_min_session
                 or session < self._monitor_session
                 or session > self._monitor_issued_session):
             return False
@@ -2540,8 +2851,8 @@ class PlanApi:
 
     def _monitor_view_current(self, generation, session):
         return (type(generation) is int and type(session) is int
-                and not self._closing and self._desktop_visible and self._monitor is not None
-                and session >= self._monitor_min_session and not self._monitor_paused
+                and not self._closing and self._desktop_visible and not self._monitor_native_blocked()
+                and self._monitor is not None and session >= self._monitor_min_session and not self._monitor_paused
                 and self._monitor_view_key == (generation, session))
 
     def _advance_monitor_comparison_scope(self, revision, focused):
@@ -2620,6 +2931,9 @@ class PlanApi:
             epoch = self._monitor_command_epoch(generation, session, comparison_revision) if comparison_focused else None
             needs_context = self._monitor_comparison.needs_context(epoch)
             evidence = None
+            scope = self._monitor_scope()
+            if not self._monitor_view_current(generation, session):
+                return None
 
             if needs_context and not self._unknown_state and not self._lock.locked():
                 # A narrow, read-only bracket around this already-requested
@@ -2633,10 +2947,7 @@ class PlanApi:
                 except Exception:
                     self._monitor_comparison.observation_failed(epoch)
                     raise
-                if not self._monitor_view_current(generation, session):
-                    self._drop_monitor_comparison()
-                    return None
-                if before is not None and not self._unknown_state and not self._lock.locked():
+                if self._monitor_view_current(generation, session) and before is not None and not self._unknown_state and not self._lock.locked():
                     after = monitor_active_plan.read()
                     if not self._unknown_state and not self._lock.locked():
                         evidence = NativeSampleContext(
@@ -2649,15 +2960,20 @@ class PlanApi:
                         self._monitor_comparison.observation_failed(epoch)
                     raise
 
-            if not self._monitor_view_current(generation, session):
-                self._drop_monitor_comparison()
-                return None
             now = time.time_ns() // 1_000_000
+            valid_view = self._monitor_view_current(generation, session)
+            if not valid_view or scope != self._monitor_scope():
+                self._drop_monitor_comparison()
+                if self._monitor_worker is not None and not self._closing:
+                    result = self._cpu_only_reading(result)
+                    self._monitor_last = time.monotonic()
+                    self._record_cpu(result, project_sample(result, now))
+                return None
             current = project_sample(result, now)
             history = {}
             if self._monitor_worker is not None:
                 self._monitor_last = time.monotonic()
-                self._record_cpu(result, current)
+                self._record_cpu(result, current, scope)
                 if first:
                     history["cpuHistory"] = list(self._cpu_history)[:-1]
             due = current["observed_at_ms"]

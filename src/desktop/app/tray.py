@@ -32,6 +32,7 @@ class Tray:
         self._last_card_interact = 0.0
         self._card_js_hover = False
         self._card_visible = False
+        self._monitor_visibility_revision = 0
         self._card_pinned = False
         self._card_styled = False
 
@@ -113,6 +114,9 @@ class Tray:
         reason = str(args.Reason)
         if reason in ("SessionLock", "SessionLogoff", "RemoteDisconnect", "ConsoleDisconnect"):
             self.locked = True
+            self._monitor_visibility_revision += 1
+            if (invalidate := getattr(self.api, "_monitor_native_invalidate", None)):
+                invalidate()
             if (revoke := getattr(self.api, "_revoke_scheduling_policy", None)):
                 revoke()
         elif reason in ("SessionUnlock", "RemoteConnect", "ConsoleConnect"):
@@ -125,6 +129,9 @@ class Tray:
         mode = str(args.Mode)
         if mode == "Suspend":
             self.suspended = True
+            self._monitor_visibility_revision += 1
+            if (invalidate := getattr(self.api, "_monitor_native_invalidate", None)):
+                invalidate()
             if (revoke := getattr(self.api, "_revoke_scheduling_policy", None)):
                 revoke()
             self._dispatch(self._visibility)
@@ -459,6 +466,7 @@ class Tray:
             return
         self._card_visible = self._card_pinned = False
         if was_visible:
+            self._monitor_visibility_revision += 1
             self._publish_card_state()
         card_form = getattr(self.card_window, "native", None)
         if was_visible and animated and self._anim_timer is not None and card_form is not None and not card_form.IsDisposed:

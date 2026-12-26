@@ -272,6 +272,7 @@ class ReadQueryTests(unittest.TestCase):
     def test_native_monitor_lifecycle_closes_even_on_error(self):
         with patch("core.monitoring.hardware.Monitor") as provider:
             monitor = provider.return_value
+            monitor.close.return_value = None
             self.assertIs(read_queries._local_sample(), monitor.sample.return_value)
             monitor.close.assert_called_once_with()
             monitor.reset_mock()
@@ -279,6 +280,54 @@ class ReadQueryTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 read_queries._local_sample()
             monitor.close.assert_called_once_with()
+
+    def test_local_monitor_release_failure_is_fenced_until_exact_owner_closes(self):
+        old, new = Mock(), Mock()
+        old.sample.return_value = {"sampledAt":10000,"power":"接通电源"}
+        old.close.side_effect = [OSError("private device handle"), False, None]
+        new.sample.return_value = {"sampledAt":10000,"power":"使用电池"}
+        new.close.return_value = None
+        reader = ReadOnlyQueries(supported=True, clock=lambda:10000)
+        with (patch.object(read_queries, "_pending_local_monitor", None),
+              patch("core.monitoring.hardware.Monitor", side_effect=[old, new]) as provider):
+            for _ in range(2):
+                result = reader.get_sensor_snapshot()
+                self.assertEqual(result, {"status":"unavailable","reason":"provider_release_pending",
+                                          "observed_at_ms":None,"metrics":[]})
+                self.assertIs(read_queries._pending_local_monitor, old)
+                self.assertEqual(provider.call_count, 1)
+                old.sample.assert_called_once_with()
+            result = reader.get_sensor_snapshot()
+            self.assertTrue(any(row.get("value") == "battery" for row in result["metrics"]))
+            self.assertEqual(old.close.call_count, 3)
+            self.assertEqual(provider.call_count, 2)
+            new.sample.assert_called_once_with()
+            new.close.assert_called_once_with()
+            self.assertIsNone(read_queries._pending_local_monitor)
+
+    def test_failed_sampling_retains_owner_if_cleanup_also_fails(self):
+        reader = ReadOnlyQueries(supported=True, clock=lambda:10000)
+        with (patch.object(read_queries, "_pending_local_monitor", None),
+              patch("core.monitoring.hardware.Monitor") as provider):
+            monitor = provider.return_value
+            monitor.sample.side_effect = PermissionError("private path")
+            monitor.close.side_effect = OSError("private handle")
+            self.assertEqual(reader.get_sensor_snapshot()["reason"], "provider_release_pending")
+            self.assertIs(read_queries._pending_local_monitor, monitor)
+            self.assertEqual(reader.get_sensor_snapshot()["reason"], "provider_release_pending")
+            provider.assert_called_once_with()
+            monitor.sample.assert_called_once_with()
+            self.assertEqual(monitor.close.call_count, 2)
+
+    def test_concurrent_local_sample_returns_busy_without_opening_monitor(self):
+        reader = ReadOnlyQueries(supported=True, clock=lambda:10000)
+        with patch("core.monitoring.hardware.Monitor") as provider:
+            self.assertTrue(read_queries._local_sample_lock.acquire(blocking=False))
+            try:
+                self.assertEqual(reader.get_sensor_snapshot()["reason"], "sensor_sample_busy")
+                provider.assert_not_called()
+            finally:
+                read_queries._local_sample_lock.release()
 
 
 if __name__ == "__main__":

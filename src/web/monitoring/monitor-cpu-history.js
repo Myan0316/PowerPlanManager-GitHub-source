@@ -327,20 +327,21 @@ window.monitorCpuHistory = (() => {
     list.hidden = false;
   }
 
-  function reset() {
+  function reset(preserveDisclosure = false) {
+    const wasOpen = details.open;
     // Each visible route/compare/native lifetime gets a distinct local receipt
     // ticket. A reply from before the reset cannot seed the new list.
     if (scope) scope = {...scope};
     reducer = createMonitorCpuHistory();
     clearCores();
-    details.open = shown() && window.innerHeight > 560;
+    details.open = shown() && (preserveDisclosure === true ? wasOpen : window.innerHeight > 560);
     render(reducer.view());
   }
 
-  function lifetime(generation, session) {
+  function lifetime(generation, session, preserveDisclosure = false) {
     scope = Number.isSafeInteger(generation) && Number.isSafeInteger(session)
       ? {generation, session} : null;
-    reset();
+    reset(preserveDisclosure);
   }
 
   function sampleTicket(generation, session) {

@@ -1,12 +1,13 @@
 """CPU layout uses verified membership, never label or index inference."""
 
+from dataclasses import replace
 import struct
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import support
 from core.scheduling import cpu_architecture as architecture, cpu_set_map
-from core.scheduling.cpu_model_catalog import lookup_cpu_model
+from core.scheduling.cpu_model_catalog import CatalogSnapshot, lookup_cpu_model
 from core.scheduling.cpu_topology import _Unavailable
 
 MIB = 1024 * 1024
@@ -314,6 +315,44 @@ class CpuArchitectureTests(unittest.TestCase):
         self.assertEqual(res["selection_scope"], "read_only")
         self.assertEqual(res["sections"], [])
         self.assertIsNone(res["snapshot_id"])
+
+
+    def test_private_paired_topology_is_same_latest_bracket_on_change(self):
+        before = _fixture((0, (0, 1), 0), (0, (2, 3), 0))
+        after = _fixture((0, (0, 2), 0), (0, (1, 3), 0))
+        data = b"".join(_cpu_set(100 + i, 0, i) for i in range(4))
+        with patch.object(architecture, "_read_windows_records", side_effect=[before, after]), \
+                patch.object(architecture, "read_cpu_identity", return_value=("unknown", "")), \
+                patch.object(architecture.cpu_set_map, "_windows_reader", return_value=lambda: data):
+            projection, paired = architecture._get_cpu_architecture_with_topology()
+        self.assertEqual(projection["selection_scope"], "read_only")
+        self.assertEqual(paired, architecture.get_cpu_topology(read_records=lambda: after))
+
+
+    def test_paired_projection_preserves_optional_catalog_and_invalidates_catalog_drift(self):
+        raw = _fixture((0, (0, 1), 0), (0, (2, 3), 0))
+        data = b"".join(_cpu_set(100 + i, 0, i) for i in range(4))
+        store = Mock()
+        old = CatalogSnapshot(version="fixture-old")
+        new = replace(old, version="fixture-new", models=(
+            replace(old.models[0], architecture="fixture-new-spec"), *old.models[1:]))
+        with patch.object(architecture, "_read_windows_records", return_value=raw), \
+                patch.object(architecture, "read_cpu_identity", return_value=("amd", "AMD Ryzen 7 4800H")), \
+                patch.object(architecture.cpu_set_map, "_windows_reader", return_value=lambda: data):
+            store.load.return_value = (old, None)
+            projection, paired = architecture._get_cpu_architecture_with_topology(catalog_store=store)
+            public = architecture.get_cpu_architecture(catalog_store=store)
+            self.assertEqual(public, projection)
+            self.assertEqual(projection["catalog_version"], "fixture-old")
+            self.assertEqual(projection["model_specification"]["architecture"], old.models[0].architecture)
+            self.assertEqual(paired, architecture.get_cpu_topology(read_records=lambda: raw))
+            store.load.side_effect = [(old, None), (new, None)]
+            changed, latest = architecture._get_cpu_architecture_with_topology(catalog_store=store)
+        self.assertEqual(changed["catalog_version"], "fixture-new")
+        self.assertEqual(changed["model_specification"]["architecture"], "fixture-new-spec")
+        self.assertEqual(changed["selection_scope"], "read_only")
+        self.assertNotEqual(changed["snapshot_id"], projection["snapshot_id"])
+        self.assertEqual(latest, paired)
 
 
 if __name__ == "__main__":

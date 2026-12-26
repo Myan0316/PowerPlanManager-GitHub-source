@@ -1226,7 +1226,7 @@ function geometry(scale) {
     assert.equal(await read("samples"),0);
     const primaryNav = p.getByRole("navigation", {name:"专业模式导航"});
     assert.deepEqual(await primaryNav.getByRole("button").allTextContents(),
-      ["概览","电源计划","应用规则","实时监控","进程工具"]);
+      ["概览","电源计划","应用规则","实时监控","硬件信息","进程工具"]);
     assert.equal(await primaryNav.getByRole("button", {name:"概览"}).getAttribute("aria-current"),"page");
     assert.equal(await primaryNav.evaluate(n => n.getBoundingClientRect().right <=
       document.getElementById("pro-overview").getBoundingClientRect().left),true);

@@ -15,6 +15,7 @@
 <link rel="stylesheet" href="shell/professional-design.css">
 <link rel="stylesheet" href="shell/professional-tasks.css">
 <link rel="stylesheet" href="shell/feedback-motion.css">
+<link rel="stylesheet" href="monitoring/hardware-inventory.css">
 <script>window.performance?.mark?.("frame-start")</script>
 <header>
   <strong><svg class="app-brand-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="m13 2-9 12h7l-1 8 10-12h-7z"/></svg>电源计划管理器<span id="source"></span></strong>
@@ -39,6 +40,7 @@
     <button type="button" data-workspace="rules" aria-controls="pro-rules"><svg aria-hidden="true"><use href="#icon-rules"/></svg>应用规则</button>
     <p class="workspace-nav-label">专业工具</p>
     <button type="button" id="show-monitor" data-workspace="monitor" aria-controls="monitor-view"><svg aria-hidden="true"><use href="#icon-monitor"/></svg>实时监控</button>
+    <button type="button" data-workspace="hardware" aria-controls="pro-hardware"><svg aria-hidden="true"><use href="#icon-chip"/></svg>硬件信息</button>
     <button type="button" data-workspace="processes" aria-controls="pro-processes"><svg aria-hidden="true"><use href="#icon-chip"/></svg>进程工具</button>
     <div class="workspace-nav-note"><b>进程核心分配</b><span>支持分组管理、软偏好与硬绑定</span></div>
   </nav>
@@ -361,10 +363,91 @@
     </div>
     <button id="reload-cpu-topology" type="button">重新读取</button>
   </dialog>
+  <section id="pro-hardware" class="workspace-page" hidden aria-labelledby="pro-hardware-title">
+    <div class="hi-head">
+      <div>
+        <h1 id="pro-hardware-title" tabindex="-1">硬件信息</h1>
+        <p id="hi-scan-time" class="muted">尚未扫描</p>
+      </div>
+      <div class="hi-actions">
+        <button type="button" id="hi-rescan">重新扫描</button>
+        <button type="button" id="hi-copy-preview" aria-haspopup="dialog">复制摘要</button>
+        <button type="button" id="hi-image-preview" aria-haspopup="dialog" disabled>保存截图</button>
+      </div>
+    </div>
+    <p id="hi-progress" role="status">只读本机设备信息，不联网。</p>
+    <div class="hi-tabs" role="tablist" aria-label="硬件信息视图">
+      <button type="button" role="tab" id="hi-tab-devices" aria-controls="hi-devices" aria-selected="true">设备清单</button>
+      <button type="button" role="tab" id="hi-tab-readings" aria-controls="hi-readings" aria-selected="false">实时读数</button>
+    </div>
+    <div class="hi-columns">
+      <section id="hi-devices" class="hi-pane" aria-labelledby="hi-devices-title">
+        <div class="hi-pane-head"><h2 id="hi-devices-title">设备清单</h2><span class="muted">本机检测</span></div>
+        <div id="hi-device-list"></div>
+        <details class="hi-row hi-library">
+          <summary><b>识别库与更新</b><span id="hi-catalog-short">正在核对版本</span></summary>
+          <p id="hi-catalog-info">本机扫描无需联网。硬件型号资料与系统实测分开。</p>
+          <p id="hi-catalog-reasons" class="muted">在线检查、导入与回退尚待核对。</p>
+          <div class="hi-actions">
+            <button type="button" id="hi-catalog-check" disabled>检查更新</button>
+            <button type="button" id="hi-catalog-import" disabled>导入离线包</button>
+            <button type="button" id="hi-catalog-rollback" disabled>回退版本</button>
+          </div>
+        </details>
+      </section>
+      <section id="hi-readings" class="hi-pane" aria-labelledby="hi-readings-title">
+        <div class="hi-pane-head"><h2 id="hi-readings-title">实时传感器</h2><span class="muted" id="hi-reading-time">等待采样</span></div>
+        <div class="hi-reading-switch" role="group" aria-label="传感器显示">
+          <button type="button" data-hi-metric-view="current" aria-pressed="true">当前值</button>
+          <button type="button" data-hi-metric-view="history" aria-pressed="false">CPU 曲线</button>
+        </div>
+        <label id="hi-reading-filter-label" for="hi-reading-filter">查看项目
+          <select id="hi-reading-filter"><option value="all">全部读数</option><option value="cpu">处理器</option>
+            <option value="gpu">显卡</option><option value="other">其他传感器</option></select>
+        </label>
+        <div id="hi-reading-list"></div>
+        <div id="hi-history" hidden>
+          <p id="hi-history-status">等待连续有效读数</p>
+          <figure id="hi-history-figure" hidden aria-label="CPU 利用率历史，0 到 100%">
+            <svg viewBox="0 0 320 60" preserveAspectRatio="none" aria-hidden="true">
+              <path d="M4 7H316 M4 30H316 M4 53H316" class="hi-chart-grid"/>
+              <path id="hi-history-line" class="hi-chart-line"/>
+            </svg>
+            <figcaption id="hi-history-range"></figcaption>
+          </figure>
+          <p class="muted">仅显示已核对的 CPU 利用率历史。其他指标或未确认设备身份的曲线暂不可用。</p>
+        </div>
+        <button type="button" data-workspace="monitor">打开实时监控</button>
+      </section>
+    </div>
+  </section>
+  <dialog id="hi-copy-dialog" aria-labelledby="hi-copy-title">
+    <h2 id="hi-copy-title" tabindex="-1" autofocus>复制摘要前核对</h2>
+    <p>仅含硬件摘要。不含序列号、设备标识、槽位、料号和其他窗口。尚未复制或保存。</p>
+    <textarea id="hi-copy-text" readonly rows="12" aria-label="脱敏硬件摘要"></textarea>
+    <p id="hi-copy-status" role="status"></p>
+    <div class="hi-actions">
+      <button type="button" id="hi-copy-text-select">选择摘要文本</button>
+      <form method="dialog"><button>关闭</button></form>
+    </div>
+  </dialog>
+  <dialog id="hi-image-dialog" aria-labelledby="hi-image-title">
+    <h2 id="hi-image-title" tabindex="-1" autofocus>核对脱敏硬件图片</h2>
+    <p>图片仅包含脱敏硬件摘要与生成时的读数，不截取桌面或其他窗口。自由文本和设备标识不纳入图片。核对后自行选择本机 PNG 保存位置，不覆盖现有文件。</p>
+    <div id="hi-image-scroll" style="max-height:50vh;overflow:auto">
+      <img id="hi-image-pixels" hidden alt="本机硬件脱敏摘要预览" style="width:100%;height:auto">
+    </div>
+    <p id="hi-image-status" role="status"></p>
+    <div class="hi-actions">
+      <button id="hi-image-save" type="button" disabled>选择位置并保存</button>
+      <form method="dialog"><button>关闭</button></form>
+    </div>
+  </dialog>
   <section id="monitor-view" hidden aria-labelledby="monitor-title">
     <div class="section monitor-top-bar">
       <button id="back-monitor">‹ 返回</button>
       <h2 id="monitor-title" tabindex="-1">实时监控</h2>
+      <button type="button" data-workspace="hardware">硬件信息</button>
       <span class="monitor-live-badge"><i aria-hidden="true"></i>持续采样 · 约 2 秒</span>
       <span class="monitor-spacer"></span>
       <button id="monitor-comparison-toggle" type="button" aria-controls="monitor-comparison-panel" aria-expanded="false" hidden>前后对照</button>
@@ -580,6 +663,8 @@
 <script src="power/parameters.js"></script>
 <script src="monitoring/monitor-comparison.js"></script>
 <script src="monitoring/monitor-cpu-history.js"></script>
+<script src="monitoring/hardware-inventory.js"></script>
+<script src="monitoring/hardware-image.js"></script>
 <script src="power/online-preset-samples.js"></script>
 <script src="shell/features.js"></script>
 <script src="rules/rule-sequence.js"></script>
@@ -593,6 +678,7 @@
 <script src="scheduling/cpu-scheduling-presets.js"></script>
 <script src="scheduling/performance-combinations.js"></script>
 <script src="scheduling/app-priority.js"></script>
+<script src="scheduling/process-write-receipts.js"></script>
 <script src="scheduling/process-allocator.js"></script>
 <script src="monitoring/sleep-wake-timeline.js"></script>
 </html>

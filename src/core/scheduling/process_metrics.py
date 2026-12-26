@@ -8,12 +8,10 @@ import ntpath
 from ctypes import wintypes
 import json
 import os
-from pathlib import Path
 from threading import Lock
 import time
 from uuid import uuid4
 
-from core.common.paths import data_directory
 from core.scheduling import cpu_topology
 from core.scheduling.scheduling_presets import topology_key
 from core.scheduling.processes import PROCESSENTRY32W, TH32CS_SNAPPROCESS
@@ -216,6 +214,7 @@ class ProcessMetricsSampler:
         self._secret = os.urandom(32)
         self._cleanup_unconfirmed = False
         self._observations = {}  # opaque token -> (deadline, snapshot, exact observation)
+        self._current_exact = frozenset()
         self._prev_times = {}
         self._prev_ts = None
         self._prev_core_times = None
@@ -270,6 +269,7 @@ class ProcessMetricsSampler:
         self._prev_times.clear()
         self._prev_ts = None
         self._observations.clear()
+        self._current_exact = frozenset()
         return {"status": "unavailable", "snapshot_version": None,
                 "processes": [], "cpu_count": self._cpu_count}
 
@@ -286,6 +286,11 @@ class ProcessMetricsSampler:
             if record and record[0] > self._clock() and record[1] == snapshot_version:
                 return record[2]
             return None
+
+    def _current_observed_instances(self):
+        """Immutable private evidence set for transient group membership, not write permission."""
+        with self._lock:
+            return self._current_exact
 
     def sample(self):
         with self._lock:
@@ -337,6 +342,7 @@ class ProcessMetricsSampler:
         # Old observations survive a normal utilization refresh, but not an
         # expired deadline, failed proof, disappeared process or PID reuse.
         issued_at = self._clock()
+        self._current_exact = frozenset(exact)
         self._observations = {key: record for key, record in self._observations.items()
                               if record[0] > issued_at and record[2] in exact}
         for instance, row in list(exact.items())[:_MAX_PER_SCAN]:
@@ -351,31 +357,3 @@ class ProcessMetricsSampler:
                                  -(r["memory_mb"] or 0), r["name"].lower(), r["pid"]))
         return {"status": "available", "snapshot_version": version, "processes": rows,
                 "cpu_count": self._cpu_count, "per_core": self._sample_per_core()}
-
-
-def groups_config_path():
-    return Path(data_directory()) / "process_groups.json"
-
-
-def load_process_groups(path=None):
-    target = Path(path) if path is not None else groups_config_path()
-    try:
-        if target.is_file() and target.stat().st_size <= 256 * 1024:
-            data = json.loads(target.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("groups"), list):
-                return data
-    except (OSError, ValueError):
-        pass
-    return None
-
-
-def save_process_groups(config, path=None):
-    if not isinstance(config, dict) or not isinstance(config.get("groups"), list):
-        raise ValueError("分组配置格式无效。")
-    target = Path(path) if path is not None else groups_config_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(config, ensure_ascii=False, indent=2)
-    tmp = target.with_suffix(".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, target)
-    return {"saved": True}

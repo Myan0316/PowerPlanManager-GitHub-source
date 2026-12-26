@@ -430,7 +430,7 @@ def _observe_native_snapshot(vendor, brand, catalog):
     return topology, classify_cpu_architecture(topology, vendor=vendor, brand=brand, relationships=relationships, catalog=catalog)
 
 
-def get_cpu_architecture(*, catalog_store=None):
+def _get_cpu_architecture_with_topology(*, catalog_store=None):
     """Bracket a read-only system CPU Set inventory with full topology observations.
 
     The optional query never changes the machine. If the observed topology
@@ -442,13 +442,14 @@ def get_cpu_architecture(*, catalog_store=None):
     topology, before = _observe_native_snapshot(vendor, brand, catalog)
     if before["status"] != "available":
         before["cpu_sets"] = _empty_cpu_sets("topology_unavailable")
-        return _stamp_snapshot(before)
+        return _stamp_snapshot(before), topology
 
     after = None
+    topology_after = None
     supplied_before = False
 
     def bracket_topology():
-        nonlocal after, supplied_before
+        nonlocal after, topology_after, supplied_before
         if not supplied_before:
             supplied_before = True
             return topology
@@ -465,4 +466,10 @@ def get_cpu_architecture(*, catalog_store=None):
     if inventory["reason"] in ("topology_changed", "topology_unavailable", "cpu_set_topology_mismatch"):
         _read_only_selection(result, inventory["reason"])
     result["cpu_sets"] = inventory
-    return _stamp_snapshot(result)
+    return _stamp_snapshot(result), topology_after if after is not None else topology
+
+
+def get_cpu_architecture(*, catalog_store=None):
+    """Public architecture projection, without exposing internal pairing state."""
+    result, _ = _get_cpu_architecture_with_topology(catalog_store=catalog_store)
+    return result

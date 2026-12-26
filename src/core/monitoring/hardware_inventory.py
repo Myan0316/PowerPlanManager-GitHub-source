@@ -10,6 +10,10 @@ import unicodedata
 
 from core.monitoring.hardware_inventory_windows import (InventoryUnavailable, MAX_ROWS, QUERIES,
                                                          query_inventory)
+from core.monitoring.display_inventory import DisplayUnavailable, read_displays
+from core.monitoring.physical_memory import read_memory
+from core.monitoring.cpu_signature import package_cpuid, SCOPE as CPUID_SCOPE
+from core.monitoring.storage_inventory import read_storage_inventory
 from core.platform import system_power
 from core.scheduling.cpu_topology import get_cpu_topology
 
@@ -182,8 +186,87 @@ def _memory_summary(rows, query, clock, at):
     return fields
 
 
+def _display_devices(read_displays, clock):
+    try:
+        rows = read_displays()
+    except DisplayUnavailable as error:
+        reason = str(error)
+        return [], reason if reason in ("permission_denied","unsupported_platform","display_provider_failed",
+            "display_mapping_unconfirmed","display_path_limit") else "display_provider_failed"
+    if type(rows) is not list or any(type(row) is not dict for row in rows) or len(rows) > MAX_ROWS:
+        return [], "invalid_provider_response"
+    at = clock()
+    devices = []
+    for index,row in enumerate(rows,1):
+        fields = {
+            "model": _field(_text(row.get("model")), None, "windows.display_config.target_name.edid", at),
+            "edid_identity": _field(True if row.get("edid_identity") is True else None, None,
+                "windows.display_config.target_name.edid", at, "display_mapping_unconfirmed"),
+            "current_resolution": _field(_text(row.get("current_resolution")), "px",
+                "windows.display_config.source_mode", at),
+            "signal_resolution": _field(_text(row.get("signal_resolution")), "px",
+                "windows.display_config.target_mode.active_size", at),
+            "physical_size": _field(None, None, None, None, "source_not_established"),
+            "primary": _field(row["primary"] if type(row.get("primary")) is bool else None, None,
+                "windows.display_config.source_mode.position", at, "display_mapping_unconfirmed"),
+        }
+        for field,source in (("current_refresh_rate","windows.display_config.path.refresh_rate"),
+                             ("signal_refresh_rate","windows.display_config.target_mode.v_sync")):
+            value = row.get(field)
+            fields[field] = _field(value if type(value) in (float,int) and 0 < value <= 10000 else None,
+                                    "Hz", source, at)
+        devices.append({"key":f"monitors.{index}","identity_scope":"snapshot_only","fields":fields})
+    return devices, None if devices else "no_instances"
+
+
+def _storage_devices(rows, at):
+    source = "windows.storage.MSFT_Disk."
+    volume_source = "windows.storage.MSFT_Partition+MSFT_Volume.DriveLetter"
+    devices = []
+    for index, row in enumerate(rows, 1):
+        entries = row["lettered_volumes"]
+        volume_text = (
+            "；".join(f'{entry["drive_letter"]}: {entry["size_bytes"] / 1024**3:.2f} GiB'
+                      for entry in entries) or "未发现盘符卷（无盘符卷未核对）"
+        ) if entries is not None else None
+        fields = {
+            "model": _field(_text(row["model"]), None, source + "Model", at),
+            "capacity": _field(_value(row["size"], "positive"), "bytes", source + "Size", at),
+            "actual_bus": _field(row["bus"], None, source + "BusType", at, "bus_type_not_reported"),
+            "disk_scope": _field(row["scope"], None, source + "BusType", at),
+            "physical_medium": _field(row["medium"], None, "windows.storage.MSFT_PhysicalDisk.MediaType",
+                                      at, row["medium_reason"]),
+            "associated_volumes": {**_field(volume_text, None, volume_source, at, row["volume_reason"]),
+                                   "scope": "drive_lettered_volumes_only",
+                                   "volume_entries": entries},
+            "associated_volume_count": {**_field(len(entries) if entries is not None else None, "count",
+                                                volume_source, at, row["volume_reason"]),
+                                        "scope": "drive_lettered_volumes_only"},
+            "associated_volume_capacity": {**_field(sum(item["size_bytes"] for item in entries)
+                                                   if entries is not None else None, "bytes",
+                                                   volume_source, at, row["volume_reason"]),
+                                           "scope": "drive_lettered_volumes_only"},
+            "temperature": _field(None, None, None, None, "source_not_established"),
+            "health": _field(None, None, None, None, "source_not_established"),
+        }
+        devices.append({"key": f"disks.{index}", "identity_scope": "snapshot_only", "fields": fields})
+    return devices
+
+
+def _cpuid_summary(observed, at):
+    return {
+        f"cpuid_{name}": {
+            **_field(observed.get(name), None if name == "vendor" else "code",
+                     observed.get("vendor_source" if name == "vendor" else "source"), at, observed.get("reason")),
+            "scope": CPUID_SCOPE,
+        }
+        for name in ("vendor", "family", "model", "stepping")
+    }
+
+
 def scan_category(category, *, query=query_inventory, topology=get_cpu_topology,
-                  power=system_power.read, clock=_now):
+                  power=system_power.read, displays=read_displays, memory=read_memory, clock=_now,
+                  cpuid=package_cpuid, storage=read_storage_inventory):
     """Produce a fresh category result; independent reads may be partial."""
     if category not in CATEGORIES:
         raise ValueError("Hardware category is not supported.")
@@ -192,14 +275,46 @@ def scan_category(category, *, query=query_inventory, topology=get_cpu_topology,
     devices = []
     summary = _unavailable_fields(category)
     summary.update(_native_summary(category, topology, power, clock))
+    if category == "cpu":
+        summary.update(_cpuid_summary({"reason": "processor_signature_not_reported"}, None))
     if category == "memory":
         summary.update({key: _field(None, unit, source, None) for key, unit, source in (
             ("reported_installed_capacity", "bytes", "windows.cim.Win32_PhysicalMemory.Capacity"),
             ("reported_module_count", "count", "windows.cim.Win32_PhysicalMemory"),
             ("reported_slots", "count", "windows.cim.Win32_PhysicalMemoryArray.MemoryDevices"),
         )})
+    if category == "memory":
+        physical = memory()
+        observed = physical.get("observed_at_ms")
+        for key,native,unit in (("os_visible_capacity","total","bytes"),
+                                ("os_available_capacity","available","bytes"),
+                                ("memory_load_at_scan","utilization","%")):
+            val=physical.get(native) if physical.get("status")=="available" else None
+            summary[key]=_field(val,unit,"windows.global_memory_status_ex",observed,physical.get("reason"))
     if category == "monitors":
-        reason = "display_path_identity_not_available"
+        devices, reason = _display_devices(displays, clock)
+        # Native display path values are per-display; generic placeholders
+        # are only used when no paths can be qualified.
+        if devices:
+            summary = {}
+    elif category == "disks":
+        rows, storage_reason = storage(query=query)
+        if rows:
+            devices = _storage_devices(rows, clock())
+            summary = {}
+        else:
+            # Independent legacy read preserves useful basic disk facts but
+            # never transfers old/mismatched Storage details to Win32 rows.
+            reason = storage_reason
+            try:
+                rows = _read_rows(query, category)
+                devices = _devices(category, rows, clock())
+                if not rows:
+                    reason = "no_instances"
+            except InventoryUnavailable as error:
+                reason = str(error) if str(error) in _REASONS else "provider_failed"
+            except (OSError, ValueError, RuntimeError, TypeError):
+                reason = "provider_failed"
     else:
         try:
             rows = _read_rows(query, category)
@@ -207,6 +322,9 @@ def scan_category(category, *, query=query_inventory, topology=get_cpu_topology,
             devices = _devices(category, rows, at)
             if not rows:
                 reason = "no_instances"
+            if category == "cpu":
+                signature = cpuid(rows, query=query)
+                summary.update(_cpuid_summary(signature, clock()))
             if category == "memory":
                 summary.update(_memory_summary(rows, query, clock, at))
         except InventoryUnavailable as error:
@@ -277,7 +395,7 @@ class HardwareInventory:
                 row = deepcopy(self._latest[name])
                 row["devices"] = [
                     {key: value for key, value in device["fields"].items()
-                     if key not in ("slot_label", "part_number")}
+                     if key not in ("slot_label", "part_number", "associated_volumes") and not (name=="monitors" and key=="model")}
                     for device in row["devices"]
                 ]
                 categories.append(row)

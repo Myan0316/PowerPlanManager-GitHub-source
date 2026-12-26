@@ -1,0 +1,105 @@
+/* Hardware information is an independent professional workspace. */
+#pro-hardware {
+  display:flex;
+  flex-direction:column;
+  gap:9px;
+  min-width:0;
+  min-height:0;
+  overflow:hidden;
+}
+#pro-hardware[hidden] { display:none; }
+.hi-head { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px 12px; flex:none; }
+.hi-head h1,.hi-head p { margin:0; }
+.hi-head p { font-size:.84rem; }
+.hi-actions { display:flex; align-items:center; flex-wrap:wrap; gap:5px 8px; }
+.hi-actions button { white-space:nowrap; }
+#hi-progress { margin:0; color:var(--muted); font-size:.9rem; flex:none; }
+#pro-hardware [aria-disabled="true"] { opacity:.55; cursor:default; }
+.hi-columns { display:grid; grid-template-columns:minmax(0,2fr) minmax(0,1fr); gap:10px; flex:1; min-height:0; }
+.hi-pane {
+  min-width:0; min-height:0; overflow:auto; scrollbar-width:thin;
+  padding:10px; border:1px solid var(--line); border-radius:var(--radius-m);
+  background:var(--surface);
+}
+.hi-pane-head { display:flex; justify-content:space-between; align-items:center; gap:6px; margin:0 0 8px; flex-wrap:wrap; }
+.hi-pane-head h2 { font-size:1rem; margin:0; }
+.hi-pane-head span { font-size:.8rem; }
+.hi-row { margin:0; border-block-end:1px solid var(--line); }
+.hi-row:last-child { border-block-end:0; }
+.hi-row > summary {
+  display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center;
+  gap:8px; padding:9px 0; cursor:pointer; list-style:none; min-height:38px;
+}
+.hi-row > summary::-webkit-details-marker { display:none; }
+.hi-row > summary > b::before { content:"›"; display:inline-block; margin-inline-end:6px; color:var(--muted); }
+.hi-row[open] > summary > b::before { content:"⌄"; }
+.hi-row > summary > b { color:var(--text); white-space:nowrap; }
+.hi-brief { color:var(--muted); font-size:.85rem; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.hi-state { font-size:.75rem; border:1px solid var(--line); border-radius:999px; padding:2px 6px; color:var(--text); white-space:nowrap; }
+.hi-row[data-state="available"] .hi-state { color:var(--ink); border-color:var(--accent); }
+.hi-row[data-state="loading"] .hi-state { color:var(--ink); }
+.hi-row-toolbar { display:flex; gap:8px; flex-wrap:wrap; justify-content:space-between; align-items:center; font-size:.82rem; }
+.hi-row-toolbar button { font-size:.82rem; }
+.hi-fields { padding:5px 0 11px; }
+.hi-device { margin:4px 0 0; }
+.hi-device h3 { margin:5px 0; font-size:.85rem; color:var(--muted); }
+.hi-field-list { display:grid; grid-template-columns:minmax(78px,1fr) minmax(0,2fr); margin:3px 0 7px;
+  font-size:.88rem; border-top:1px solid var(--line); }
+.hi-field-list dt,.hi-field-list dd { border-block-end:1px solid var(--line); margin:0; padding:6px 4px; }
+.hi-field-list dt { color:var(--muted); overflow-wrap:anywhere; }
+.hi-field-list dd b,.hi-field-list dd small { display:block; overflow-wrap:anywhere; }
+.hi-field-list dd small { color:var(--muted); font-size:.75rem; }
+.hi-fields p,.hi-library p { font-size:.82rem; margin:5px 0; }
+.hi-previous { padding:7px; margin-top:8px; border:1px dashed var(--line); border-radius:var(--radius-s); }
+ .hi-previous summary { color:var(--muted); font-size:.82rem; cursor:pointer; }
+.hi-partitions { margin:6px 0; padding-left:1.3rem; }
+.hi-partitions small { display:block; color:var(--muted); overflow-wrap:anywhere; }
+.hi-library > summary { grid-template-columns:auto minmax(0,1fr); }
+.hi-library > summary span { color:var(--muted); font-size:.79rem; overflow-wrap:anywhere; }
+.hi-library .hi-actions { padding-bottom:8px; }
+.hi-library button { font-size:.8rem; }
+.hi-reading-switch,.hi-tabs { display:flex; gap:4px; margin-bottom:7px; }
+.hi-reading-switch button { flex:1; font-size:.83rem; }
+.hi-reading-switch [aria-pressed="true"],.hi-tabs [aria-selected="true"] { color:var(--ink); border-color:var(--accent); background:var(--tint); }
+.hi-tabs { display:none; flex:none; margin:0; }
+.hi-tabs button { flex:1; }
+#hi-reading-filter-label { display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; font-size:.82rem; color:var(--muted); }
+#hi-reading-filter-label[hidden] { display:none; }
+#hi-reading-filter { flex:1; min-width:0; max-width:100%; }
+.hi-metric[hidden] { display:none; }
+.hi-metric { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:3px 6px; align-items:baseline; padding:7px 0; border-block-end:1px solid var(--line); }
+.hi-metric>b { font-size:.85rem; overflow-wrap:anywhere; }
+.hi-metric>strong { color:var(--text); font-size:1rem; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.hi-metric>small { grid-column:1/-1; font-size:.73rem; overflow-wrap:anywhere; }
+#hi-history p { font-size:.83rem; }
+#hi-history-figure { margin:5px 0; }
+#hi-history-figure svg { display:block; width:100%; height:100px; overflow:visible; }
+.hi-chart-grid { stroke:var(--line); fill:none; stroke-width:1; }
+.hi-chart-line { stroke:var(--accent); fill:none; stroke-width:2; vector-effect:non-scaling-stroke; }
+#hi-history-range { color:var(--muted); font-size:.75rem; }
+#hi-readings>[data-workspace="monitor"] { margin-top:10px; width:100%; }
+#hi-copy-dialog { max-width:min(560px,92vw); }
+#hi-copy-dialog p { font-size:.9rem; }
+#hi-copy-text { width:100%; min-height:80px; max-height:45vh; resize:vertical; box-sizing:border-box;
+  padding:8px; color:var(--text); background:var(--surface-2); border:1px solid var(--line); border-radius:var(--radius-s); }
+@media (max-width:900px) {
+  .hi-tabs { display:flex; }
+  .hi-columns { grid-template-columns:minmax(0,1fr); }
+  #pro-hardware[data-tab="devices"] #hi-readings,
+  #pro-hardware[data-tab="readings"] #hi-devices { display:none; }
+}
+@media(max-width:480px) {
+  #pro-hardware { gap:5px; padding:1px 0; }
+  .hi-head h1 { font-size:1rem; }
+  .hi-head .hi-actions button { font-size:.79rem; min-height:26px; padding:3px 6px; }
+  .hi-pane { padding:7px; }
+  .hi-row>summary { gap:5px; }
+}
+@media(max-width:600px),(max-height:440px) {
+  /* The same route remains in the professional navigation at tight sizes. */
+  #monitor-view .section button[data-workspace="hardware"] { display:none; }
+}
+@media(forced-colors:active) {
+  .hi-chart-line { stroke:Highlight; }
+  .hi-row:focus-within { outline:1px solid Highlight; }
+}

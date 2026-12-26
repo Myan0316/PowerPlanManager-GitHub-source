@@ -27,7 +27,8 @@ class InventoryFacts(unittest.TestCase):
                 ],
                 "memory_arrays": [{"Use": 3, "MemoryDevices": 4}, {"Use": 4, "MemoryDevices": 2}],
             }[kind]
-        record = inventory.scan_category("memory", query=query, clock=lambda: 100)
+        record = inventory.scan_category("memory", query=query, clock=lambda: 100,
+                                         memory=lambda:{"status":"unavailable","reason":"memory_provider_failed"})
         self.assertEqual(record["status"], "partial")
         first, second = [device["fields"] for device in record["devices"]]
         self.assertEqual(first["configured_clock_reported"]["value"], 5600)
@@ -92,9 +93,9 @@ class InventoryFacts(unittest.TestCase):
         self.assertEqual([device["identity_scope"] for device in value["devices"]], ["snapshot_only"]*2)
         self.assertNotIn("forbidden", json.dumps(value))
         self.assertNotIn("AdapterRAM", json.dumps(value))
-        monitor = inventory.scan_category("monitors")
+        monitor = inventory.scan_category("monitors", displays=lambda:[])
         self.assertEqual(monitor["status"], "unavailable")
-        self.assertEqual(monitor["reason"], "display_path_identity_not_available")
+        self.assertEqual(monitor["reason"], "no_instances")
 
     def test_failed_category_has_no_current_old_values_and_copy_drops_slot_part(self):
         calls = []
@@ -102,7 +103,8 @@ class InventoryFacts(unittest.TestCase):
             calls.append(category)
             if len(calls) == 1:
                 return inventory.scan_category(category, query=lambda _: [
-                    {"DeviceLocator":"A", "PartNumber":"P1", "Capacity":1024, "Manufacturer":"M"}])
+                    {"DeviceLocator":"A", "PartNumber":"P1", "Capacity":1024, "Manufacturer":"M"}],
+                    memory=lambda:{"status":"unavailable","reason":"memory_provider_failed"})
             raise InventoryUnavailable("timed_out")
 
         service = inventory.HardwareInventory(reader=reader)

@@ -20,10 +20,16 @@ MAX_OUTPUT = 256 * 1024
 TIMEOUT_SECONDS = 6
 
 # Deliberately omit serial numbers, UUIDs, device IDs, computer/user names,
-# file paths and free-form raw diagnostics.
+# file paths and free-form raw diagnostics. ProcessorId is the x86 CPUID
+# evidence field documented by Microsoft, and is confined to the local
+# signature verifier; it is not displayed, exported, or treated as a device ID.
+# Storage UniqueId is transient comparison evidence only, never displayed,
+# persisted in a scan result, copied, or exported; no serials or paths are read.
 QUERIES = {
     "system": ("Win32_OperatingSystem", ("Caption", "Version", "BuildNumber", "OSArchitecture")),
-    "cpu": ("Win32_Processor", ("Name", "Manufacturer")),
+    "cpu": ("Win32_Processor", ("Name", "Manufacturer", "Architecture", "ProcessorId")),
+    # Internal evidence only, not an independent user-facing inventory category.
+    "cpu_environment": ("Win32_ComputerSystem", ("HypervisorPresent", "NumberOfProcessors")),
     "board": ("Win32_BaseBoard", ("Manufacturer", "Product", "Version")),
     "bios": ("Win32_BIOS", ("Manufacturer", "SMBIOSBIOSVersion", "ReleaseDate")),
     "memory": ("Win32_PhysicalMemory", (
@@ -31,8 +37,18 @@ QUERIES = {
         "SMBIOSMemoryType", "ConfiguredClockSpeed", "Speed")),
     "memory_arrays": ("Win32_PhysicalMemoryArray", ("MemoryDevices", "Use")),
     "disks": ("Win32_DiskDrive", ("Model", "Size", "InterfaceType")),
+    "storage_disks": ("MSFT_Disk", ("Number", "Model", "Size", "BusType", "NumberOfPartitions",
+                                     "IsOffline", "IsClustered", "UniqueId", "UniqueIdFormat")),
+    "storage_partitions": ("MSFT_Partition", ("DiskNumber", "PartitionNumber", "DriveLetter", "Size")),
+    "storage_volumes": ("MSFT_Volume", ("DriveLetter", "Size", "DriveType")),
+    "storage_physical": ("MSFT_PhysicalDisk", ("Model", "Size", "BusType", "UniqueId", "UniqueIdFormat",
+                                              "MediaType", "IsPartial")),
     "adapters": ("Win32_VideoController", ("Name", "DriverVersion")),
 }
+
+
+_STORAGE_KINDS = frozenset(("storage_disks", "storage_partitions", "storage_volumes", "storage_physical"))
+_STORAGE_NAMESPACE = r"root\Microsoft\Windows\Storage"
 
 
 class InventoryUnavailable(RuntimeError):
@@ -81,11 +97,15 @@ def _system_powershell():
 
 def _script(kind):
     klass, fields = QUERIES[kind]
+    namespace = _STORAGE_NAMESPACE if kind in _STORAGE_KINDS else "root/cimv2"
     selectors = []
     for field in fields:
         if kind == "bios" and field == "ReleaseDate":
             selectors.append("@{Name='ReleaseDate';Expression={if ($_.ReleaseDate -is [datetime]) "
                              "{$_.ReleaseDate.ToString('yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture)}}}")
+        elif kind in _STORAGE_KINDS and field == "DriveLetter":
+            # CIM Char16 must be a scalar string in the bounded JSON result.
+            selectors.append("@{Name='DriveLetter';Expression={if ($null -ne $_.DriveLetter) {[string]$_.DriveLetter}}}")
         else:
             selectors.append(field)
     return ("$ErrorActionPreference='Stop';$WarningPreference='Stop';"
@@ -94,7 +114,7 @@ def _script(kind):
             "$env:PSModulePath=$PSHOME+'\\Modules';"
             "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);"
             "try {"
-            f"$rows=@(CimCmdlets\\Get-CimInstance -Namespace root/cimv2 -ClassName {klass} "
+            f"$rows=@(CimCmdlets\\Get-CimInstance -Namespace {namespace} -ClassName {klass} "
             f"-Property {','.join(fields)} -OperationTimeoutSec 4 | "
             f"Microsoft.PowerShell.Utility\\Select-Object -First {MAX_ROWS + 1} -Property {','.join(selectors)});"
             f"if ($rows.Count -gt {MAX_ROWS}) {{exit 7}};"
