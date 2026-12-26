@@ -119,6 +119,30 @@ function duration(seconds) {
   return parts.join(" ");
 }
 
+let planIndicator = null;
+function syncPlansIndicator() {
+  const list = el("plans");
+  if (!list || typeof list.prepend !== "function" || typeof list.querySelector !== "function") return;
+  if (!planIndicator) {
+    planIndicator = document.createElement("span");
+    planIndicator.className = "plan-list-indicator";
+    planIndicator.setAttribute("aria-hidden", "true");
+  }
+  if (planIndicator.parentElement !== list) {
+    list.prepend(planIndicator);
+    list.classList.add("has-indicator");
+  }
+  const activeBtn = list.querySelector('button[aria-pressed="true"]');
+  if (!activeBtn || activeBtn.hidden || !activeBtn.offsetHeight) {
+    planIndicator.classList.remove("ready");
+    return;
+  }
+  planIndicator.style.height = activeBtn.offsetHeight + "px";
+  planIndicator.style.transform = `translateY(${activeBtn.offsetTop}px)`;
+  planIndicator.classList.add("ready");
+}
+window.syncPlansIndicator = syncPlansIndicator;
+
 function render(createdPlanId) {
   const plan = plans.find(item => item.id === selected);
   const active = planStatus === "ready" ? plans.find(item => item.active) : undefined;
@@ -129,7 +153,7 @@ function render(createdPlanId) {
   list.dataset.status = planStatus;
   list.dataset.reading = String(busy && planStatus === "loading");
   const previousScroll = list.scrollTop;
-  list.replaceChildren(...plans.map(item => {
+  const newButtons = plans.map(item => {
     const button = document.createElement("button");
     button.append(element("span", item.name, "plan-label"));
     button.dataset.art = standardPlans[item.id]?.art ?? "custom";
@@ -153,13 +177,20 @@ function render(createdPlanId) {
       selected = item.id;
       if (planStatus === "ready") el("message").textContent = "";
       render();
-      el("plans").querySelector('[aria-pressed=true]').focus();
+      el("plans").querySelector('[aria-pressed=true]')?.focus();
       window.workspace?.showDetail();
     };
     return button;
-  }));
+  });
+  if (typeof list.querySelectorAll === "function" && typeof list.append === "function") {
+    for (const old of [...list.querySelectorAll("button")]) old.remove();
+    list.append(...newButtons);
+  } else {
+    list.replaceChildren(...newButtons);
+  }
   filterPlans();
   list.scrollTop = previousScroll;
+  requestAnimationFrame?.(syncPlansIndicator);
   if (createdPlanId && matchMedia("(prefers-reduced-motion: no-preference) and (forced-colors: none)").matches) {
     const row = [...list.children].find(button => button.dataset.id === createdPlanId);
     if (row?.checkVisibility?.()) {
@@ -182,6 +213,8 @@ function render(createdPlanId) {
       const seconds = values?.[source];
       const label = values ? duration(seconds) : "—";
       cell.textContent = label;
+      const mirror = el(setting + "-" + source + "-mirror");
+      if (mirror) mirror.textContent = label;
       if (seconds > 0 && label.length > 8 && window.workspace) {
         const two = n => String(n).padStart(2, "0");
         const short = element("span", [Math.floor(seconds / 3600), two(Math.floor(seconds / 60) % 60),
@@ -213,6 +246,7 @@ function filterPlans() {
     if (!button.hidden) count++;
   }
   list.dataset.empty = String(!count && !!term);
+  requestAnimationFrame?.(syncPlansIndicator);
 }
 
 async function refreshPlans() {

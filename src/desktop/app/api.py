@@ -410,6 +410,16 @@ class PlanApi:
             self._process_metrics_sampler = sampler
         return sampler.sample()
 
+    def get_per_core_utilization(self):
+        """Sample per-logical-processor CPU utilization percentages."""
+        from core.scheduling.process_metrics import ProcessMetricsSampler
+
+        sampler = getattr(self, "_per_core_sampler", None)
+        if sampler is None:
+            sampler = ProcessMetricsSampler()
+            self._per_core_sampler = sampler
+        return {"per_core": sampler._sample_per_core()}
+
     def load_process_groups(self):
         from core.scheduling.process_metrics import load_process_groups
 

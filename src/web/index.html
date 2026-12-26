@@ -44,48 +44,60 @@
     <div class="workspace-nav-note"><b>进程核心分配</b><span>支持分组管理、软偏好与硬绑定</span></div>
   </nav>
   <section id="normal-view" aria-labelledby="scenario-title">
+    <div id="normal-top-status" class="normal-status-strip" aria-live="polite">
+      <span class="normal-status-pill" id="normal-live-pill"><i aria-hidden="true"></i><b id="normal-live-plan">正在核对…</b></span>
+      <span id="normal-live-meta" class="muted">供电与空闲策略读取中</span>
+      <span id="normal-live-rule" class="normal-status-rule muted"></span>
+    </div>
     <div class="scenario-heading">
       <span class="scenario-eyebrow">常用场景</span>
       <h1 id="scenario-title">选择一个使用场景</h1>
-      <p>切换前可以先看改动，原计划不会在预览时改变。</p>
+      <p>点击任意场景先核对改动明细，确认后才会切换本机电源计划。</p>
     </div>
     <div id="scenarios">
       <button data-preset="quiet" aria-pressed="false">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 18c-4-8 2-13 12-14 0 10-4 16-11 14m-2 2 8-8"/></svg>
-        <span><strong>清凉静音</strong><span>轻办公，优先降低风扇噪声</span></span>
-        <small></small>
+        <span class="sc-head"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 18c-4-8 2-13 12-14 0 10-4 16-11 14m-2 2 8-8"/></svg><strong>清凉静音</strong><small></small></span>
+        <span class="sc-desc">日常网页、文档轻办公，优先压低风扇噪声</span>
+        <em class="sc-tags"><i>关闭激进睿频</i><i>低噪优先</i></em>
       </button>
       <button data-preset="performance" aria-pressed="false">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m13 2-9 12h7l-1 8 10-12h-7z"/></svg>
-        <span><strong>高性能</strong><span>插电游戏、编译或渲染</span></span>
-        <small></small>
+        <span class="sc-head"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m13 2-9 12h7l-1 8 10-12h-7z"/></svg><strong>高性能</strong><small></small></span>
+        <span class="sc-desc">插电游戏、编译或渲染，保持低延迟高主频</span>
+        <em class="sc-tags"><i>满血主频</i><i>插电不睡眠</i></em>
       </button>
       <button data-preset="overnight" aria-pressed="false">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 15A8.5 8.5 0 0 1 10 4a8.7 8.7 0 1 0 10 11Z"/></svg>
-        <span><strong>夜间挂机</strong><span>插电熄屏后保持任务运行</span></span>
-        <small></small>
+        <span class="sc-head"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 15A8.5 8.5 0 0 1 10 4a8.7 8.7 0 1 0 10 11Z"/></svg><strong>夜间挂机</strong><small></small></span>
+        <span class="sc-desc">下载或挂机任务时熄屏省电但不中断运行</span>
+        <em class="sc-tags"><i>快速熄屏</i><i>禁止休眠</i></em>
       </button>
       <button data-preset="battery" aria-pressed="false">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="17" height="10" rx="1"/><path d="M22 10v4M6 10v4m4-4v4m4-4v4"/></svg>
-        <span><strong>离电长续航</strong><span>移动办公，优先续航</span></span>
-        <small></small>
+        <span class="sc-head"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="17" height="10" rx="1"/><path d="M22 10v4M6 10v4m4-4v4m4-4v4"/></svg><strong>离电长续航</strong><small></small></span>
+        <span class="sc-desc">外出不插电时优先拉长电池可用时间</span>
+        <em class="sc-tags"><i>节能优先</i><i>延长续航</i></em>
       </button>
     </div>
     <div id="scenario-selection">
       <div id="scenario-selection-status" role="status">
         <b id="scenario-selected-name">尚未选择</b>
-        <span id="scenario-selected-note">选好场景后再预览。</span>
+        <span id="scenario-selected-note">点击上方任意场景预览改动。</span>
       </div>
       <button id="preview-selected" type="button" class="primary" disabled>预览所选方案</button>
       <div id="normal-assistant-slot"></div>
     </div>
     <section id="scenario-preview" aria-labelledby="preview-title" hidden>
+      <div class="diff-drawer-head">
+        <div class="diff-drawer-title-group">
+          <h2 id="preview-title"></h2>
+          <span id="tradeoff" class="diff-pill"></span>
+        </div>
+        <div class="actions">
+          <button id="cancel-preview" type="button">收起</button>
+          <button id="apply-preview" type="button" class="primary" disabled>确认应用此场景</button>
+        </div>
+      </div>
       <div id="preview-copy" tabindex="0">
-        <h2 id="preview-title"></h2><p id="tradeoff"></p>
         <div id="preview-impact" aria-live="polite"></div>
       </div>
-      <div class="actions"><button id="cancel-preview">取消</button>
-        <button id="apply-preview" class="primary" disabled>确认应用</button></div>
     </section>
   </section>
   <section id="pro-view" aria-label="计划和工具" data-pane="detail">
@@ -105,17 +117,35 @@
       <canvas id="wave" width="1000" height="300" aria-hidden="true"></canvas>
       <h1 id="name">正在读取…</h1>
       <p id="state">—</p>
-      <button id="activate" class="primary" disabled>启用此计划</button>
     </div>
-    <div class="plan-body"><table><caption>空闲时的电源设置</caption>
-      <thead><tr><th scope="col">操作</th><th scope="col" class="plug">接通电源</th><th scope="col" class="battery">使用电池</th></tr></thead>
-      <tbody>
-        <tr id="display-row"><th scope="row"><button data-tool="display" title="调整关闭屏幕时间">关闭屏幕</button></th><td id="display-ac">—</td><td id="display-dc">—</td></tr>
-        <tr id="sleep-row"><th scope="row"><button data-tool="sleep" title="调整进入睡眠时间">进入睡眠</button></th><td id="sleep-ac">—</td><td id="sleep-dc">—</td></tr>
-      </tbody>
-    </table>
-    <div class="actions plan-actions"><button data-tool="advanced">高级设置</button>
-      <button id="manage-plan" aria-haspopup="dialog">管理</button></div>
+    <div class="plan-body">
+      <div class="actions plan-actions">
+        <button id="activate" class="primary" disabled>启用此计划</button>
+        <button data-tool="advanced" class="primary">打开高级参数编辑器</button>
+        <button data-tool="copy">复制</button>
+        <button data-tool="rename">重命名</button>
+        <button data-tool="visibility">隐藏项</button>
+        <button id="manage-plan" aria-haspopup="dialog">更多管理</button>
+      </div>
+      <div class="acdc-strategy-grid">
+        <div class="acdc-strategy-card">
+          <div class="acdc-strategy-head"><b>⚡ 接通电源 (AC)</b></div>
+          <div class="acdc-strategy-row"><button type="button" data-tool="display" title="调整关闭屏幕时间">关闭屏幕</button><b id="display-ac-mirror">—</b></div>
+          <div class="acdc-strategy-row"><button type="button" data-tool="sleep" title="调整进入睡眠时间">进入睡眠</button><b id="sleep-ac-mirror">—</b></div>
+        </div>
+        <div class="acdc-strategy-card">
+          <div class="acdc-strategy-head"><b>🔋 使用电池 (DC)</b></div>
+          <div class="acdc-strategy-row"><button type="button" data-tool="display" title="调整关闭屏幕时间">关闭屏幕</button><b id="display-dc-mirror">—</b></div>
+          <div class="acdc-strategy-row"><button type="button" data-tool="sleep" title="调整进入睡眠时间">进入睡眠</button><b id="sleep-dc-mirror">—</b></div>
+        </div>
+      </div>
+      <table class="sr-legacy-table"><caption>空闲时的电源设置</caption>
+        <thead><tr><th scope="col">操作</th><th scope="col" class="plug">接通电源</th><th scope="col" class="battery">使用电池</th></tr></thead>
+        <tbody>
+          <tr id="display-row"><th scope="row"><button data-tool="display" title="调整关闭屏幕时间">关闭屏幕</button></th><td id="display-ac">—</td><td id="display-dc">—</td></tr>
+          <tr id="sleep-row"><th scope="row"><button data-tool="sleep" title="调整进入睡眠时间">进入睡眠</button></th><td id="sleep-ac">—</td><td id="sleep-dc">—</td></tr>
+        </tbody>
+      </table>
     </div>
     <dialog id="management" aria-labelledby="management-title"><h2 id="management-title">计划管理与技术详情</h2><code id="guid">—</code>
       <div class="actions"><button data-tool="copy">复制为新计划</button><button data-tool="rename">重命名</button>
@@ -136,31 +166,51 @@
   </section>
   <section id="pro-overview" class="workspace-page" aria-labelledby="pro-overview-title" hidden>
     <div class="professional-overview-intro">
-      <div><h1 id="pro-overview-title" tabindex="-1">按工作区查找功能</h1>
-      <p>在对应页面查看详情；常用系统状态在概览中即可核对。</p></div>
-      <button type="button" data-workspace="tasks">按任务操作 <span aria-hidden="true">›</span></button>
+      <div><h1 id="pro-overview-title" tabindex="-1">系统控制中心</h1>
+      <p>实时掌握当前电源策略、自动切换与核心调度状态，常用诊断一键直达。</p></div>
+      <div class="overview-intro-actions">
+        <input id="workspace-search" type="search" aria-label="搜索功能" placeholder="搜索功能，如「熄屏」「规则」" autocomplete="off">
+        <button type="button" data-workspace="tasks">按任务操作 <span aria-hidden="true">›</span></button>
+      </div>
     </div>
-    <input id="workspace-search" type="search" aria-label="搜索功能" placeholder="搜索功能，例如「熄屏」「应用规则」" autocomplete="off">
     <p id="workspace-search-result" role="status"></p>
-    <div class="professional-overview-layout">
-      <div class="professional-function-groups">
-        <div class="professional-section-heading"><h2>功能分组</h2><span>按类别查找</span></div>
-        <div id="workspace-overview-tasks" class="professional-feature-grid">
-          <button type="button" class="professional-feature" data-mark="blue" data-workspace="plans"
-                  data-keywords="计划对比 比较计划 熄屏 关闭屏幕 睡眠 高级设置 EPP 参数 解释参数">
-            <svg aria-hidden="true"><use href="#icon-plans"/></svg><span><b>电源计划</b><small>对比参数和插电／电池策略</small></span><i aria-hidden="true">›</i>
+    <div class="ov-bento-strip" aria-label="系统状态总览">
+      <button type="button" class="ov-kpi-card" data-workspace="plans">
+        <span class="ov-kpi-top"><span>当前电源计划</span><span class="ov-kpi-tag">Windows</span></span>
+        <b id="ov-kpi-plan">正在核对…</b>
+        <small id="ov-kpi-plan-sub">供电与空闲策略待读取</small>
+      </button>
+      <button type="button" class="ov-kpi-card" data-workspace="rules">
+        <span class="ov-kpi-top"><span>按应用自动切换</span><span class="ov-kpi-tag" id="ov-kpi-rule-tag">待核对</span></span>
+        <b id="ov-kpi-rule">检查中…</b>
+        <small id="ov-kpi-rule-sub">点击查看规则与记录</small>
+      </button>
+      <button type="button" class="ov-kpi-card" data-workspace="monitor">
+        <span class="ov-kpi-top"><span>硬件实时监控</span><span class="ov-kpi-tag">按需采样</span></span>
+        <b id="ov-kpi-hw">CPU / GPU / 热区</b>
+        <small>点击进入实时折线与仪表盘 ›</small>
+      </button>
+      <button type="button" class="ov-kpi-card" data-workspace="processes">
+        <span class="ov-kpi-top"><span>进程核心分配</span><span class="ov-kpi-tag">Intel / AMD</span></span>
+        <b id="ov-kpi-proc">分组与核心调度</b>
+        <small>支持软偏好、硬绑定与 CCD/P+E 区分 ›</small>
+      </button>
+    </div>
+    <div class="ov-split-layout">
+      <div class="ov-panel-card">
+        <div class="professional-section-heading"><h2>快捷场景切换</h2><span>先预览改动，确认后再应用</span></div>
+        <div class="ov-quick-scenes" id="ov-quick-scenes">
+          <button type="button" class="ov-qs-btn" data-quick-preset="quiet">
+            <span><b>清凉静音</b><small>轻办公降噪，关闭激进睿频</small></span><i aria-hidden="true">›</i>
           </button>
-          <button type="button" class="professional-feature" data-mark="green" data-workspace="rules"
-                  aria-label="查看应用规则" data-keywords="按应用切换 自动化 规则 规则优先级草稿">
-            <svg aria-hidden="true"><use href="#icon-rules"/></svg><span><b>应用规则</b><small>配置应用触发并先试匹配</small></span><i aria-hidden="true">›</i>
+          <button type="button" class="ov-qs-btn" data-quick-preset="performance">
+            <span><b>高性能</b><small>游戏与编译，满血主频不睡眠</small></span><i aria-hidden="true">›</i>
           </button>
-          <button type="button" class="professional-feature" data-mark="amber" data-workspace="monitor"
-                  data-keywords="硬件监控 热区 使用率">
-            <svg aria-hidden="true"><use href="#icon-monitor"/></svg><span><b>硬件监控</b><small>查看可用读数与来源</small></span><i aria-hidden="true">›</i>
+          <button type="button" class="ov-qs-btn" data-quick-preset="overnight">
+            <span><b>夜间挂机</b><small>快速熄屏省电但保持运行</small></span><i aria-hidden="true">›</i>
           </button>
-          <button type="button" class="professional-feature" data-mark="violet" data-workspace="processes"
-                  data-keywords="CPU 拓扑 逻辑处理器 应用优先级 默认 CPU Set 硬亲和性 睡眠诊断 睡眠记录 唤醒 定时器">
-            <svg aria-hidden="true"><use href="#icon-chip"/></svg><span><b>诊断与进程工具</b><small>查看拓扑、优先级与默认 CPU Set</small></span><i aria-hidden="true">›</i>
+          <button type="button" class="ov-qs-btn" data-quick-preset="battery">
+            <span><b>离电长续航</b><small>移动办公节能，延长续航</small></span><i aria-hidden="true">›</i>
           </button>
         </div>
         <div id="overview-assistant-area" class="professional-assistant">
@@ -168,9 +218,39 @@
           <span><b>辅助定制</b><small>调整前核对差异和供电侧，确认后才保存。</small></span>
           <div id="overview-assistant-slot"></div>
         </div>
+        <div class="overview-search-directory" id="overview-search-directory" hidden>
+          <div class="professional-section-heading"><h2>搜索结果</h2><span>功能直达</span></div>
+          <div id="workspace-overview-tasks" class="professional-feature-grid">
+            <button type="button" class="professional-feature" data-mark="blue" data-workspace="plans"
+                    data-keywords="计划对比 比较计划 熄屏 关闭屏幕 睡眠 高级设置 EPP 参数 解释参数">
+              <svg aria-hidden="true"><use href="#icon-plans"/></svg><span><b>电源计划</b><small>对比参数和插电／电池策略</small></span><i aria-hidden="true">›</i>
+            </button>
+            <button type="button" class="professional-feature" data-mark="green" data-workspace="rules"
+                    aria-label="查看应用规则" data-keywords="按应用切换 自动化 规则 规则优先级草稿">
+              <svg aria-hidden="true"><use href="#icon-rules"/></svg><span><b>应用规则</b><small>配置应用触发并先试匹配</small></span><i aria-hidden="true">›</i>
+            </button>
+            <button type="button" class="professional-feature" data-mark="amber" data-workspace="monitor"
+                    data-keywords="硬件监控 热区 使用率">
+              <svg aria-hidden="true"><use href="#icon-monitor"/></svg><span><b>硬件监控</b><small>查看可用读数与来源</small></span><i aria-hidden="true">›</i>
+            </button>
+            <button type="button" class="professional-feature" data-mark="violet" data-workspace="processes"
+                    data-keywords="CPU 拓扑 逻辑处理器 应用优先级 默认 CPU Set 硬亲和性 睡眠诊断 睡眠记录 唤醒 定时器">
+              <svg aria-hidden="true"><use href="#icon-chip"/></svg><span><b>诊断与进程工具</b><small>进程分组、核心分配与拓扑</small></span><i aria-hidden="true">›</i>
+            </button>
+          </div>
+        </div>
       </div>
-      <div id="overview-status-cards"></div>
+      <div class="ov-panel-card">
+        <div class="professional-section-heading"><h2>常用诊断与工具</h2><span>直达操作</span></div>
+        <div class="ov-tool-links">
+          <button type="button" data-task-tool="compare" aria-haspopup="dialog"><span>对比两个电源计划的 AC/DC 差异</span><i aria-hidden="true">›</i></button>
+          <button type="button" id="overview-sleep-wake" aria-haspopup="dialog"><span>查看睡眠与唤醒记录（近 7 天）</span><i aria-hidden="true">›</i></button>
+          <button type="button" data-tool="visibility" aria-haspopup="dialog"><span>管理 Windows 隐藏电源参数</span><i aria-hidden="true">›</i></button>
+          <button type="button" data-tool="files" aria-haspopup="dialog"><span>导出 / 导入 .pow 备份恢复</span><i aria-hidden="true">›</i></button>
+        </div>
+      </div>
     </div>
+    <div id="overview-status-cards" hidden></div>
   </section>
   <section id="pro-tasks" class="workspace-page" aria-labelledby="pro-tasks-title" hidden>
     <div class="professional-task-hero">
@@ -215,13 +295,34 @@
     </div>
   </section>
   <section id="pro-rules" class="workspace-page" aria-labelledby="pro-rules-title" hidden>
-    <h1 id="pro-rules-title" tabindex="-1">应用规则</h1>
-    <p id="workspace-rule-state"></p>
-    <div class="workspace-tasks">
-      <div class="workspace-task"><h2>设置自动切换</h2><p>为应用指定目标电源计划；先核对匹配，再决定是否保存。</p>
-        <button type="button" data-task-tool="behavior" aria-haspopup="dialog">打开规则设置</button></div>
-      <div class="workspace-task"><h2>核对最近切换</h2><p>查看当前计划的生效原因和本次运行内已有的记录。</p>
-        <button type="button" id="open-rule-history" aria-haspopup="dialog">查看生效原因</button></div>
+    <div class="rules-banner-card">
+      <div class="rules-banner-info">
+        <div class="rules-banner-head">
+          <h1 id="pro-rules-title" tabindex="-1">应用规则</h1>
+          <span id="rules-status-pill" class="rules-pill">待核对</span>
+        </div>
+        <p id="workspace-rule-state"></p>
+      </div>
+      <div class="rules-banner-actions">
+        <button type="button" id="rules-inline-toggle" hidden>暂停监测</button>
+        <button type="button" class="primary" data-task-tool="behavior" aria-haspopup="dialog">编辑自动切换规则</button>
+      </div>
+    </div>
+    <div class="rules-workbench-grid">
+      <section class="rules-panel-card" aria-label="已配置的触发应用">
+        <div class="rules-panel-head">
+          <h2>触发进程列表</h2>
+          <span id="rules-app-count" class="muted"></span>
+        </div>
+        <div id="rules-inline-list" class="rules-inline-list"></div>
+      </section>
+      <section class="rules-panel-card" aria-label="最近切换记录">
+        <div class="rules-panel-head">
+          <h2>本次运行记录</h2>
+          <button type="button" id="open-rule-history" aria-haspopup="dialog">完整生效原因</button>
+        </div>
+        <div id="rules-inline-history" class="rules-inline-history"></div>
+      </section>
     </div>
   </section>
   <section id="pro-processes" class="workspace-page" aria-labelledby="pro-processes-title" hidden>
@@ -274,33 +375,39 @@
     <button id="reload-cpu-topology" type="button">重新读取</button>
   </dialog>
   <section id="monitor-view" hidden aria-labelledby="monitor-title">
-    <div class="section"><button id="back-monitor">‹ 返回计划</button><h2 id="monitor-title">硬件监控</h2>
+    <div class="section monitor-top-bar">
+      <button id="back-monitor">‹ 返回</button>
+      <h2 id="monitor-title" tabindex="-1">硬件监控</h2>
+      <span class="monitor-live-badge"><i aria-hidden="true"></i>前台实时采样 · 2s</span>
+      <span class="monitor-spacer"></span>
       <button id="monitor-comparison-toggle" type="button" aria-controls="monitor-comparison-panel" aria-expanded="false" hidden>前后对照</button>
-      <span id="sample-time" class="muted"></span></div>
+      <span id="sample-time" class="muted"></span>
+    </div>
     <section id="monitor" aria-label="实时硬件状态" tabindex="0"></section>
-    <details id="monitor-cpu-history" hidden>
+    <details id="monitor-cpu-history" open hidden>
       <summary>
-        <span class="cpu-history-summary-title">近期 CPU 利用率</span>
+        <span class="cpu-history-summary-title">CPU 利用率趋势</span>
+        <div class="cpu-view-switch" id="cpu-view-switch" role="group" aria-label="视图切换">
+          <button type="button" data-cpu-view="overall" aria-pressed="true">总体折线</button>
+          <button type="button" data-cpu-view="cores" aria-pressed="false">逻辑处理器</button>
+        </div>
+        <div id="monitor-cpu-history-kpis" class="cpu-history-pills" hidden>
+          <span class="cpu-stat-pill primary">当前 <b id="cpu-kpi-now">--</b></span>
+          <span class="cpu-stat-pill">平均 <b id="cpu-kpi-avg">--</b></span>
+          <span class="cpu-stat-pill">峰值 <b id="cpu-kpi-max">--</b></span>
+          <span id="cpu-kpi-min" hidden>--</span>
+        </div>
         <span id="monitor-cpu-history-live" class="cpu-history-live-pill" hidden>--%</span>
       </summary>
       <div id="monitor-cpu-history-body">
-        <div class="cpu-history-meta-row">
-          <p id="monitor-cpu-history-status"></p>
-          <p class="muted cpu-history-note">仅本页可见时采样，近 2 分钟最多 60 条，不保存</p>
-        </div>
-        <div id="monitor-cpu-history-kpis" class="cpu-history-kpis" hidden>
-          <div class="cpu-kpi primary"><span>当前</span><b id="cpu-kpi-now">--</b></div>
-          <div class="cpu-kpi"><span>平均</span><b id="cpu-kpi-avg">--</b></div>
-          <div class="cpu-kpi"><span>峰值</span><b id="cpu-kpi-max">--</b></div>
-          <div class="cpu-kpi"><span>最低</span><b id="cpu-kpi-min">--</b></div>
-        </div>
+        <div id="monitor-cpu-cores-grid" class="cpu-cores-tm-grid" hidden></div>
         <figure id="monitor-cpu-history-chart" aria-hidden="true" hidden>
           <div class="cpu-history-axis"><span>100%</span><span>50%</span><span>0%</span></div>
           <div class="cpu-history-plot">
             <svg viewBox="0 0 320 60" preserveAspectRatio="none">
               <defs>
                 <linearGradient id="cpu-history-grad" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stop-color="currentColor" stop-opacity="0.28"/>
+                  <stop offset="0%" stop-color="currentColor" stop-opacity="0.30"/>
                   <stop offset="100%" stop-color="currentColor" stop-opacity="0.02"/>
                 </linearGradient>
               </defs>
@@ -318,7 +425,10 @@
             <time id="monitor-cpu-history-last" hidden></time>
           </figcaption>
         </figure>
-        <ol id="monitor-cpu-history-rows" tabindex="0" aria-label="CPU 利用率样本，最新在前" hidden></ol>
+        <div class="cpu-history-foot-row">
+          <ol id="monitor-cpu-history-rows" tabindex="0" aria-label="CPU 利用率样本，最新在前" hidden></ol>
+          <p id="monitor-cpu-history-status"></p>
+        </div>
       </div>
     </details>
     <section id="monitor-comparison-panel" aria-labelledby="monitor-comparison-heading" tabindex="0" hidden>

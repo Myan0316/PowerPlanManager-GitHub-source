@@ -372,73 +372,215 @@ function showHardware(data) {
   }, data.expiresAt - now);
   hardwareExpiry = expiry;
   const lines = [];
-  function line(title, readings, className = "") {
-    const available = readings.filter(([, value]) => value != null);
-    if (!available.length) return;
-    const row = element("div", "", className);
-    row.append(element("strong", title));
-    for (const [label, value, unit = "", decimals = 0, noteClass = "", source] of available) {
-      const text = typeof value === "number" ? value.toFixed(decimals) : value;
-      const reading = element("span", label + text + unit,
-        noteClass || (value === data.thermalNote ? "thermal-note" : ""));
-      if (source) reading.append(element("small", " · " + source, "hardware-source"));
-      row.append(reading);
-    }
-    lines.push(row);
-  }
   const missing = "— · 当前设备未提供";
   const metric = (target, kind) => snapshot.metrics.find(row => row.target === target && row.metric === kind);
   const value = (target, kind) => {
     const row = metric(target, kind);
     return row?.status === "available" ? row.value : null;
   };
+  function makeBar(pct, tone = "") {
+    const bar = element("span", "", "hw-bar" + (tone ? " " + tone : ""));
+    bar.setAttribute?.("aria-hidden", "true");
+    const fill = element("i");
+    const clamped = pct == null || !Number.isFinite(pct) ? 0 : Math.max(0, Math.min(100, pct));
+    if (fill.style) fill.style.width = clamped.toFixed(0) + "%";
+    bar.append(fill);
+    return bar;
+  }
+  function makeKpiCard({title, badge = "", valueNodes = [], pct = null, barTone = "", subLeft = "", subRight = "", note = "", className = ""}) {
+    const card = element("div", "", ("kpi-card " + className).trim());
+    const top = element("div", "", "kpi-top");
+    top.append(element("span", title), element("span", badge, "kpi-badge"));
+    if (badge) top.title = badge;
+    const val = element("div", "", "kpi-val");
+    for (const part of valueNodes) {
+      val.append(typeof part === "string" ? document.createTextNode(part) : part);
+    }
+    card.append(top, val);
+    if (pct !== undefined) card.append(makeBar(pct, barTone));
+    if (subLeft || subRight) {
+      const sub = element("div", "", "kpi-sub");
+      sub.append(element("span", subLeft), element("span", subRight));
+      card.append(sub);
+    }
+    if (note) card.append(element("div", note, "hardware-note"));
+    lines.push(card);
+  }
+
+  // 1. CPU 占用 / 频率
   const cpu = value("cpu.total", "utilization");
-  const power = value("system.power", "power_source");
-  line("供电", [["", {ac: "接通电源", battery: "使用电池"}[power] || missing],
-    ["电量 ", value("battery", "charge"), "%"],
-    ["", data.batteryNote], [data.rate > 0 ? "充电 " : "放电 ", data.rate == null ? null : Math.abs(data.rate), " W", 1]]);
-  line("CPU", [["占用 ", cpu ?? (data.cold ? "正在采集" : missing), cpu == null ? "" : "%"],
-    ["平均 ", value("cpu.total", "mean_frequency"), " GHz", 2],
-    ["最高 ", value("cpu.total", "peak_frequency"), " GHz", 2], ["基准 ", data.base, " GHz", 2]]);
+  const cpuMean = value("cpu.total", "mean_frequency");
+  const cpuPeak = value("cpu.total", "peak_frequency");
+  const cpuValNodes = [];
+  if (cpu != null) {
+    cpuValNodes.push(element("b", cpu.toFixed(0)), element("small", "%"));
+  } else {
+    cpuValNodes.push(element("span", data.cold ? "正在采集" : "—", "kpi-na"));
+  }
+  if (cpuMean != null) {
+    cpuValNodes.push(element("span", " · ", "kpi-sep"), element("b", cpuMean.toFixed(2)), element("small", " GHz"));
+  }
+  makeKpiCard({
+    title: "CPU 占用 / 频率",
+    badge: data.base != null ? "基准 " + Number(data.base).toFixed(2) + " GHz" : "处理器",
+    valueNodes: cpuValNodes,
+    pct: cpu ?? 0,
+    subLeft: cpuMean != null ? "平均 " + cpuMean.toFixed(2) + " GHz" : (data.cold ? "等待首轮采样" : "频率未提供"),
+    subRight: cpuPeak != null ? "峰值 " + cpuPeak.toFixed(2) + " GHz" : "",
+    className: "hardware-cpu",
+  });
+
+  // 2. GPU 状态（保留严格读数核对，合并重复未关联 PDH 占位卡）
   const nvidia = "nvidia.nvml", pdh = "windows.pdh_gpu_engine";
   const gpuFields = [
-    ["usage", "占用 ", "%", "%", 0, 100, [
-      ["kernel_utilization", nvidia, "NVIDIA NVML（内核执行时段）"],
-      ["busiest_engine_utilization", pdh, "Windows PDH（最忙引擎）"],
+    ["usage", "%", "%", 0, 100, [
+      ["kernel_utilization", nvidia, "NVIDIA NVML"],
+      ["busiest_engine_utilization", pdh, "Windows PDH"],
     ]],
-    ["clock", "频率 ", " MHz", "MHz", 0, 100000, [["graphics_clock", nvidia, "NVIDIA NVML"]]],
-    ["temperature", "温度 ", " ℃", "°C", 0, 150, [["temperature", nvidia, "NVIDIA NVML"]]],
-    ["watts", "功耗 ", " W", "W", 1, 10000, [["power", nvidia, "NVIDIA NVML"]]],
+    ["clock", " MHz", "MHz", 0, 100000, [["graphics_clock", nvidia, "NVIDIA NVML"]]],
+    ["temperature", " ℃", "°C", 0, 150, [["temperature", nvidia, "NVIDIA NVML"]]],
+    ["watts", " W", "W", 1, 10000, [["power", nvidia, "NVIDIA NVML"]]],
   ];
   const gpus = Array.isArray(data.gpu) ? data.gpu : [];
+  const parsedGpus = [];
   gpus.forEach((gpu, i) => {
     if (!gpu || typeof gpu !== "object") return;
-    // The target is a slot in this sample only, not a stable hardware ID.
     const group = snapshot.metrics.filter(row => row?.target === "gpu.observation." + (i + 1));
     const legacy = gpu.sources === undefined && !group.length;
-    const readings = gpuFields.map(([key, label, displayUnit, unit, decimals, maximum, allowed]) => {
+    const parsed = {name: gpu.name || "GPU " + (i + 1), fields: {}, sources: new Set(), duplicate: false, note: ""};
+    for (const [key, displayUnit, unit, decimals, maximum, allowed] of gpuFields) {
       const raw = gpu[key];
-      if (raw == null) return [label, key === "temperature" ? missing : null];
-      const unverified = [label, "— · 无法核对读数"];
-      if (!Number.isFinite(raw) || raw < 0 || raw > maximum) return unverified;
-      if (legacy) return [label, raw, displayUnit, decimals, "", "来源未标明"];
+      if (raw == null) continue;
+      if (!Number.isFinite(raw) || raw < 0 || raw > maximum) {
+        parsed.fields[key] = {unverified: true};
+        continue;
+      }
+      if (legacy) {
+        parsed.fields[key] = {value: raw, displayUnit, decimals, source: "来源未标明"};
+        parsed.sources.add("来源未标明");
+        continue;
+      }
       const matching = group.filter(row => allowed.some(([kind]) => row.metric === kind));
       const checked = matching.length === 1 ? matching[0] : null;
       const provider = checked && allowed.find(([kind, source]) => checked.metric === kind && checked.source === source);
       if (!provider || checked.status !== "available" || checked.observed_at_ms !== observed ||
           checked.unit !== unit || checked.value !== raw ||
-          (gpu.sources !== undefined && checked.source !== gpu.sources?.[key])) return unverified;
-      return [label, checked.value, displayUnit, decimals, "", provider[2]];
-    });
-    const duplicate = gpu.possibleDuplicate === true || group.some(row => row.possible_duplicate === true);
-    const note = gpu.note || (duplicate ? "此批 GPU 读数可能重复" : null);
-    line(gpu.name || "GPU " + i, [...readings, ["", note, "", 0, "hardware-note"]], "hardware-gpu");
+          (gpu.sources !== undefined && checked.source !== gpu.sources?.[key])) {
+        parsed.fields[key] = {unverified: true};
+        continue;
+      }
+      parsed.fields[key] = {value: checked.value, displayUnit, decimals, source: provider[2]};
+      parsed.sources.add(provider[2]);
+    }
+    parsed.duplicate = gpu.possibleDuplicate === true || group.some(row => row.possible_duplicate === true);
+    parsed.note = gpu.note || "";
+    parsed.hasRichTelemetry = !!(parsed.fields.temperature?.value != null || parsed.fields.clock?.value != null || parsed.fields.watts?.value != null);
+    parsed.isNvml = parsed.sources.has("NVIDIA NVML");
+    parsedGpus.push(parsed);
   });
-  if (!gpus.length || data.gpuNote) line("GPU", [["", data.gpuNote || missing]]);
+
+  if (parsedGpus.length) {
+    const primary = parsedGpus.find(g => g.isNvml) || parsedGpus.find(g => g.hasRichTelemetry) || parsedGpus[0];
+    const extras = parsedGpus.filter(g => g !== primary);
+    const u = primary.fields.usage;
+    const t = primary.fields.temperature;
+    const c = primary.fields.clock;
+    const w = primary.fields.watts;
+    const gpuValNodes = [];
+    if (u && !u.unverified) {
+      gpuValNodes.push(element("b", u.value.toFixed(u.decimals)), element("small", u.displayUnit));
+    }
+    if (t && !t.unverified) {
+      if (gpuValNodes.length) gpuValNodes.push(element("span", " · ", "kpi-sep"));
+      gpuValNodes.push(element("b", t.value.toFixed(t.decimals)), element("small", t.displayUnit));
+    }
+    if (!gpuValNodes.length) {
+      gpuValNodes.push(element("span", data.gpuNote || "设备未提供", "kpi-na"));
+    }
+    const leftParts = [];
+    if (c && !c.unverified) leftParts.push(c.value.toFixed(0) + " MHz");
+    if (w && !w.unverified) leftParts.push(w.value.toFixed(1) + " W");
+    const srcLabel = [...primary.sources][0] || "GPU 读数";
+    const dupCount = extras.length;
+    const shortName = primary.name.replace(/^NVIDIA\s+GeForce\s+/i, "").replace(/^AMD\s+Radeon(?:\(TM\))?\s+/i, "");
+    makeKpiCard({
+      title: "GPU 状态",
+      badge: shortName,
+      valueNodes: gpuValNodes,
+      pct: u && !u.unverified ? u.value : (t && !t.unverified ? t.value : 0),
+      barTone: "ok",
+      subLeft: leftParts.length ? leftParts.join(" · ") : (t?.unverified ? "温度无法核对" : "频率/功耗未提供"),
+      subRight: srcLabel,
+      className: "hardware-gpu",
+    });
+    if (dupCount && lines.at(-1)) {
+      lines.at(-1).title = `${primary.name}（已合并 ${dupCount} 路未关联 Windows PDH 读数）`;
+    }
+  } else {
+    makeKpiCard({
+      title: "GPU 状态",
+      badge: "显卡",
+      valueNodes: [element("span", data.gpuNote || "未检测到读数", "kpi-na")],
+      pct: 0,
+      barTone: "ok",
+      subLeft: missing,
+      subRight: "",
+      className: "hardware-gpu",
+    });
+  }
+
+  // 3. 温度传感（合并系统热区与 CPU 封装温度为一张紧凑卡片）
   const zone = value("system.thermal_zone", "temperature");
   const cpuTemperature = value("cpu.package", "temperature");
-  line("系统热区", [["", zone, " ℃", 1], ["", zone == null ? data.thermalNote || missing : "Windows 系统热区"]]);
-  line("CPU 封装温度", [["", cpuTemperature, " ℃", 1], ["", cpuTemperature == null ? "— · 暂无可信封装温度" : null]]);
+  const tempValNodes = [];
+  let tempPct = 0;
+  let tempSubLeft = "";
+  let tempSubRight = "";
+  if (cpuTemperature != null) {
+    tempValNodes.push(element("b", cpuTemperature.toFixed(1)), element("small", " ℃"));
+    tempPct = cpuTemperature;
+    tempSubLeft = "CPU 封装温度";
+    tempSubRight = zone != null ? "热区 " + zone.toFixed(1) + " ℃" : "可信传感器";
+  } else if (zone != null) {
+    tempValNodes.push(element("b", zone.toFixed(1)), element("small", " ℃"));
+    tempPct = zone;
+    tempSubLeft = "Windows 系统热区";
+    tempSubRight = "非 CPU 核心温度";
+  } else {
+    tempValNodes.push(element("span", "设备未提供", "kpi-na"));
+    tempSubLeft = data.thermalNote || "ACPI 热区未提供";
+    tempSubRight = "暂无可信封装温度";
+  }
+  makeKpiCard({
+    title: "温度传感",
+    badge: cpuTemperature != null ? "CPU 封装" : "ACPI 热区",
+    valueNodes: tempValNodes,
+    pct: tempPct,
+    barTone: "warn",
+    subLeft: tempSubLeft,
+    subRight: tempSubRight,
+    className: "hardware-thermal",
+  });
+
+  // 4. 供电与方案
+  const power = value("system.power", "power_source");
+  const charge = value("battery", "charge");
+  const powerLabel = {ac: "接通电源 (AC)", battery: "使用电池 (DC)"}[power] || missing;
+  const activePlan = typeof plans !== "undefined" && Array.isArray(plans) ? plans.find(p => p.active)?.name : null;
+  const pwrValNodes = [element("b", activePlan || (power === "ac" ? "接通电源" : power === "battery" ? "使用电池" : "待核对"), "kpi-plan-name")];
+  const batRight = charge != null
+    ? ("电量 " + charge.toFixed(0) + "%" + (data.rate != null ? " · " + (data.rate > 0 ? "充 " : "放 ") + Math.abs(data.rate).toFixed(1) + " W" : ""))
+    : (data.batteryNote || (power === "ac" ? "无电池 / 桌面" : "电池信息未提供"));
+  makeKpiCard({
+    title: "供电与方案",
+    badge: power === "ac" ? "桌面 / 插电" : power === "battery" ? "电池供电" : "电源",
+    valueNodes: pwrValNodes,
+    pct: charge != null ? charge : (power === "ac" ? 100 : 0),
+    barTone: "ok",
+    subLeft: powerLabel,
+    subRight: batRight,
+    className: "hardware-power",
+  });
   if (Number.isFinite(data.sampleMs)) {
     if (data.cold) sessionTimings.monitorStart = data.sampleMs;
     sessionTimings.monitorLatest = data.sampleMs;

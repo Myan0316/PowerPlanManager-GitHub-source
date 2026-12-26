@@ -247,8 +247,8 @@
 
     const applied = allProcs.filter(p => procAssignments[p.name.toLowerCase()]).length;
     $id("pa-master-note").textContent = state.optimizing
-      ? `已作用于 ${applied} 个运行进程`
-      : "已暂停，恢复系统默认调度";
+      ? `已作用于 ${applied} 个进程`
+      : "已暂停，恢复默认";
 
     requestAnimationFrame(syncGroupIndicator);
   }
@@ -973,8 +973,8 @@
     }
     const applied = allProcs.filter(p => procAssignments[p.name.toLowerCase()]).length;
     $id("pa-master-note").textContent = state.optimizing
-      ? `已作用于 ${applied} 个运行进程`
-      : "已暂停，恢复系统默认调度";
+      ? `已作用于 ${applied} 个进程`
+      : "已暂停，恢复默认";
   }
 
   function updateCoreChipsInPlace() {

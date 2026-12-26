@@ -8,13 +8,12 @@
 main > .feedback { grid-area: feedback; }
 main > footer { grid-area: status; }
 :root[data-mode="normal"] #workspace-status {
-  align-self: center;
-  width: min(100%, 856px);
-  min-height: 44px;
-  padding: 5px 8px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  box-shadow: var(--shadow);
+  align-self: stretch;
+  width: 100%;
+  border-radius: 0;
+  border-inline: 0;
+  border-bottom: 0;
+  box-shadow: none;
 }
 :root[data-mode="normal"] #workspace-status::before { content: none; }
 #workspace-nav {
@@ -61,8 +60,9 @@ main > footer { grid-area: status; }
   min-width: 0;
   padding: 4px 4px 8px;
   overflow: auto;
+  scrollbar-width: thin;
 }
-.workspace-page h1 { font-size: clamp(21px, 3vw, 30px); color: var(--ink); }
+.workspace-page h1 { font-size: 22px; color: var(--text); }
 .workspace-page > p { margin: 6px 0 15px; color: var(--muted); }
 .workspace-tasks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .workspace-task {

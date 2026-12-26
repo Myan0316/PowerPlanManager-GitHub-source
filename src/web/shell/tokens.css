@@ -88,6 +88,25 @@
   --shadow-lg: 0 16px 48px rgb(0 0 0 / .48);
 }
 
+/* Sleek unified scrollbars across WebView2 / Chromium */
+::-webkit-scrollbar { width: 7px; height: 7px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--muted) 35%, transparent);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--muted) 60%, transparent);
+}
+::-webkit-scrollbar-corner { background: transparent; }
+
+/* Never paint a harsh focus box around programmatic h1 headings */
+h1[tabindex="-1"]:focus,
+h2[tabindex="-1"]:focus,
+h3[tabindex="-1"]:focus {
+  outline: none;
+}
+
 /* Custom animated checkbox across the app (excludes toggle switches). */
 input[type="checkbox"]:not(.toggle) {
   appearance: none;

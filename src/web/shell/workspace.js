@@ -86,8 +86,8 @@ window.workspace = (() => {
     const utility = el("global-utility");
     if (settings && utility && settings.parentElement !== utility) utility.append(settings);
     const statusBar = el("workspace-status");
-    const statusSlot = pro && screen === "overview" ? el("overview-status-cards") : el("normal-view").parentElement;
-    if (statusBar.parentElement !== statusSlot) statusSlot.append(statusBar);
+    const mainSlot = el("normal-view").parentElement;
+    if (statusBar && mainSlot && statusBar.parentElement !== mainSlot) mainSlot.append(statusBar);
     const title = {overview:"概览", tasks:"高级任务", plans:"电源计划", editor:"电源计划 / 高级设置", monitor:"硬件监控",
       rules:"应用规则", processes:"进程核心分配"}[screen];
     el("professional-breadcrumb").textContent = title ? "专业模式 / " + title : "";
@@ -118,7 +118,11 @@ window.workspace = (() => {
       visiblePage = nextPage;
     }
     syncModeThumb();
-    requestAnimationFrame?.(() => { syncModeThumb(); syncNavIndicator(); });
+    requestAnimationFrame?.(() => {
+      syncModeThumb();
+      syncNavIndicator();
+      if (route === "plans") window.syncPlansIndicator?.();
+    });
     syncMonitor();
   }
 
@@ -187,11 +191,9 @@ window.workspace = (() => {
     }
     screen = next;
     layout();
-    window.addEventListener?.("resize", () => { syncModeThumb(); syncNavIndicator(); });
-    requestAnimationFrame?.(() => { syncModeThumb(); syncNavIndicator(); });
     renderStatus();
     const id = {overview: "pro-overview-title", tasks: "pro-tasks-title", rules: "pro-rules-title", processes: "pro-processes-title",
-                monitor: "back-monitor"}[next];
+                monitor: "monitor-title"}[next];
     if (id) el(id).focus();
   }
 
@@ -202,8 +204,6 @@ window.workspace = (() => {
     else if (previous?.screen && previous.screen !== "plans") {
       screen = previous.screen;
       layout();
-    window.addEventListener?.("resize", () => { syncModeThumb(); syncNavIndicator(); });
-    requestAnimationFrame?.(() => { syncModeThumb(); syncNavIndicator(); });
       renderStatus();
     } else showDetail(false);
     if (previous?.trigger?.getClientRects().length) previous.trigger.focus();
@@ -214,8 +214,6 @@ window.workspace = (() => {
     if (!resume) editorReturn = screen === "tasks" ? "tasks" : undefined;
     screen = "editor";
     layout();
-    window.addEventListener?.("resize", () => { syncModeThumb(); syncNavIndicator(); });
-    requestAnimationFrame?.(() => { syncModeThumb(); syncNavIndicator(); });
     renderStatus();
   }
 
@@ -223,8 +221,6 @@ window.workspace = (() => {
     screen = "plans";
     el("pro-view").dataset.pane = "detail";
     layout();
-    window.addEventListener?.("resize", () => { syncModeThumb(); syncNavIndicator(); });
-    requestAnimationFrame?.(() => { syncModeThumb(); syncNavIndicator(); });
     renderStatus();
     if (narrow.matches && focus) el("browse-plans").focus();
   }
@@ -237,8 +233,6 @@ window.workspace = (() => {
     editorReturn = undefined;
     screen = "tasks";
     layout();
-    window.addEventListener?.("resize", () => { syncModeThumb(); syncNavIndicator(); });
-    requestAnimationFrame?.(() => { syncModeThumb(); syncNavIndicator(); });
     renderStatus();
     const opener = el("task-open-editor");
     (opener.disabled ? el("pro-tasks-title") : opener).focus();
@@ -395,6 +389,49 @@ window.workspace = (() => {
       !state.enabled ? "需要时，可选择应用和要切换到的电源计划。" : summary;
     el("rule-summary").textContent = waiting && narrow.matches ? "等待应用" : summary;
     el("workspace-rule-state").textContent = target ? summary + " " + target : summary;
+    const rulesPill = el("rules-status-pill");
+    if (rulesPill) {
+      rulesPill.textContent = !ruleKnown ? "待核对" : !state.enabled ? "未开启" : state.paused ? "已暂停" : "监测中";
+      rulesPill.dataset.state = !ruleKnown ? "unknown" : !state.enabled ? "off" : state.paused ? "paused" : "on";
+    }
+    const inlineToggle = el("rules-inline-toggle");
+    if (inlineToggle) {
+      inlineToggle.hidden = !state.enabled;
+      inlineToggle.disabled = working || busy || (state.paused && home.unknown);
+      inlineToggle.textContent = state.paused ? "继续监测" : "暂停监测";
+    }
+    renderInlineRulesHistory();
+    if (root.dataset.mode === "pro" && screen === "rules") refreshInlineRulesList();
+    const normPlan = el("normal-live-plan");
+    if (normPlan) {
+      normPlan.textContent = verified ? "当前启用：" + current.name : currentName;
+      const normPill = el("normal-live-pill");
+      if (normPill) normPill.dataset.verified = String(verified);
+      const normMeta = el("normal-live-meta");
+      const supplyText = el("current-supply")?.textContent || "";
+      const disp = verified && current.timeouts?.display ? "熄屏 " + duration(current.timeouts.display.ac) : "";
+      const slp = verified && current.timeouts?.sleep ? "睡眠 " + duration(current.timeouts.sleep.ac) : "";
+      if (normMeta) {
+        normMeta.textContent = [supplyText, disp, slp].filter(Boolean).join(" · ") || "供电状态待核对";
+      }
+      const normRule = el("normal-live-rule");
+      if (normRule) {
+        const procCount = Array.isArray(home.settings?.AutoSwitch?.Processes) ? home.settings.AutoSwitch.Processes.length : 0;
+        normRule.textContent = !ruleKnown ? "" : !state.enabled ? "自动切换：未开启" :
+          state.paused ? "自动切换：已暂停" :
+          procCount ? `自动切换：已开启（${procCount} 条规则）` : "自动切换：已开启";
+      }
+    }
+    if (el("ov-kpi-plan")) {
+      el("ov-kpi-plan").textContent = currentName;
+      const supplyText = el("current-supply")?.textContent || "供电未读取";
+      const disp = verified && current.timeouts?.display ? "熄屏 " + duration(current.timeouts.display.ac) : "";
+      el("ov-kpi-plan-sub").textContent = [supplyText, disp].filter(Boolean).join(" · ");
+      el("ov-kpi-rule").textContent = !ruleKnown ? "待核对" : !state.enabled ? "未开启" : state.paused ? "已暂停" : (find(state.target)?.name ? "→ " + find(state.target).name : "监测中");
+      el("ov-kpi-rule-tag").textContent = !ruleKnown ? "待核对" : !state.enabled ? "关闭" : state.paused ? "暂停" : "运行中";
+      el("ov-kpi-rule-tag").dataset.state = !ruleKnown ? "unknown" : !state.enabled ? "off" : state.paused ? "paused" : "on";
+      el("ov-kpi-rule-sub").textContent = summary;
+    }
     el("rule-target").textContent = target;
     configure.dataset.waiting = String(!!waiting);
     if (el("rule-runtime")) el("rule-runtime").textContent = summary;
@@ -418,7 +455,6 @@ window.workspace = (() => {
       const copies = Object.entries(home.copies || {}).filter(([id, info]) => info.preset === key && find(id));
       const now = verified ? copies.find(([id]) => current.id === id) : null;
       const badges = [];
-      if (pressed) badges.push("已选中");
       if (now) badges.push("当前启用");
       if (now?.[1].custom || (!now && copies.some(([, v]) => v.custom))) badges.push(now ? "自定义" : "有自定义副本");
       const badge = button.querySelector("small");
@@ -462,27 +498,35 @@ window.workspace = (() => {
     if (!key) return;
     ++previewSequence;
     scenario = null;
+    presetSelection = null;
     el("preview-impact").replaceChildren();
     renderStatus();
-    if (focus) document.querySelector('[data-preset="' + key + '"]').focus();
+    if (focus) document.querySelector('[data-preset="' + key + '"]')?.focus();
   }
 
   function chooseScenario(button) {
-    if (button.disabled || changingMode || root.dataset.mode !== "normal" || presetSelection === button) return;
+    if (button.disabled || changingMode || root.dataset.mode !== "normal") return;
+    if (presetSelection === button && scenario) {
+      cancelPreview(false);
+      return;
+    }
     cancelPreview(false);
     presetSelection = button;
     renderStatus();
+    if (typeof api?.preview_scenario === "function") {
+      preview(button);
+    }
   }
 
   function impact(data) {
     const body = el("preview-impact");
     body.replaceChildren();
     const available = data.options.filter(o => o.stamp);
-    el("tradeoff").textContent = "当前启用“" + data.previousName + "”。" + data.summary;
+    const controlsBar = element("div", "", "diff-controls-bar");
     if (!data.unavailable && (data.create || data.duplicate || data.chooseBase)) {
       const options = data.baseOptions.map((p, i) => [p.id, (i + 1) + ". " + p.name]);
       if (data.chooseBase) options.unshift(["", "没有平衡计划，请选择基底"]);
-      const base = selector(body, "新副本基底", options, data.chooseBase ? "" : data.base);
+      const base = selector(controlsBar, "新副本基底", options, data.chooseBase ? "" : data.base);
       base.onchange = () => preview(scenario.button, base.value || null);
     }
     const choices = [["", "请选择处理方式"]];
@@ -496,63 +540,113 @@ window.workspace = (() => {
     if (data.create) choices.push(["new", "创建新副本 · " + data.newName]);
     let select;
     if (data.options.length && (choices.length > 2 || !data.default) && choices.length > 1) {
-      body.append(element("p", "使用已有计划只切换，不修改其参数。", "muted"));
-      select = selector(body, "选择要启用的计划", choices, data.default);
+      select = selector(controlsBar, "启用方式", choices, data.default);
       select.id = "scenario-choice";
       select.onchange = draw;
     }
-    const note = element("div");
+    if (controlsBar.children.length) body.append(controlsBar);
+    const note = element("div", "", "diff-content");
     body.append(note);
+    function buildDiffTable(rowsData, sideLabel, currentLabel) {
+      const table = document.createElement("table");
+      table.className = "diff-table";
+      const thead = document.createElement("thead");
+      const htr = document.createElement("tr");
+      for (const h of ["关键项", currentLabel, sideLabel]) {
+        const th = document.createElement("th");
+        th.textContent = h;
+        htr.append(th);
+      }
+      thead.append(htr);
+      table.append(thead);
+      const tbody = document.createElement("tbody");
+      for (const [name, curVal, nextVal] of rowsData) {
+        const tr = document.createElement("tr");
+        const td1 = document.createElement("td"); td1.textContent = name;
+        const td2 = document.createElement("td"); td2.textContent = curVal;
+        const td3 = document.createElement("td"); td3.textContent = nextVal; td3.className = "diff-new";
+        tr.append(td1, td2, td3);
+        tbody.append(tr);
+      }
+      table.append(tbody);
+      return table;
+    }
     function draw() {
       const choice = select?.value ?? data.default;
       const item = available.find(o => o.id === choice);
       note.replaceChildren();
       scenario.choice = choice;
       const creating = choice === "new" || choice === "newCopy";
-      el("tradeoff").textContent = "当前启用“" + data.previousName + "”。" +
-        (item ? "复用已有计划将保留它的实际参数。" : data.summary);
+      const pillText = item?.active
+        ? "当前已启用此场景"
+        : item
+        ? "将复用已有副本 · 应用后可一键恢复"
+        : creating
+        ? `基于“${data.baseName}”新建副本 · 应用后可一键恢复`
+        : data.summary;
+      el("tradeoff").textContent = pillText;
       scenario.ready = (creating && !data.chooseBase && !!(data.create || data.duplicate)) || (!!item && !item.active);
       if (creating && data.chooseBase) {
         note.append(element("p", "本机未找到平衡计划，请先指定基底。", "notice"));
       } else if (creating) {
-        note.append(element("p", "将以“" + data.baseName + "”新建“" + data.newName +
-          "”，仅调整副本的 " + data.targets.length + " 项设置。"));
-        for (const side of ["Ac", "Dc"]) {
-          const changes = data.items.filter(row => row[side]?.Changed);
-          const label = side === "Ac" ? "插电" : "电池";
-          const primary = changes.slice(0, 3).map(row =>
-            row.Name + " → " + formatted(row, row[side].Target));
-          note.append(element("p", label + " · " + (primary.join("、") || "保持基底") +
-            (changes.length > 3 ? " 等 " + changes.length + " 项" : "")));
+        const changedRows = [];
+        for (const row of data.items || []) {
+          if (!row.Ac && !row.Dc) continue;
+          const acChanged = row.Ac?.Changed;
+          const dcChanged = row.Dc?.Changed;
+          if (!acChanged && !dcChanged) continue;
+          const curStr = acChanged && dcChanged
+            ? `插电 ${formatted(row, row.Ac.Current)} / 电池 ${formatted(row, row.Dc.Current)}`
+            : acChanged ? formatted(row, row.Ac.Current) : formatted(row, row.Dc.Current);
+          const nextStr = acChanged && dcChanged
+            ? `插电 ${formatted(row, row.Ac.Target)} / 电池 ${formatted(row, row.Dc.Target)}`
+            : acChanged ? formatted(row, row.Ac.Target) : `${formatted(row, row.Dc.Target)}（电池）`;
+          changedRows.push([row.Name, curStr, nextStr]);
         }
-        const adjusted = data.items.filter(row => row.Status === "aligned").length;
-        note.append(element("p", "按本机步长调整 " + adjusted + " 项，不完全支持 " + data.skipped.length +
-          " 项。" + (data.limited ? "核心项受限，效果可能有限。" : ""), "muted"));
-        const detail = element("details");
-        detail.append(element("summary", "查看参数"));
-        for (const row of data.items) {
-          if (!row.Ac) continue;
-          const value = side => {
-            const part = row[side];
-            return formatted(row, part.Current) + (part.Changed ? " → " + formatted(row, part.Target) : "") +
-              (part.Note ? "（" + part.Note + "）" : part.Changed ? "" : "（已符合）");
-          };
-          detail.append(element("p", row.Name + "　插电 " + value("Ac") + " · 电池 " + value("Dc")));
+        if (changedRows.length) {
+          note.append(buildDiffTable(changedRows.slice(0, 6), "应用后", `当前（${data.previousName}）`));
+        } else {
+          note.append(element("p", `将以“${data.baseName}”新建“${data.newName}”，调整 ${data.targets.length} 项设置。`, "muted"));
         }
-        note.append(detail, inheritedDetails(data.principal));
+        const metaParts = [];
+        const adjusted = (data.items || []).filter(row => row.Status === "aligned").length;
+        if (adjusted) metaParts.push(`按本机步长调整 ${adjusted} 项`);
+        if (data.skipped?.length) metaParts.push(`跳过不完全支持 ${data.skipped.length} 项`);
+        if (data.limited) metaParts.push("部分核心项受限");
+        if (metaParts.length) note.append(element("p", metaParts.join(" · "), "diff-footnote muted"));
+        if (changedRows.length > 6 || (data.principal && data.principal.length)) {
+          const detail = element("details", "", "diff-more");
+          detail.append(element("summary", "查看全部参数明细"));
+          for (const row of data.items || []) {
+            if (!row.Ac) continue;
+            const value = side => {
+              const part = row[side];
+              return formatted(row, part.Current) + (part.Changed ? " → " + formatted(row, part.Target) : "") +
+                (part.Note ? "（" + part.Note + "）" : part.Changed ? "" : "（已符合）");
+            };
+            detail.append(element("p", row.Name + "　插电 " + value("Ac") + " · 电池 " + value("Dc")));
+          }
+          note.append(detail);
+        }
       } else if (item) {
-        note.append(element("p", (item.active ? "当前已启用" : "将直接启用") + "“" + item.name + "”。不会重写参数或创建副本。"));
+        const principalRows = (data.principal || []).slice(0, 4).map(row => {
+          const fmt = v => formatted({...row, SettingId: (row.Key || "").split("/")[1]}, v);
+          return [row.Name, fmt(row.Ac), `${fmt(row.Ac)} / 电池 ${fmt(row.Dc)}`];
+        });
+        note.append(element("p", (item.active ? "当前已启用" : "将直接切换至已有计划") + `“${item.name}”，保留其实际参数，不创建重复副本。`, "diff-reuse-note"));
+        if (principalRows.length) {
+          note.append(buildDiffTable(principalRows, "目标计划参数", `当前（${data.previousName}）`));
+        }
       } else if (choices.length === 1) {
         note.append(element("p", data.unavailable || "本机没有可安全应用的参数。可在专业模式查看设备支持情况。", "notice"));
       }
-      if (choice && !item?.active) note.append(element("p", "应用后可恢复“" + data.previousName + "”。", "muted"));
-      if (data.skipped.length) {
-        const details = element("details");
+      if (data.skipped?.length && !creating) {
+        const details = element("details", "", "diff-more");
         details.append(element("summary", "本机有 " + data.skipped.length + " 项不完全支持，跳过不可用部分"));
         for (const row of data.skipped) details.append(element("p", row.name + " · " + row.reason));
         note.append(details);
       }
-      el("apply-preview").textContent = item?.active ? "当前已启用" : creating ? "创建并启用" : "启用已有计划";
+      el("apply-preview").textContent = item?.active ? "当前已启用" : creating ? "确认应用此场景" : "确认应用此场景";
       renderStatus();
     }
     draw();
@@ -562,13 +656,13 @@ window.workspace = (() => {
     const key = button.dataset.preset;
     const request = ++previewSequence;
     scenario = {key, button, base};
-    el("preview-title").textContent = button.querySelector("strong").textContent;
-    el("tradeoff").textContent = button.querySelector("span span").textContent;
+    const title = button.querySelector("strong").textContent;
+    el("preview-title").textContent = "预览改动：" + title;
+    el("tradeoff").textContent = "正在核对设备与已有副本…";
     el("preview-impact").textContent = "正在核对设备和已有计划…";
     el("preview-copy").scrollTop = 0;
-    el("apply-preview").textContent = "确认应用";
+    el("apply-preview").textContent = "确认应用此场景";
     renderStatus();
-    el("cancel-preview").focus();
     // Only one read can own the native operation guard. Drop superseded reads.
     previewQueue = previewQueue.then(async () => {
       if (request !== previewSequence) return;
@@ -578,7 +672,10 @@ window.workspace = (() => {
         scenario.token = data.token;
         impact(data);
       } catch (error) {
-        if (request === previewSequence) el("preview-impact").textContent = "无法预览，请返回重试。" + text(error);
+        if (request === previewSequence) {
+          el("tradeoff").textContent = "核对失败";
+          el("preview-impact").textContent = "无法预览，请返回重试。" + text(error);
+        }
       }
     });
   }
@@ -835,8 +932,70 @@ window.workspace = (() => {
     if (action === "behavior" || action === "settings") return tool(action);
   }
 
+  let rulesListLoading = false;
+  function renderInlineRulesHistory() {
+    const box = el("rules-inline-history");
+    if (!box) return;
+    const history = Array.isArray(home.history) ? home.history : [];
+    if (!history.length) {
+      box.replaceChildren(element("p", "本次运行还没有触发过自动切换记录。", "muted"));
+      return;
+    }
+    box.replaceChildren(...history.slice(0, 6).map(item => {
+      const row = element("div", "", "rules-hist-row");
+      const t = element("time", item.time || "");
+      const txt = element("span", item.text || item.message || "");
+      row.append(t, txt);
+      return row;
+    }));
+  }
+
+  async function refreshInlineRulesList() {
+    const box = el("rules-inline-list");
+    if (!box || rulesListLoading) return;
+    rulesListLoading = true;
+    try {
+      let rule = home.settings?.AutoSwitch;
+      if (!rule && api?.preferences) {
+        const prefs = await api.preferences();
+        rule = prefs?.settings?.AutoSwitch || prefs?.AutoSwitch;
+      }
+      const apps = Array.isArray(rule?.Processes) ? rule.Processes : Array.isArray(rule?.Apps) ? rule.Apps : [];
+      const cnt = el("rules-app-count");
+      if (cnt) cnt.textContent = apps.length ? `共 ${apps.length} 个应用` : "尚未配置";
+      if (!apps.length) {
+        box.replaceChildren(element("p", "暂未添加触发进程。点击右上角「编辑自动切换规则」添加游戏或专业软件。", "muted"));
+        return;
+      }
+      const targetName = find(rule.TargetPlan)?.name || "未指定计划";
+      const supplyKey = rule.Supply || rule.Power;
+      const powerLabel = {ac: "仅接通电源", battery: "仅使用电池"}[supplyKey] || "不限供电";
+      const cooldown = Number.isFinite(rule.CooldownSeconds) ? `冷却 ${rule.CooldownSeconds} 秒` : "";
+      const restoreLabel = rule.Restore === "plan"
+        ? `退出后切回“${find(rule.RestorePlan)?.name || "指定计划"}”`
+        : "退出后恢复原计划";
+      const subText = [powerLabel, cooldown, restoreLabel].filter(Boolean).join(" · ");
+      box.replaceChildren(...apps.map(appName => {
+        const card = element("div", "", "rules-app-item");
+        const left = element("div", "", "rules-app-main");
+        left.append(element("b", appName), element("small", subText));
+        const pill = element("span", "→ " + targetName, "rules-target-pill");
+        card.append(left, pill);
+        return card;
+      }));
+    } catch {
+      if (box && !box.children.length) {
+        box.replaceChildren(element("p", "请点击「编辑自动切换规则」查看或配置规则。", "muted"));
+      }
+    } finally {
+      rulesListLoading = false;
+    }
+  }
+
   function filterTasks() {
     const query = el("workspace-search").value.normalize("NFKC").toLocaleLowerCase().trim();
+    const dir = el("overview-search-directory");
+    if (dir) dir.hidden = !query;
     const words = query ? query.split(/\s+/u) : [];
     let matches = 0;
     for (const task of el("workspace-overview-tasks").children) {
@@ -851,8 +1010,8 @@ window.workspace = (() => {
     parameterEditor.init();
     preferences.init();
     layout();
-    window.addEventListener?.("resize", () => { syncModeThumb(); syncNavIndicator(); });
-    requestAnimationFrame?.(() => { syncModeThumb(); syncNavIndicator(); });
+    window.addEventListener?.("resize", () => { syncModeThumb(); syncNavIndicator(); window.syncPlansIndicator?.(); });
+    requestAnimationFrame?.(() => { syncModeThumb(); syncNavIndicator(); window.syncPlansIndicator?.(); });
     el("workspace-search").oninput = filterTasks;
     el("mode-normal").onclick = () => mode("normal");
     el("mode-pro").onclick = () => mode("pro");
@@ -876,6 +1035,18 @@ window.workspace = (() => {
       openWorkspace("plans", el("overview-open-current"));
     };
     el("open-rule-history").onclick = statusPanel;
+    if (el("rules-inline-toggle")) el("rules-inline-toggle").onclick = ruleControl;
+    if (el("overview-sleep-wake")) {
+      el("overview-sleep-wake").onclick = () => el("open-sleep-wake-timeline")?.click();
+    }
+    for (const btn of document.querySelectorAll("[data-quick-preset]")) {
+      btn.onclick = async () => {
+        const key = btn.dataset.quickPreset;
+        await mode("normal");
+        const targetBtn = document.querySelector(`#scenarios button[data-preset="${key}"]`);
+        if (targetBtn) chooseScenario(targetBtn);
+      };
+    }
     el("control-rule").onclick = ruleControl;
     el("verify").onclick = refreshPlans;
     el("cancel-preview").onclick = () => cancelPreview();
@@ -888,8 +1059,6 @@ window.workspace = (() => {
     el("browse-plans").onclick = () => {
       el("pro-view").dataset.pane = "plans";
       layout();
-    window.addEventListener?.("resize", () => { syncModeThumb(); syncNavIndicator(); });
-    requestAnimationFrame?.(() => { syncModeThumb(); syncNavIndicator(); });
       el("back-to-plan").focus();
     };
     el("back-to-plan").onclick = () => showDetail();

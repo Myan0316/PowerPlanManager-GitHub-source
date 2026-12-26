@@ -89,8 +89,13 @@ window.monitorCpuHistory = (() => {
   const kpiMin = document.getElementById("cpu-kpi-min");
   const hoverLine = document.getElementById("monitor-cpu-history-hover-line");
   const tooltip = document.getElementById("monitor-cpu-history-tooltip");
+  const coresGrid = document.getElementById("monitor-cpu-cores-grid");
+  const viewSwitch = document.getElementById("cpu-view-switch");
   const plotSvg = chart?.querySelector?.("svg");
   const svg = "http://www.w3.org/2000/svg";
+  const WINDOW_MS = 60000;
+  let cpuViewMode = "overall";
+  let perCoreHist = [];
   const labels = {
     waiting: "等待本次打开后的有效读数。",
     missing: "当前没有有效 CPU 读数，未补入旧值。",
@@ -100,6 +105,86 @@ window.monitorCpuHistory = (() => {
     unverified: "读数不一致，已清空本次记录。",
   };
   let scope, reducer = createMonitorCpuHistory(), lastPoints = [], lastCoords = [];
+
+  if (viewSwitch) {
+    viewSwitch.addEventListener("click", e => {
+      e.preventDefault();
+      e.stopPropagation();
+      const btn = e.target.closest("button[data-cpu-view]");
+      if (!btn) return;
+      cpuViewMode = btn.dataset.cpuView;
+      for (const b of viewSwitch.querySelectorAll("button")) {
+        b.setAttribute("aria-pressed", String(b === btn));
+      }
+      render(reducer.view());
+    });
+  }
+
+  // Keep panel always open (no dropdown toggle behavior)
+  const summaryEl = details.querySelector("summary");
+  if (summaryEl) {
+    summaryEl.addEventListener("click", e => {
+      e.preventDefault();
+      details.open = true;
+    });
+  }
+
+  function renderPerCoreGrid() {
+    if (!coresGrid) return;
+    if (cpuViewMode !== "cores" || !perCoreHist.length) {
+      coresGrid.hidden = true;
+      return;
+    }
+    coresGrid.hidden = false;
+    if (coresGrid.children.length !== perCoreHist.length) {
+      coresGrid.replaceChildren(...perCoreHist.map((_, idx) => {
+        const cell = document.createElement("div");
+        cell.className = "tm-core-cell";
+        cell.innerHTML = `<span class="tm-core-id">CPU ${idx}</span><b class="tm-core-val">0%</b>
+          <svg viewBox="0 0 60 30" preserveAspectRatio="none">
+            <path class="tm-core-grid" vector-effect="non-scaling-stroke" d="M0 10H60 M0 20H60 M20 0V30 M40 0V30"/>
+            <path class="tm-core-area" d=""/>
+            <path class="tm-core-line" vector-effect="non-scaling-stroke" d=""/>
+          </svg>`;
+        return cell;
+      }));
+    }
+    const maxPts = 30;
+    for (let i = 0; i < perCoreHist.length; i++) {
+      const hist = perCoreHist[i];
+      const cell = coresGrid.children[i];
+      const latest = hist.length ? hist[hist.length - 1] : 0;
+      cell.querySelector(".tm-core-val").textContent = Math.round(latest) + "%";
+      if (hist.length >= 2) {
+        const lineD = hist.map((v, k) => {
+          const x = 60 - ((hist.length - 1 - k) / (maxPts - 1)) * 60;
+          const y = 29 - (Math.max(0, Math.min(100, v)) / 100) * 27;
+          return (k ? "L" : "M") + x.toFixed(1) + " " + y.toFixed(1);
+        }).join(" ");
+        const firstX = 60 - ((hist.length - 1) / (maxPts - 1)) * 60;
+        cell.querySelector(".tm-core-line").setAttribute("d", lineD);
+        cell.querySelector(".tm-core-area").setAttribute("d", `${lineD} L60 29 L${firstX.toFixed(1)} 29 Z`);
+      }
+    }
+  }
+
+  async function samplePerCore() {
+    const api = window.pywebview?.api;
+    if (!api?.get_per_core_utilization) return;
+    try {
+      const res = await api.get_per_core_utilization();
+      const arr = res?.per_core;
+      if (!Array.isArray(arr) || !arr.length) return;
+      if (perCoreHist.length !== arr.length) {
+        perCoreHist = arr.map(() => []);
+      }
+      for (let i = 0; i < arr.length; i++) {
+        perCoreHist[i].push(arr[i]);
+        if (perCoreHist[i].length > 30) perCoreHist[i].shift();
+      }
+      if (cpuViewMode === "cores") renderPerCoreGrid();
+    } catch {}
+  }
   const comparisonOpen = () => page.dataset.comparisonOpen === "true";
   const shown = () => !!scope && !page.hidden && !comparisonOpen() &&
     window.desktopVisible !== false && !document.hidden && document.hasFocus?.() !== false;
@@ -144,23 +229,32 @@ window.monitorCpuHistory = (() => {
   function renderChart(points) {
     lastPoints = points;
     const coords = projectMonitorCpuHistory(points);
-    lastCoords = coords;
-    chart.hidden = !points.length;
+    // Right-aligned 60s Task Manager scrolling coordinates for line & area
+    const latestAt = points.length ? points.at(-1).at : 0;
+    const scrollCoords = points.map(({at, value}) => {
+      const age = Math.max(0, Math.min(WINDOW_MS, latestAt - at));
+      return {
+        x: 316 - (age / WINDOW_MS) * 312,
+        y: 53 - (46 * value) / 100,
+      };
+    });
+    lastCoords = scrollCoords;
+    chart.hidden = !points.length || cpuViewMode === "cores";
     single.hidden = points.length !== 1;
     lastTime.hidden = points.length < 2;
     writeTime(firstTime, points[0]);
     writeTime(lastTime, points.length > 1 ? points.at(-1) : null);
     if (linePath && areaPath) {
-      if (coords.length >= 2) {
-        const lineD = coords.map((c, i) => (i ? "L" : "M") + c.x.toFixed(2) + " " + c.y.toFixed(2)).join(" ");
+      if (scrollCoords.length >= 2) {
+        const lineD = scrollCoords.map((c, i) => (i ? "L" : "M") + c.x.toFixed(2) + " " + c.y.toFixed(2)).join(" ");
         linePath.setAttribute("d", lineD);
-        areaPath.setAttribute("d", `${lineD} L${coords.at(-1).x.toFixed(2)} 53 L${coords[0].x.toFixed(2)} 53 Z`);
+        areaPath.setAttribute("d", `${lineD} L${scrollCoords.at(-1).x.toFixed(2)} 53 L${scrollCoords[0].x.toFixed(2)} 53 Z`);
       } else {
         linePath.setAttribute("d", "");
         areaPath.setAttribute("d", "");
       }
     }
-    if (!coords.length) clearHover();
+    if (!scrollCoords.length) clearHover();
     marks.replaceChildren(...coords.map(({x, y}) => {
       const dot = document.createElementNS(svg, "path");
       dot.setAttribute("vector-effect", "non-scaling-stroke");
@@ -196,28 +290,26 @@ window.monitorCpuHistory = (() => {
   function render({points, state}) {
     details.hidden = !shown();
     if (details.hidden) details.open = false;
+    else details.open = true;
     // No live region for every sample. Preserve focus on the native summary
     // and scrollable list while the text rows update without animation.
     status.textContent = labels[state] ?? (state === "duplicate"
       ? "尚无新样本 · 现有 " + points.length + " 条"
       : points.length + " 条 · Windows 系统计时（单处理器组）");
     if (livePill) {
-      if (points.length && !details.hidden) {
-        livePill.textContent = points.at(-1).value.toFixed(1) + "%";
-        livePill.hidden = false;
-      } else {
-        livePill.hidden = true;
-      }
+      livePill.hidden = true;
     }
     if (details.hidden || !details.open || !points.length) {
       renderKpis([]);
       renderChart([]);
+      if (coresGrid) coresGrid.hidden = true;
       list.replaceChildren();
       list.hidden = true;
       return;
     }
     renderKpis(points);
     renderChart(points);
+    renderPerCoreGrid();
     list.replaceChildren(...points.slice().reverse().map(point => {
       const item = document.createElement("li"), stamp = document.createElement("time");
       item.style.setProperty("--pct", Math.min(100, Math.max(0, point.value)).toFixed(1) + "%");
@@ -233,7 +325,8 @@ window.monitorCpuHistory = (() => {
     // ticket. A reply from before the reset cannot seed the new list.
     if (scope) scope = {...scope};
     reducer = createMonitorCpuHistory();
-    details.open = false;
+    perCoreHist = [];
+    details.open = shown();
     render(reducer.view());
   }
 
@@ -250,6 +343,7 @@ window.monitorCpuHistory = (() => {
 
   function observe(ticket, data) {
     if (!ticket || ticket.scope !== scope || !shown()) return;
+    samplePerCore();
     render(reducer.observe(data, Date.now(), ticket.started));
   }
 
