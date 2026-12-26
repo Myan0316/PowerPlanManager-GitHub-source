@@ -33,6 +33,38 @@ class MonitorLifecycleTests(unittest.TestCase):
         self.assertEqual(temps["system.thermal_zone"]["value"], 55)
         self.assertIsNone(temps["cpu.package"]["value"])
 
+    def test_desktop_samples_in_tray_and_restores_history_before_live_read(self):
+        sampled = threading.Event()
+        readings = iter([6000, 8000, 10000])
+
+        def sample():
+            at = next(readings)
+            sampled.set()
+            return {**self.reading, "sampledAt": at, "cpuHistoryBasis": "single_group_system_times"}
+
+        self.monitor.sample.side_effect = sample
+        self.api.pause_hardware(1, self.session)
+        self.api._display_changed(False)
+        self.api._start_realtime_monitor()
+        try:
+            self.api._start_realtime_monitor()
+            self.assertTrue(sampled.wait(3))
+            sampled.clear()
+            self.assertTrue(sampled.wait(4))
+            self.assertIsNone(self.api.hardware_status(2, self.session))
+            self.api._display_changed(True)
+            session = self.api.begin_hardware()
+            payload = self.api.hardware_status(1, session)
+            self.assertEqual([p["at"] for p in payload["cpuHistory"]], [6000, 8000])
+            self.assertEqual(payload["cpuHistory"][0]["metrics"][0]["target"], "cpu.total")
+            self.api.pause_hardware(2, session)
+            self.monitor.close.assert_not_called()
+            self.open_monitor.assert_called_once()
+        finally:
+            self.api._shutdown()
+        self.assertFalse(self.api._monitor_worker.is_alive())
+        self.monitor.close.assert_called_once()
+
     def test_stale_sampler_exposes_no_verified_desktop_values(self):
         with patch("desktop.app.api.time.time_ns", return_value=15_001_000_000):
             sample = self.api.hardware_status(1, self.session)

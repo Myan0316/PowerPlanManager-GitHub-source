@@ -437,10 +437,10 @@ const preferences = (() => {
   }
 
   function monitorInfo() {
-    body().append(element("h4", "前台按需采样"),
-      element("p", "在专业模式打开“硬件监控”后约每 2 秒更新一次。离开页面、最小化、锁屏或收入托盘时停止。"),
+    body().append(element("h4", "实时监控"),
+      element("p", "桌面应用启动后约每 2 秒采样一次。切换页面、最小化或收入托盘后仍会采样，退出应用后停止。"),
       element("p", "可读取 Windows 提供的供电、电池、CPU、GPU 和热区数据。部分显卡读数取决于本机驱动和访问权限。"),
-      element("p", "本版不安装监控驱动，不在后台记录历史。应用自动切换使用独立的进程检查。", "muted"));
+      element("p", "最近 2 分钟的 CPU 利用率趋势只保留在内存中。应用不会安装监控驱动。", "muted"));
   }
 
   function timingDetails() {
@@ -590,6 +590,7 @@ const preferences = (() => {
     narrow.addEventListener("change", () => {
       if (!dialog().open || !data) return;
       if (!tab && !narrow.matches) navigate("general", true);
+      else if (!narrow.matches) requestAnimationFrame(syncSettingsIndicator);
       el("settings-title").textContent = narrow.matches && tab ? titles[tab] : "设置";
     });
   }

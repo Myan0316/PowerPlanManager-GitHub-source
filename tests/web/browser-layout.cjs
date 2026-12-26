@@ -485,7 +485,7 @@ fs.mkdirSync(out,{recursive:true});
 
     await page.evaluate(()=>document.documentElement.dataset.dark='false');
     await page.setViewportSize({width:1000,height:700});
-    await page.getByRole('button',{name:'高级设置',exact:true}).click();
+    await page.getByRole('button',{name:'打开高级参数编辑器',exact:true}).click();
     const rows=page.locator('#setting-list .parameter-row');
     const loadEditor=()=>page.waitForFunction(()=>document.querySelector('#setting-count').textContent==='18 项' &&
       !document.querySelector('#setting-list').hasAttribute('aria-busy'));
@@ -520,7 +520,7 @@ fs.mkdirSync(out,{recursive:true});
     await second().locator('[data-side=dc]').fill('22');
     await page.locator('#back-editor').click();
     await page.locator('#more-tools').click();
-    await page.locator('[data-tool=visibility]').click();
+    await page.locator('#tools-menu [data-tool=visibility]').click();
     await page.locator('#panel').waitFor({state:'visible'});
     await page.locator('#vis-search').fill('验证列表');
     await page.locator('#vis-list button').first().waitFor({state:'visible'});
@@ -696,6 +696,18 @@ fs.mkdirSync(out,{recursive:true});
     assert.equal(await page.locator('#more-tools').isVisible(),true);
     report.checks.push('tools remain reachable from the single-pane plan list');
     await page.locator('#mode-normal').click();
+    await page.getByRole('button',{name:'辅助定制'}).click();
+    const assistantPanel = page.locator('#panel[open]');
+    assert.deepEqual(await assistantPanel.evaluate(dialog => [
+      getComputedStyle(dialog).animationName,
+      getComputedStyle(dialog, '::backdrop').animationName,
+    ]), ['ppm-dialog-enter', 'ppm-backdrop-enter']);
+    await assistantPanel.evaluate(dialog => Promise.all(dialog.getAnimations().map(animation => animation.finished)));
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.getElementById('panel').open);
+    assert.equal(await page.locator('#panel').evaluate(dialog =>
+      !CSS.supports('overlay: auto') || getComputedStyle(dialog).pointerEvents === 'none'
+    ), true);
     await page.getByRole('button',{name:'辅助定制'}).click();
     const checkDraft=page.getByRole('button',{name:'核对并预览'});
     const localParameter=page.getByRole('combobox',{name:'要调整的参数'});

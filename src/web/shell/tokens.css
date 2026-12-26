@@ -1,8 +1,8 @@
 /* Unified design tokens: Obsidian Dark (电竞深色) & Fluent Light (浅色). */
 :root {
   /* Motion */
-  --dur-fast: 120ms;
-  --dur-base: 200ms;
+  --dur-fast: 140ms;
+  --dur-base: 180ms;
   --dur-slow: 320ms;
   --ease-out: cubic-bezier(.2, .8, .2, 1);
   --ease-in: cubic-bezier(.4, 0, 1, 1);
@@ -174,63 +174,24 @@ input[type="checkbox"]:not(.toggle):disabled {
   input[type="checkbox"]:not(.toggle)::after { display: none; }
 }
 
-/* Smooth View Transitions for Normal <-> Pro mode switches. */
+/* Native dialogs manage focus immediately. Only their painted surface moves. */
 @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
-  ::view-transition-old(root) {
-    animation: var(--dur-fast) var(--ease-in) both ppm-vt-out;
-  }
-  ::view-transition-new(root) {
-    animation: var(--dur-slow) var(--ease-out) both ppm-vt-in;
-  }
-  @keyframes ppm-vt-out {
-    to { opacity: 0; transform: translateY(-4px); }
-  }
-  @keyframes ppm-vt-in {
-    from { opacity: 0; transform: translateY(8px); }
+  dialog[open] { animation: ppm-dialog-enter 210ms var(--ease-out); }
+  dialog[open]::backdrop { animation: ppm-backdrop-enter 180ms ease-out; }
+  @keyframes ppm-dialog-enter {
+    from { opacity: 0; transform: translateY(9px) scale(.98); }
     to { opacity: 1; transform: none; }
   }
+  @keyframes ppm-backdrop-enter { from { opacity: 0; } }
 
-  /* Dialog enter + exit transitions (allow-discrete + @starting-style). */
-  dialog {
-    opacity: 0;
-    transform: scale(.97) translateY(6px);
-    transition: opacity var(--dur-fast) var(--ease-in),
-                transform var(--dur-fast) var(--ease-in),
-                overlay var(--dur-fast) allow-discrete,
-                display var(--dur-fast) allow-discrete;
-  }
-  dialog[open] {
-    opacity: 1;
-    transform: none;
-    transition-duration: var(--dur-base);
-    transition-timing-function: var(--ease-out);
-  }
-  @starting-style {
-    dialog[open] {
+  /* Retain the top layer only for painting the exit on supporting WebView2 builds. */
+  @supports (overlay: auto) and (transition-behavior: allow-discrete) {
+    dialog:not([open]), dialog:not([open])::backdrop {
+      pointer-events: none;
       opacity: 0;
-      transform: scale(.97) translateY(6px);
+      transition: opacity 160ms ease-in, transform 160ms ease-in,
+        display 160ms allow-discrete, overlay 160ms allow-discrete;
     }
-  }
-  dialog::backdrop {
-    background: rgb(0 0 0 / 0);
-    transition: background-color var(--dur-base) var(--ease-out),
-                overlay var(--dur-base) allow-discrete,
-                display var(--dur-base) allow-discrete;
-  }
-  dialog[open]::backdrop {
-    background: rgb(10 14 24 / .46);
-  }
-  @starting-style {
-    dialog[open]::backdrop {
-      background: rgb(0 0 0 / 0);
-    }
-  }
-}
-
-@media (prefers-reduced-motion: reduce), (forced-colors: active) {
-  ::view-transition-group(*),
-  ::view-transition-old(*),
-  ::view-transition-new(*) {
-    animation: none !important;
+    dialog:not([open]) { position: fixed; transform: translateY(5px) scale(.99); }
   }
 }

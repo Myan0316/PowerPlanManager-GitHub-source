@@ -551,7 +551,8 @@ function geometry(scale) {
       const wheelEditor = async () => {
         // Scroll over a visible bit of the header, filters, pager or footer,
         // not over the nested row list, which has its own scroll position.
-        const point = await editor.evaluate(n => {
+        const point = await editor.evaluate(async n => {
+          await Promise.allSettled(n.getAnimations().map(a => a.finished));
           const r = n.getBoundingClientRect(), x = r.left + r.width / 2;
           for (let y = r.top + 4; y < r.bottom - 3; y += 3) {
             const hit = document.elementFromPoint(x,y);
@@ -561,7 +562,22 @@ function geometry(scale) {
         });
         assert.ok(point,`editor chrome is not exposed at ${width}×${height}`);
         await page.mouse.move(point.x,point.y);
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        // Chromium may latch the first wheel event onto the preceding scroll
+        // region after keyboard paging. Retarget a second gesture if necessary.
         await page.mouse.wheel(0,600);
+        const atEnd = () => {
+          const n = el("editor-view");
+          return n.scrollTop >= n.scrollHeight - n.clientHeight - 1;
+        };
+        try {
+          await page.waitForFunction(atEnd, null, {timeout:500});
+        } catch (error) {
+          if (error.name !== "TimeoutError") throw error;
+          await page.mouse.move(point.x+2,point.y);
+          await page.mouse.wheel(0,600);
+          await page.waitForFunction(atEnd);
+        }
       };
       const checkFocus = async locator => {
         assert.equal(await locator.evaluate(n=>n===document.activeElement && n.matches(":focus-visible")),true);
@@ -599,12 +615,7 @@ function geometry(scale) {
         await page.keyboard.press("Control+a");
         await page.keyboard.type("31");
         assert.equal(await save.isEnabled(),true);
-        const prior = await editor.evaluate(n=>n.scrollTop);
         await wheelEditor();
-        await page.waitForFunction(old => {
-          const n = el("editor-view");
-          return n.scrollTop > old && n.scrollTop >= n.scrollHeight - n.clientHeight - 1;
-        },prior);
         await clickAt(save);
         await page.locator("#draft-review[open]").waitFor();
         assert.match(await page.locator("#draft-changes").textContent(),/设置选项 11.*31/);
@@ -660,6 +671,29 @@ function geometry(scale) {
     await smoke.close();
     report.checks.push("packaged hidden read-only bridge supports dashboard boot and a fresh refresh");
 
+    const switching = await testPage();
+    try {
+      await switching.setViewportSize({width:1080,height:760});
+      await switching.emulateMedia({reducedMotion:"no-preference",forcedColors:"none"});
+      await switching.click("#mode-pro");
+      await switching.click("#workspace-nav [data-workspace=plans]");
+      await switching.locator("#plans button").nth(1).click();
+      const actions = switching.locator(".plan-primary-actions");
+      const editor = actions.locator("[data-tool=advanced]");
+      const initial = await editor.boundingBox();
+      await switching.click("#activate");
+      await switching.waitForFunction(() => el("activate").hidden && !busy);
+      await actions.evaluate(node => Promise.all(node.getAnimations().map(a => a.finished)));
+      const final = await editor.boundingBox();
+      assert.ok(final.width > initial.width && final.x < initial.x);
+      assert.equal(final.x, (await actions.boundingBox()).x);
+      assert.equal(final.x + final.width, initial.x + initial.width);
+      assert.equal(await switching.locator("#message").textContent(), "");
+      assert.equal(await switching.locator("#state").textContent(), "");
+    } finally {
+      await switching.close();
+    }
+
     const motion = await testPage();
     try {
       await motion.setViewportSize({width:364,height:361});
@@ -694,7 +728,7 @@ function geometry(scale) {
         assert.deepEqual(await panel.evaluate(node => {
           const css = getComputedStyle(node);
           return [node.open,node.contains(document.activeElement),css.animationName,css.animationDuration,css.animationIterationCount];
-        }),[true,true,enabled ? "ppm-local-panel-enter" : "none",enabled ? "0.12s" : "0s","1"]);
+        }),[true,true,enabled ? "ppm-dialog-enter" : "none",enabled ? "0.21s" : "0s","1"]);
         await motion.keyboard.press("Escape");
         await motion.waitForFunction(() => !el("panel").open && document.activeElement === el("live-plan"));
       }
@@ -804,7 +838,7 @@ function geometry(scale) {
         if (forcedColors === "active") {
           assert.equal(await ruleSwitch.evaluate(n => getComputedStyle(n,"::before").display),"none");
         } else {
-          await motion.waitForFunction(() => new DOMMatrix(getComputedStyle(el("rule-enabled"),"::before").transform).m41 === 18);
+          await motion.waitForFunction(() => new DOMMatrix(getComputedStyle(el("rule-enabled"),"::before").transform).m41 === 17);
         }
         await motion.keyboard.press("Space");
         assert.equal(await ruleSwitch.isChecked(),false);
@@ -1145,7 +1179,7 @@ function geometry(scale) {
     assert.equal(await read("samples"),0);
     const primaryNav = p.getByRole("navigation", {name:"专业模式导航"});
     assert.deepEqual(await primaryNav.getByRole("button").allTextContents(),
-      ["概览","电源计划","应用规则","硬件监控","进程工具","设置"]);
+      ["概览","电源计划","应用规则","实时监控","进程工具"]);
     assert.equal(await primaryNav.getByRole("button", {name:"概览"}).getAttribute("aria-current"),"page");
     assert.equal(await primaryNav.evaluate(n => n.getBoundingClientRect().right <=
       document.getElementById("pro-overview").getBoundingClientRect().left),true);
@@ -1164,7 +1198,7 @@ function geometry(scale) {
     assert.equal(await p.locator("#overview-rule-label").textContent(),"关闭");
     const configureOverview = p.getByRole("button", {name:/^设置自动切换/});
     await configureOverview.waitFor();
-    assert.equal(await configureOverview.getByText("设置自动切换",{exact:true}).isVisible(),true);
+    assert.equal(await configureOverview.getByText("自动切换已关闭",{exact:true}).isVisible(),true);
     await primaryNav.getByRole("button", {name:"电源计划"}).click();
     await p.locator("#plans").getByRole("button", {name:/工作室/}).click();
     await primaryNav.getByRole("button", {name:"概览"}).click();
@@ -1198,20 +1232,48 @@ function geometry(scale) {
     await click("#close-panel");
     await primaryNav.getByRole("button", {name:"应用规则"}).click();
     await p.getByRole("heading", {name:"应用规则", exact:true}).waitFor();
-    await p.getByRole("button", {name:"打开规则设置"}).click();
+    await p.getByRole("button", {name:"编辑自动切换规则"}).click();
     await p.locator("#settings #rule-runtime").waitFor({state:"visible"});
     await click("#settings-close");
-    await p.getByRole("button", {name:"查看生效原因"}).click();
+    await p.getByRole("button", {name:"完整生效原因"}).click();
     await p.getByRole("dialog", {name:"当前计划与自动切换"}).waitFor();
     await click("#close-panel");
     await p.setViewportSize({width:420,height:460});
+    await p.evaluate(() => {
+      fixture.processSamples = [];
+      api.list_process_metrics = () => new Promise(resolve => fixture.processSamples.push(resolve));
+    });
     await primaryNav.getByRole("button", {name:"进程工具"}).click();
     await p.getByRole("button", {name:"读取应用进程信息"}).waitFor();
     assert.equal(await primaryNav.evaluate(n => n.scrollWidth <= n.clientWidth &&
       n.getBoundingClientRect().bottom <= document.getElementById("pro-processes").getBoundingClientRect().top),true);
     await checkFrame("narrow professional tools navigation");
+    await p.waitForFunction(() => fixture.processSamples.length === 1);
+    await primaryNav.getByRole("button", {name:"概览"}).click();
+    await primaryNav.getByRole("button", {name:"进程工具"}).click();
+    await p.waitForFunction(() => fixture.processSamples.length === 2);
+    await p.evaluate(() => {
+      const sample = name => ({status:"available", processes:[{pid:123,name,cpu:12,memory_mb:100,threads:4}]});
+      fixture.processSamples[1](sample("current.exe"));
+      fixture.processSamples[0](sample("stale.exe"));
+    });
+    await p.locator("#pa-tbody").getByText("current.exe", {exact:true}).waitFor();
+    assert.doesNotMatch(await p.locator("#pa-tbody").textContent(), /stale.exe/);
+    for (const [width,height] of [[364,361], [604,301], [840,500], [841,500], [924,581]]) {
+      await p.setViewportSize({width,height});
+      await p.locator(".pa-grp-list .pa-grp").first().waitFor();
+      assert.equal(await p.evaluate(() => {
+        const page = el("pro-processes"), nav = el("workspace-nav");
+        const entries = [...nav.querySelectorAll("[data-workspace]")];
+        return page.scrollWidth <= page.clientWidth + 1 &&
+          [".pa-grp-list", ".pa-tbl-wrap", ".pa-detail"].every(selector =>
+            page.querySelector(selector).clientHeight >= 36) &&
+          (innerWidth > 840 || (entries.every(b => b.offsetTop === entries[0].offsetTop) &&
+            !nav.querySelector(".nav-indicator")?.offsetWidth));
+      }),true,"process tools and navigation at " + width);
+    }
     await p.setViewportSize({width:924,height:581});
-    await primaryNav.getByRole("button", {name:"设置",exact:true}).click();
+    await p.locator("header").getByRole("button", {name:"设置",exact:true}).click();
     await p.getByRole("dialog", {name:"设置"}).waitFor();
     await click("#settings-close");
     assert.equal(await read("samples"),0);
@@ -1239,7 +1301,7 @@ function geometry(scale) {
     await p.waitForFunction(previous => fixture.pauses > previous, priorPauses);
     assert.equal(await p.evaluate(()=>document.activeElement.id),"show-monitor");
     const pausesFromSidebar = await read("pauses");
-    await primaryNav.getByRole("button", {name:"硬件监控", exact:true}).click();
+    await primaryNav.getByRole("button", {name:"实时监控", exact:true}).click();
     await p.locator("#monitor .hardware-gpu").first().waitFor({state:"visible"});
     await primaryNav.getByRole("button", {name:"概览"}).click();
     await p.locator("#monitor-view").waitFor({state:"hidden"});
@@ -1709,7 +1771,7 @@ function geometry(scale) {
     await click("#back-editor");
     if (await p.locator("#browse-plans").isVisible()) await click("#browse-plans");
     await click("#more-tools");
-    await click('[data-tool=visibility]');
+    await click('#tools-menu [data-tool=visibility]');
     await idle();
     await p.setViewportSize({width:364,height:361});
     await p.locator("#vis-search").fill("设置选项");

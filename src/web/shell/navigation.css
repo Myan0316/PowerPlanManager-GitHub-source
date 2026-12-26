@@ -104,12 +104,12 @@ main > footer { grid-area: status; }
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto auto minmax(0, 1fr) auto;
   }
-  #workspace-nav { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); padding: 4px; }
+  #workspace-nav { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 2px; padding: 4px; }
   #workspace-nav button { font-size: .93rem; min-height: 30px; text-align: center; padding: 3px; }
   #workspace-nav button[aria-current="page"] { box-shadow: inset 0 -2px var(--accent); }
 }
 @media (max-width: 480px) {
-  #workspace-nav { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2px; }
+  #workspace-nav button { padding-inline: 1px; font-size: 12px; white-space: nowrap; }
   .workspace-tasks { grid-template-columns: minmax(0, 1fr); gap: 8px; }
   .workspace-task { padding: 10px; }
 }

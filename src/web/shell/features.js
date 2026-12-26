@@ -396,11 +396,12 @@ function showHardware(data) {
     for (const part of valueNodes) {
       val.append(typeof part === "string" ? document.createTextNode(part) : part);
     }
-    card.append(top, val);
-    if (pct !== undefined) card.append(makeBar(pct, barTone));
+    val.title = val.textContent;
+    card.append(top, val, makeBar(pct, barTone));
     if (subLeft || subRight) {
       const sub = element("div", "", "kpi-sub");
       sub.append(element("span", subLeft), element("span", subRight));
+      sub.title = [subLeft, subRight].filter(Boolean).join(" · ");
       card.append(sub);
     }
     if (note) card.append(element("div", note, "hardware-note"));
@@ -430,7 +431,7 @@ function showHardware(data) {
     className: "hardware-cpu",
   });
 
-  // 2. GPU 状态（保留严格读数核对，合并重复未关联 PDH 占位卡）
+  // Keep each observation and its provider separate, even when adapters may overlap.
   const nvidia = "nvidia.nvml", pdh = "windows.pdh_gpu_engine";
   const gpuFields = [
     ["usage", "%", "%", 0, 100, [
@@ -481,7 +482,7 @@ function showHardware(data) {
 
   if (parsedGpus.length) {
     const primary = parsedGpus.find(g => g.isNvml) || parsedGpus.find(g => g.hasRichTelemetry) || parsedGpus[0];
-    const extras = parsedGpus.filter(g => g !== primary);
+
     const u = primary.fields.usage;
     const t = primary.fields.temperature;
     const c = primary.fields.clock;
@@ -500,22 +501,19 @@ function showHardware(data) {
     const leftParts = [];
     if (c && !c.unverified) leftParts.push(c.value.toFixed(0) + " MHz");
     if (w && !w.unverified) leftParts.push(w.value.toFixed(1) + " W");
-    const srcLabel = [...primary.sources][0] || "GPU 读数";
-    const dupCount = extras.length;
+    const srcLabel = [...primary.sources].join(" / ");
     const shortName = primary.name.replace(/^NVIDIA\s+GeForce\s+/i, "").replace(/^AMD\s+Radeon(?:\(TM\))?\s+/i, "");
     makeKpiCard({
       title: "GPU 状态",
       badge: shortName,
       valueNodes: gpuValNodes,
-      pct: u && !u.unverified ? u.value : (t && !t.unverified ? t.value : 0),
+      pct: u?.value,
       barTone: "ok",
       subLeft: leftParts.length ? leftParts.join(" · ") : (t?.unverified ? "温度无法核对" : "频率/功耗未提供"),
       subRight: srcLabel,
-      className: "hardware-gpu",
+      className: parsedGpus.length > 1 ? "gpu-summary" : "hardware-gpu",
+      note: parsedGpus.length === 1 && primary.duplicate ? primary.note || "可能重复" : "",
     });
-    if (dupCount && lines.at(-1)) {
-      lines.at(-1).title = `${primary.name}（已合并 ${dupCount} 路未关联 Windows PDH 读数）`;
-    }
   } else {
     makeKpiCard({
       title: "GPU 状态",
@@ -539,21 +537,21 @@ function showHardware(data) {
   if (cpuTemperature != null) {
     tempValNodes.push(element("b", cpuTemperature.toFixed(1)), element("small", " ℃"));
     tempPct = cpuTemperature;
-    tempSubLeft = "CPU 封装温度";
+    tempSubLeft = "处理器封装";
     tempSubRight = zone != null ? "热区 " + zone.toFixed(1) + " ℃" : "可信传感器";
   } else if (zone != null) {
     tempValNodes.push(element("b", zone.toFixed(1)), element("small", " ℃"));
     tempPct = zone;
-    tempSubLeft = "Windows 系统热区";
-    tempSubRight = "非 CPU 核心温度";
+    tempSubLeft = "CPU 封装温度";
+    tempSubRight = "暂无可信封装温度";
   } else {
     tempValNodes.push(element("span", "设备未提供", "kpi-na"));
     tempSubLeft = data.thermalNote || "ACPI 热区未提供";
     tempSubRight = "暂无可信封装温度";
   }
   makeKpiCard({
-    title: "温度传感",
-    badge: cpuTemperature != null ? "CPU 封装" : "ACPI 热区",
+    title: cpuTemperature != null ? "CPU 封装温度" : zone != null ? "系统热区" : "温度传感",
+    badge: cpuTemperature != null ? "处理器" : zone != null ? "ACPI" : "未读取",
     valueNodes: tempValNodes,
     pct: tempPct,
     barTone: "warn",
@@ -570,17 +568,39 @@ function showHardware(data) {
   const pwrValNodes = [element("b", activePlan || (power === "ac" ? "接通电源" : power === "battery" ? "使用电池" : "待核对"), "kpi-plan-name")];
   const batRight = charge != null
     ? ("电量 " + charge.toFixed(0) + "%" + (data.rate != null ? " · " + (data.rate > 0 ? "充 " : "放 ") + Math.abs(data.rate).toFixed(1) + " W" : ""))
-    : (data.batteryNote || (power === "ac" ? "无电池 / 桌面" : "电池信息未提供"));
+    : (data.batteryNote || "电池信息未提供");
   makeKpiCard({
     title: "供电与方案",
-    badge: power === "ac" ? "桌面 / 插电" : power === "battery" ? "电池供电" : "电源",
+    badge: power === "ac" ? "插电" : power === "battery" ? "电池供电" : "电源",
     valueNodes: pwrValNodes,
-    pct: charge != null ? charge : (power === "ac" ? 100 : 0),
+    pct: charge,
     barTone: "ok",
     subLeft: powerLabel,
     subRight: batRight,
     className: "hardware-power",
   });
+  if (parsedGpus.length > 1) {
+    const labels = {usage:"占用", clock:"频率", temperature:"温度", watts:"功耗"};
+    for (const gpu of parsedGpus) {
+      const row = element("div", "", "hardware-gpu gpu-observation");
+      const name = element("b", gpu.name);
+      name.title = gpu.name;
+      row.append(name);
+      for (const [key, label] of Object.entries(labels)) {
+        const field = gpu.fields[key];
+        const cell = element("span", label + " —" + (field?.unverified ? " · 无法核对读数" : ""));
+        if (field && !field.unverified) {
+          cell.textContent = label + " " + field.value.toFixed(field.decimals) + field.displayUnit;
+          const kind = key !== "usage" ? "" : field.source === "NVIDIA NVML" ? "（内核执行时段）" :
+            field.source === "Windows PDH" ? "（最忙引擎）" : "";
+          cell.append(element("small", " · " + field.source + kind, "hardware-source"));
+        }
+        row.append(cell);
+      }
+      if (gpu.duplicate || gpu.note) row.append(element("span", gpu.note || "可能重复", "hardware-note"));
+      lines.push(row);
+    }
+  }
   if (Number.isFinite(data.sampleMs)) {
     if (data.cold) sessionTimings.monitorStart = data.sampleMs;
     sessionTimings.monitorLatest = data.sampleMs;
@@ -654,11 +674,11 @@ function syncMonitor() {
     sampleHardware(monitorGeneration);
   } else {
     const stamp = el("sample-time");
-    stamp.textContent = "已暂停";
+    stamp.textContent = "后台采样中";
     stamp.title = "";
     // The visible window may only have lost focus. With polling and the
     // expiry timer suspended, don't leave the last numbers on screen.
-    el("monitor").textContent = "监控已暂停，继续查看时会读取新数据。";
+    el("monitor").textContent = "返回此窗口后将显示最新读数。";
     api?.pause_hardware?.(monitorGeneration, monitorSession).catch(() => {});
   }
 }

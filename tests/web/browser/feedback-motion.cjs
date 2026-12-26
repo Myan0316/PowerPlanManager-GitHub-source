@@ -126,7 +126,7 @@ function installBridge() {
       const back = p.locator("#back-to-plan");
       if (await back.isVisible()) await press("#back-to-plan");
       await press("#manage-plan");
-      await press("[data-tool=copy]");
+      await press("#management [data-tool=copy]");
       await waitIdle();
       assert.equal(await change().count(), 1);
       const receipt = await p.locator("#message").textContent();

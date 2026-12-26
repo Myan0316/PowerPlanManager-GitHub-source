@@ -153,18 +153,23 @@ function render(createdPlanId) {
   list.dataset.status = planStatus;
   list.dataset.reading = String(busy && planStatus === "loading");
   const previousScroll = list.scrollTop;
+  const nameCounts = new Map();
+  const occurrences = new Map();
+  for (const item of plans) nameCounts.set(item.name, (nameCounts.get(item.name) || 0) + 1);
   const newButtons = plans.map(item => {
     const button = document.createElement("button");
     button.append(element("span", item.name, "plan-label"));
     button.dataset.art = standardPlans[item.id]?.art ?? "custom";
     button.dataset.id = item.id;
     button.title = item.name;
-    const twins = plans.filter(p => p.name === item.name);
-    if (twins.length > 1) button.append(element("span", "同名 " + (twins.indexOf(item) + 1), "twin"));
+    const index = (occurrences.get(item.name) || 0) + 1;
+    occurrences.set(item.name, index);
+    const twin = nameCounts.get(item.name) > 1 ? "同名 " + index : "";
+    if (twin) button.append(element("span", twin, "twin"));
     button.append(element("span", "", "plan-drafts"));
     button.disabled = busy;
     button.setAttribute("aria-pressed", String(item.id === selected));
-    button.setAttribute("aria-label", item.name + (twins.length > 1 ? "，同名 " + (twins.indexOf(item) + 1) : "") +
+    button.setAttribute("aria-label", item.name + (twin ? "，" + twin : "") +
       (parameters.count(item.id) ? "，有 " + parameters.count(item.id) + " 项修改" : "") +
       (item.id === active?.id ? "，当前启用" : "") +
       (item.id === selected ? "，正在查看" : ""));
@@ -190,7 +195,6 @@ function render(createdPlanId) {
   }
   filterPlans();
   list.scrollTop = previousScroll;
-  requestAnimationFrame?.(syncPlansIndicator);
   if (createdPlanId && matchMedia("(prefers-reduced-motion: no-preference) and (forced-colors: none)").matches) {
     const row = [...list.children].find(button => button.dataset.id === createdPlanId);
     if (row?.checkVisibility?.()) {
@@ -206,15 +210,12 @@ function render(createdPlanId) {
   el("state").dataset.active = String(isActive);
   el("guid").textContent = plan?.id ?? "—";
   for (const setting of ["display", "sleep"]) {
-    const values = plan?.timeouts[setting];
-    el(setting + "-row").hidden = !values || (values.ac == null && values.dc == null);
+    const values = plan?.timeouts?.[setting];
     for (const source of ["ac", "dc"]) {
       const cell = el(setting + "-" + source);
       const seconds = values?.[source];
       const label = values ? duration(seconds) : "—";
       cell.textContent = label;
-      const mirror = el(setting + "-" + source + "-mirror");
-      if (mirror) mirror.textContent = label;
       if (seconds > 0 && label.length > 8 && window.workspace) {
         const two = n => String(n).padStart(2, "0");
         const short = element("span", [Math.floor(seconds / 3600), two(Math.floor(seconds / 60) % 60),
@@ -226,7 +227,7 @@ function render(createdPlanId) {
     }
   }
   el("state").textContent = plan
-    ? (isActive ? "✓ 已启用" :
+    ? (isActive ? "" :
       planStatus === "ready" ? "未启用 · 正在查看" : "当前启用状态未确认 · 正在查看")
     : "—";
   el("activate").hidden = isActive;
@@ -292,7 +293,8 @@ async function update(activate = false, reconcile = true, menuActive, target = s
   if (!activate) planStatus = "loading";
   render();
   const message = el("message");
-  message.textContent = activate ? "正在切换…" : "正在读取…";
+  if (activate && target === selected) el("activate").textContent = "正在切换…";
+  message.textContent = activate ? "" : "正在读取…";
   try {
     if (!activate && api.plan_overview) {
       const overview = await api.plan_overview(reconcile);
@@ -308,7 +310,7 @@ async function update(activate = false, reconcile = true, menuActive, target = s
       plans = await (activate ? api.activate(target, expected) : api.list_plans());
       planStatus = "ready";
       parameters.overview({plans, status: "ready"});
-      message.textContent = activate ? "已启用所选计划。" : "";
+      message.textContent = "";
     }
     if (!plans.some(p => p.id === selected)) {
       selected = (plans.find(p => planStatus === "ready" && p.active) ?? plans[0])?.id;

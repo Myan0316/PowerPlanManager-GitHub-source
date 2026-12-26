@@ -29,6 +29,13 @@ html, body {
   border-radius: var(--radius-l);
   background: var(--surface);
 }
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .tc-wrap.showing { animation: tray-enter 200ms var(--ease-out); }
+  @keyframes tray-enter {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: none; }
+  }
+}
 .tc-head {
   display: flex;
   align-items: center;
@@ -334,7 +341,7 @@ html, body {
   </div>
 
   <div class="tc-sampling" id="tc-sampling">
-    <span class="tc-sampling-left"><i></i><span id="tc-sampling-text">已暂停采样</span></span>
+    <span class="tc-sampling-left"><i></i><span id="tc-sampling-text">卡片已暂停刷新</span></span>
     <span class="tc-feedback" id="tc-feedback"></span>
   </div>
 </div>
@@ -530,20 +537,22 @@ async function pollOnce() {
 window.trayCardShow = function (isDark) {
   if (typeof isDark === "boolean") applyDark(isDark);
   else syncTheme();
+  document.querySelector(".tc-wrap").classList.add("showing");
   activeSession = true;
   clearTimeout(timer);
   $("tc-sampling").classList.add("on");
-  $("tc-sampling-text").textContent = "采样中 · 每秒 1 次";
+  $("tc-sampling-text").textContent = "卡片每秒刷新一次";
   requestAnimationFrame(syncPlanThumb);
   pollOnce();
 };
 
 window.trayCardHide = function () {
+  document.querySelector(".tc-wrap").classList.remove("showing");
   activeSession = false;
   clearTimeout(timer);
   timer = null;
   $("tc-sampling").classList.remove("on");
-  $("tc-sampling-text").textContent = "已停止采样";
+  $("tc-sampling-text").textContent = "卡片已暂停刷新";
   api()?.tray_card_stop_sampling?.();
 };
 

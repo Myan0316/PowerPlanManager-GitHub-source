@@ -23,6 +23,7 @@
   let groups = [];
   let coreUtil = {}; // lpIndex -> pct
   let pollTimer = null;
+  let pollGeneration = 0;
   let painting = null;
   let paintOn = true;
   let isDragging = false;
@@ -233,7 +234,6 @@
 
   function renderSide() {
     const list = $id("pa-grp-list");
-    const ind = $id("pa-grp-indicator");
     for (const old of [...list.querySelectorAll(".pa-grp")]) old.remove();
 
     const allNums = allLogicalNumbers();
@@ -247,8 +247,8 @@
 
     const applied = allProcs.filter(p => procAssignments[p.name.toLowerCase()]).length;
     $id("pa-master-note").textContent = state.optimizing
-      ? `已作用于 ${applied} 个进程`
-      : "已暂停，恢复默认";
+      ? `已分组 ${applied} 个进程`
+      : "核心优化已暂停";
 
     requestAnimationFrame(syncGroupIndicator);
   }
@@ -451,6 +451,7 @@
       tr.addEventListener("dragend", () => { isDragging = false; });
 
       tr.dataset.pid = String(p.pid);
+      tr.dataset.name = p.name;
       tbody.append(tr);
     }
 
@@ -629,12 +630,13 @@
       sub.className = "pa-sub";
       sub.textContent = arch?.status === "available"
         ? `${arch.physical_count} 物理核 · ${arch.logical_count} 逻辑处理器`
-        : "正在读取处理器拓扑…";
+        : "处理器拓扑不可用";
       head.append(h2, sub);
-      detail.append(head, buildVendorBar(), buildCoreMap(null, false));
+      detail.append(head);
+      if (arch?.sections?.length) detail.append(buildVendorBar(), buildCoreMap(null, false));
       const hint = document.createElement("p");
       hint.className = "pa-hint";
-      hint.textContent = "选择左侧分组即可编辑核心分配；也可直接把进程行拖到左侧分组上。";
+      hint.textContent = "选择分组可编辑核心分配，也可以将进程拖到对应分组。";
       detail.append(hint);
       return;
     }
@@ -920,29 +922,21 @@
       !document.hidden && window.desktopVisible !== false;
   }
 
-  async function loadInitial() {
+  async function loadInitial(generation) {
     const api = bridge();
     if (!arch && api?.get_cpu_architecture) {
       try {
-        arch = await api.get_cpu_architecture();
+        const result = await api.get_cpu_architecture();
+        if (generation !== pollGeneration) return;
+        arch = result;
       } catch {}
-    }
-    if (!arch) {
-      // Fallback when running in static browser without desktop bridge
-      arch = {
-        status: "available", vendor: "intel", brand: "桌面端连接后读取本机处理器",
-        is_x3d: false, layout_kind: "uniform", logical_count: 8, physical_count: 4, smt_active: true,
-        sections: [{
-          id: "all", label: "物理核心 · 4 核 8 线程", short_label: "全部核心", tone: "pcore",
-          cores: [0, 1, 2, 3].map(i => ({core_index: i, smt: true, efficiency_class: 0, processors: [2 * i, 2 * i + 1]})),
-        }],
-      };
     }
     if (!groups.length) {
       let saved = null;
       if (api?.load_process_groups) {
         try { saved = await api.load_process_groups(); } catch {}
       }
+      if (generation !== pollGeneration) return;
       if (saved?.groups?.length) {
         groups = saved.groups.map(g => ({
           id: String(g.id), name: String(g.name),
@@ -973,16 +967,16 @@
     }
     const applied = allProcs.filter(p => procAssignments[p.name.toLowerCase()]).length;
     $id("pa-master-note").textContent = state.optimizing
-      ? `已作用于 ${applied} 个进程`
-      : "已暂停，恢复默认";
+      ? `已分组 ${applied} 个进程`
+      : "核心优化已暂停";
   }
 
   function updateCoreChipsInPlace() {
     for (const chip of root.querySelectorAll(".pa-chip[data-lp]")) {
       const lp = Number(chip.dataset.lp);
-      const pct = coreUtil[lp] ?? 0;
-      chip.style.setProperty("--u", Math.round(pct) + "%");
-      chip.title = `逻辑处理器 ${lp} · 占用 ${pct.toFixed(0)}%`;
+      const pct = coreUtil[lp];
+      chip.style.setProperty("--u", Number.isFinite(pct) ? Math.round(pct) + "%" : "0%");
+      chip.title = "逻辑处理器 " + lp + (Number.isFinite(pct) ? " · 占用 " + pct.toFixed(0) + "%" : "");
     }
   }
 
@@ -992,7 +986,7 @@
     const tbody = $id("pa-tbody");
     const existing = [...tbody.children];
     const sameOrder = existing.length === rows.length &&
-      existing.every((tr, i) => tr.dataset.pid === String(rows[i].pid));
+      existing.every((tr, i) => tr.dataset.pid === String(rows[i].pid) && tr.dataset.name === rows[i].name);
     if (sameOrder && rows.length > 0) {
       for (let i = 0; i < rows.length; i++) {
         const p = rows[i];
@@ -1012,40 +1006,59 @@
     renderTable();
   }
 
-  async function refreshProcesses() {
+  async function refreshProcesses(generation) {
     if (!isPageVisible()) return;
     const api = bridge();
-    if (!api?.list_process_metrics) return;
+    if (!api?.list_process_metrics) {
+      showUnavailable();
+      return;
+    }
     try {
       const res = await api.list_process_metrics();
+      if (generation !== pollGeneration || !isPageVisible()) return;
       if (res?.status === "available" && Array.isArray(res.processes)) {
         allProcs = res.processes;
-        if (Array.isArray(res.per_core)) {
-          for (let i = 0; i < res.per_core.length; i++) coreUtil[i] = res.per_core[i];
-          updateCoreChipsInPlace();
-        }
+        $id("pa-empty").textContent = "没有匹配的进程。可清空搜索或打开“系统进程”。";
+        coreUtil = Array.isArray(res.per_core) ? res.per_core : [];
+        updateCoreChipsInPlace();
         if (root.querySelector(".pa-grp")) updateSideCountsInPlace();
         else renderSide();
         updateTableSmart();
         updateDetailMeta();
-      }
-    } catch {}
+      } else showUnavailable();
+    } catch {
+      if (generation === pollGeneration && isPageVisible()) showUnavailable();
+    }
   }
 
-  function syncPolling() {
-    if (isPageVisible()) {
-      loadInitial().then(() => {
-        refreshProcesses();
-        if (!pollTimer) pollTimer = setInterval(refreshProcesses, 2000);
-      });
-      requestAnimationFrame(() => {
-        syncGroupIndicator();
-        syncSeg($id("pa-seg-filter"));
-      });
-    } else if (pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = null;
+  function showUnavailable() {
+    allProcs = [];
+    coreUtil = [];
+    updateCoreChipsInPlace();
+    renderTable();
+    updateSideCountsInPlace();
+    $id("pa-empty").textContent = "暂时无法读取进程列表。";
+    $id("pa-master-note").textContent = "进程状态待核对";
+  }
+
+  // Schedule after completion so a slow bridge cannot queue overlapping reads.
+  async function syncPolling() {
+    const generation = ++pollGeneration;
+    clearTimeout(pollTimer);
+    if (!isPageVisible()) return;
+    await loadInitial(generation);
+    if (generation !== pollGeneration || !isPageVisible()) return;
+    requestAnimationFrame(() => {
+      syncGroupIndicator();
+      syncSeg($id("pa-seg-filter"));
+    });
+    async function tick() {
+      await refreshProcesses(generation);
+      if (generation === pollGeneration && isPageVisible() && bridge()?.list_process_metrics) {
+        pollTimer = setTimeout(tick, 2000);
+      }
     }
+    await tick();
   }
 
   const proSection = document.getElementById("pro-processes");
@@ -1053,7 +1066,9 @@
     new MutationObserver(syncPolling).observe(proSection, {attributes: true, attributeFilter: ["hidden"]});
   }
   document.addEventListener("visibilitychange", syncPolling);
+  window.addEventListener("ppm-desktop-visibility", syncPolling);
   window.addEventListener("resize", () => {
+    if (!isPageVisible()) return;
     syncGroupIndicator();
     syncSeg($id("pa-seg-filter"));
   });

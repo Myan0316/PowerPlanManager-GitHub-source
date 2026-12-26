@@ -37,26 +37,6 @@ function countBadge(count) {
   return badge;
 }
 
-function syncCategoryIndicator(container) {
-  if (!container || typeof container.prepend !== "function" || typeof container.querySelector !== "function") return;
-  let ind = container.querySelector(".cat-nav-indicator");
-  if (!ind) {
-    ind = document.createElement("span");
-    ind.className = "cat-nav-indicator";
-    ind.setAttribute("aria-hidden", "true");
-    container.prepend(ind);
-    container.classList.add("has-indicator");
-  }
-  const active = container.querySelector('button[aria-pressed="true"]');
-  if (!active || !active.offsetHeight) {
-    ind.classList.remove("ready");
-    return;
-  }
-  ind.style.height = active.offsetHeight + "px";
-  ind.style.transform = `translateY(${active.offsetTop}px)`;
-  ind.classList.add("ready");
-}
-
 function drawCategoryNav(container, groups, selected, onSelect, total) {
   const buttons = new Map();
   function choice(id, label, count) {
@@ -72,16 +52,12 @@ function drawCategoryNav(container, groups, selected, onSelect, total) {
   }
   container.replaceChildren(choice("", "全部分类", total),
     ...groups.map(group => choice(group.id, group.name, group.count)));
-  if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => syncCategoryIndicator(container));
   return buttons;
 }
 function updateCategorySelection(buttons, selected) {
-  let container;
   for (const [id, button] of buttons) {
     button.setAttribute("aria-pressed", String(id === selected));
-    if (!container) container = button.parentElement;
   }
-  if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => syncCategoryIndicator(container));
 }
 
 function editorSteps(prefix, target) {

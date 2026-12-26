@@ -54,7 +54,7 @@ function fixture() {
     await page.addInitScript(fixture);
     await page.goto(app, {waitUntil:"domcontentloaded",timeout:Number(process.env.PPM_MONITOR_NAVIGATION_MS || 5000)});
     const nav = name => page.getByRole("navigation", {name:"专业模式导航"}).getByRole("button", {name,exact:true});
-    const monitor = nav("硬件监控"), processes = nav("进程工具");
+    const monitor = nav("实时监控"), processes = nav("进程工具");
     const article = page.locator("#monitor-view");
     const details = page.locator("#monitor-cpu-history");
     const summary = details.locator("summary");
@@ -199,6 +199,11 @@ function fixture() {
     // timestamp, not sample index, sets the middle dot's horizontal position.
     await page.clock.runFor(2600);
     await count(16);
+    await page.evaluate(() => {
+      cpuHistoryAudit.cores = [];
+      window.pywebview.api.get_per_core_utilization = () =>
+        new Promise(resolve => cpuHistoryAudit.cores.push(resolve));
+    });
     await answer(15, 100, "valid");
     await waitStatus("3 条 · Windows 系统计时（单处理器组）");
     const points = await dots();
@@ -254,7 +259,37 @@ function fixture() {
     await page.waitForFunction(() => document.querySelector("#monitor-cpu-history-marks").childElementCount === 3);
     assert.deepEqual(await dots(),points);
     assert.equal(await n(),16);
+    // Changing views must not reuse an old per-core reply or sample in the background.
+    await page.setViewportSize({width:924,height:581});
+    assert.equal(await page.evaluate(() => cpuHistoryAudit.cores.length), 0);
+    const cores = page.locator("[data-cpu-view=cores]");
+    await cores.click();
+    await page.locator("[data-cpu-view=overall]").click();
+    await cores.click();
+    await page.evaluate(() => {
+      cpuHistoryAudit.cores[1]({per_core:[15,25]});
+      cpuHistoryAudit.cores[0]({per_core:[95,95]});
+    });
+    assert.deepEqual(await page.locator(".tm-core-val").allTextContents(), ["15%", "25%"]);
+    assert.equal(await n(),16);
     assert.deepEqual(await page.evaluate(() => cpuHistoryAudit.comparisonCalls), []);
+    // Re-entering the view restores the desktop samples without another poll.
+    await page.locator("[data-cpu-view=overall]").click();
+    await processes.click();
+    await monitor.click();
+    await count(17);
+    await page.evaluate(() => {
+      const packet = window.cpuPacket(45);
+      packet.cpuHistory = [8000, 4000, 2000].map((age, i) => {
+        const at = Date.now() - age;
+        const prior = window.cpuPacket(10 + i, i === 0 ? "source" : "valid", at);
+        return {at, basis:prior.cpuHistoryBasis, metrics:prior.sensorSnapshot.metrics};
+      });
+      cpuHistoryAudit.pending[16](packet);
+    });
+    await waitStatus("3 条 · Windows 系统计时（单处理器组）");
+    assert.match((await rows())[2], /11\.0%/);
+    assert.equal(await n(),17);
     assert.deepEqual(errors, []);
     console.log("CPU history: existing monitor cadence, bounded/cleared readings, and narrow keyboard-only Chromium view passed");
     await page.close();

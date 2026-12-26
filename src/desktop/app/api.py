@@ -90,6 +90,10 @@ class PlanApi:
                                                without_visibility_change=self._rule_backup_visibility_guard,
                                                without_source_writes=self._rule_backup_source_guard)
         self._monitor = None
+        self._monitor_stop = threading.Event()
+        self._monitor_worker = None
+        self._monitor_last = None
+        self._cpu_history = deque(maxlen=60)
         self._monitor_min_session = 1
         self._monitor_lock = threading.Lock()
         self._monitor_issued_session = 0
@@ -181,6 +185,9 @@ class PlanApi:
         # also serialises shutdown with an already-running operation.
         with self._lock:
             self._closing = True
+        self._monitor_stop.set()
+        if self._monitor_worker is not None:
+            self._monitor_worker.join()
         multi_drained = self._local_rule_session is None or self._local_rule_session.shutdown() is True
         drained = self._switcher.stop()
         policy = getattr(self, "_bound_affinity_policy", None)
@@ -192,6 +199,7 @@ class PlanApi:
         with self._monitor_lock:
             self._monitor_paused = True
             self._close_monitor()
+            self._cpu_history.clear()
         # Any helper whose exit wasn't proved during a write keeps its exact
         # handle. Closing the widget must not grant an affirmative drain.
         return multi_drained and scheduling_drained and elevation.helper_drain_confirmed()
@@ -234,7 +242,7 @@ class PlanApi:
                 with self._monitor_lock:
                     if self._monitor_session < self._monitor_min_session:
                         self._monitor_paused = True
-                        self._close_monitor()
+                        self._pause_monitor_view()
             if self._monitor is not None:
                 threading.Thread(target=pause, name="PauseMonitor", daemon=True).start()
 
@@ -2436,6 +2444,58 @@ class PlanApi:
                 self._configure()
             return self._settings
 
+    def _start_realtime_monitor(self):
+        # WebView timers may be suspended while the desktop is in the tray.
+        with self._monitor_lock:
+            if self._closing or self._monitor_worker is not None:
+                return
+            self._monitor_worker = threading.Thread(
+                target=self._monitor_loop, name="RealtimeMonitor", daemon=True)
+            self._monitor_worker.start()
+
+    def _monitor_loop(self):
+        delay = 0
+        while not self._monitor_stop.wait(delay):
+            with self._monitor_lock:
+                if self._closing:
+                    return
+                # Visible requests share the same native counter baseline. Give
+                # their 2 s timer a little slack before taking over a missed poll.
+                interval = 2.5 if self._monitor_epoch is not None else 2.0
+                if self._monitor_last is not None:
+                    delay = interval - (time.monotonic() - self._monitor_last)
+                    if delay > 0:
+                        continue
+                try:
+                    if self._monitor is None:
+                        self._monitor = hardware.Monitor(desktop_cpu_history=True)
+                    result = self._monitor.sample()
+                    self._record_cpu(result, project_sample(result, time.time_ns() // 1_000_000))
+                except Exception:
+                    # Never bridge a failed sensor read with an invented line.
+                    self._cpu_history.clear()
+                self._monitor_last = time.monotonic()
+                delay = 2.0
+
+    def _record_cpu(self, result, current):
+        at = current["observed_at_ms"]
+        if at is None or current["status"] != "available":
+            self._cpu_history.clear()
+            return
+        if self._cpu_history and not 0 < at - self._cpu_history[-1]["at"] < MAX_SAMPLE_AGE_MS:
+            self._cpu_history.clear()
+        while self._cpu_history and at - self._cpu_history[0]["at"] >= 120_000:
+            self._cpu_history.popleft()
+        rows = [row for row in current["metrics"]
+                if row["target"] == "cpu.total" and row["metric"] == "utilization"]
+        self._cpu_history.append({"at": at, "basis": result.get("cpuHistoryBasis"), "metrics": rows})
+
+    def _pause_monitor_view(self):
+        if self._monitor_worker is None:
+            self._close_monitor()
+        else:
+            self._drop_monitor_comparison()
+
     def begin_hardware(self):
         """Give a new renderer its own sequence without revoking the old one yet."""
         with self._monitor_lock:
@@ -2503,7 +2563,14 @@ class PlanApi:
             if self._monitor is None:
                 self._monitor = hardware.Monitor(desktop_cpu_history=True)
             key = (generation, session)
-            if self._monitor_epoch_key != key:
+            first = self._monitor_epoch_key != key
+            if first:
+                # Opening just after a background read can otherwise produce
+                # two identical GetSystemTimes counters and invalidate the line.
+                if self._monitor_last is not None:
+                    remaining = 0.05 - (time.monotonic() - self._monitor_last)
+                    if remaining > 0 and self._monitor_stop.wait(remaining):
+                        return None
                 self._drop_monitor_comparison()
                 self._monitor_epoch = self._monitor_comparison.enter()
                 self._monitor_epoch_key = key
@@ -2544,10 +2611,16 @@ class PlanApi:
                 return None
             now = time.time_ns() // 1_000_000
             current = project_sample(result, now)
+            history = {}
+            if self._monitor_worker is not None:
+                self._monitor_last = time.monotonic()
+                self._record_cpu(result, current)
+                if first:
+                    history["cpuHistory"] = list(self._cpu_history)[:-1]
             due = current["observed_at_ms"]
             live = result if due is not None and current["status"] != "stale" else {}
             comparison = self._monitor_comparison.observe(epoch, current, evidence=evidence, now_ms=now)
-            return {**live, "sensorSnapshot": current,
+            return {**live, **history, "sensorSnapshot": current,
                     "expiresAt": due + MAX_SAMPLE_AGE_MS if due is not None else None,
                     **({"comparison": comparison} if comparison is not None else {})}
 
@@ -2557,7 +2630,7 @@ class PlanApi:
                 return
             self._monitor_generation = generation
             self._monitor_paused = True
-            self._close_monitor()
+            self._pause_monitor_view()
 
     @staticmethod
     def _require_helper_close_ready():

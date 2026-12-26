@@ -212,7 +212,7 @@ await test("pausing a still-visible monitor clears readings and resumes with onl
   f.focus(false);
   assert.equal(f.context.document.hidden, false);
   assert.equal(f.monitor.hidden, false);
-  assert.equal(f.stamp.textContent, "已暂停");
+  assert.equal(f.stamp.textContent, "后台采样中");
   assert.doesNotMatch(f.monitor.textContent, /55\.0 ℃|48 ℃/);
   assert.equal(f.stamp.title, "");
   f.setNow(30000);

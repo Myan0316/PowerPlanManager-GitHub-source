@@ -67,6 +67,7 @@ def run(*, instance=None, started=None, timings=None):
         api._startup.update(timings or {})
         mark("imports")
         window = create_main_window(api=api, instance=instance)
+        api._start_realtime_monitor()
         window.events.shown += lambda: mark("shown")
         window.events.loaded += lambda: mark("loaded")
         webview.start(gui="edgechromium", localization={"global.quitConfirmation": "有未保存的设置，确认关闭窗口？"})

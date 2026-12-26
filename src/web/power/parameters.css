@@ -26,23 +26,14 @@
   grid-template-rows: minmax(0,1fr); padding: 0; min-height: 0; border-block: none;
 }
 #category-nav {
-  position: relative;
+  flex-flow: column nowrap;
   max-height: none; background: var(--surface);
   border-right: 1px solid var(--line); padding: 12px 9px; gap: 3px;
   scrollbar-width: thin;
 }
-#category-nav .cat-nav-indicator {
-  position: absolute; left: 9px; right: 9px; top: 0; height: 0;
-  border-radius: var(--radius-m); background: var(--accent-soft);
-  box-shadow: inset 3px 0 var(--accent); pointer-events: none; z-index: 0; opacity: 0;
-  transition: transform var(--dur-base) var(--ease-out), height var(--dur-base) var(--ease-out), opacity var(--dur-fast);
-}
-#category-nav .cat-nav-indicator.ready { opacity: 1; }
-#category-nav button { position: relative; z-index: 1; flex: none; min-height: 36px; font-size: 13px; }
-#category-nav.has-indicator button[aria-pressed="true"],
-#category-nav.has-indicator button[aria-pressed="true"]:hover {
-  background: transparent; box-shadow: none;
-}
+#category-nav button { flex: none; min-height: 36px; font-size: 13px; }
+#category-nav button[aria-pressed=false]:enabled:hover { background: var(--surface-2); }
+#category-nav button:focus-visible { outline-offset: -2px; }
 #category-nav small { color: var(--ink); font-size: 13px; }
 .parameter-table { display: flex; flex-direction: column; min-height: 0; }
 .column-labels, .parameter-row {
@@ -144,8 +135,8 @@
   .parameter-row { grid-template-columns: 1fr; }
   .editor-filters { flex-wrap: wrap; }
 }
-@media (max-width: 719px) and (max-height: 440px) {
-  /* Wrapped filters and actions can consume the entire list's height in a short window. */
+@media (max-height: 440px), (min-width: 720px) and (max-height: 500px) {
+  /* Leave room for the list even with the horizontal navigation and a notice. */
   #editor-view { overflow-y: auto; scroll-padding-block: 4px; }
   .parameter-area { min-height: 166px; }
   #setting-list { overscroll-behavior-y: auto; }

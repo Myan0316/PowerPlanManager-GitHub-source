@@ -1042,7 +1042,7 @@ function updateTools(plan) {
     const action = button.dataset.tool || button.dataset.taskTool;
     if (action === "draft-assistant") button.hidden = !api?.preview_pasted_draft;
     const missingCommon = ["display", "sleep"].includes(action) &&
-      (plan?.timeouts[action]?.ac == null && plan?.timeouts[action]?.dc == null);
+      (plan?.timeouts?.[action]?.ac == null && plan?.timeouts?.[action]?.dc == null);
     button.disabled = missingCommon || !api?.operation || busy ||
       (planStatus !== "ready" && !["settings", "diagnostics", "behavior"].includes(action)) ||
       (!plan && !["files","settings","diagnostics","behavior"].includes(action))

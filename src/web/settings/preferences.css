@@ -1,9 +1,9 @@
 /* Stable dialog bounds keep the page titles and Done button stationary. */
 #settings {
   width: min(680px, calc(100vw - 32px)); height: min(508px, calc(100vh - 32px));
-  max-height: none; border-radius: 14px; padding: 0; overflow: hidden;
+  max-height: none; border-radius: 14px; padding: 0; overflow: hidden; flex-direction: column;
 }
-#settings[open] { display: flex; flex-direction: column; }
+#settings[open] { display: flex; }
 #settings > .section { flex: none; margin: 0; padding: 10px 16px; min-height: 54px; }
 #settings-title { font-size: 16px; }
 #settings-close, #settings-back { color: var(--ink); background: transparent; border-color: transparent; }
@@ -22,7 +22,7 @@
   background: var(--accent-soft);
   box-shadow: inset 3px 0 var(--accent);
   pointer-events: none; z-index: 0; opacity: 0;
-  transition: transform var(--dur-base) var(--ease-out), height var(--dur-base) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+  transition: transform var(--dur-fast) var(--ease-out), height var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
 }
 #settings-nav .settings-nav-indicator.ready { opacity: 1; }
 #settings-nav button {
@@ -42,11 +42,7 @@
 }
 @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
   #preferences.pref-entering {
-    animation: ppm-pref-enter var(--dur-base) var(--ease-out);
-  }
-  @keyframes ppm-pref-enter {
-    from { opacity: 0; transform: translateY(6px); }
-    to { opacity: 1; transform: none; }
+    animation: ppm-local-panel-enter var(--dur-fast) var(--ease-out);
   }
 }
 #preferences code { display: block; user-select: text; white-space: normal; overflow-wrap: anywhere; }
@@ -69,12 +65,12 @@
 #preferences .toggle {
   appearance: none; cursor: pointer; background: var(--control); border: 0;
   border-radius: 999px; width: 38px; height: 21px; padding: 3px; margin: 0;
-  transition: background-color var(--dur-base) var(--ease-out);
+  transition: background-color var(--dur-fast) var(--ease-out);
 }
 #preferences .toggle::before {
   content: ""; display: block; width: 15px; height: 15px; background: #fff; border-radius: 50%;
   box-shadow: 0 1px 2px rgb(0 0 0 / .28);
-  transition: transform var(--dur-base) var(--ease-out);
+  transition: transform var(--dur-fast) var(--ease-out);
 }
 #preferences .toggle:checked { background: var(--accent); }
 #preferences .toggle:checked::before { background: #fff; transform: translateX(17px); }

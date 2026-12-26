@@ -66,7 +66,8 @@ class LeaseDispatchTests(unittest.TestCase):
 class LeaseLifecycleTests(unittest.TestCase):
     def setUp(self):
         self.events = []
-        self.api = SimpleNamespace(_startup={}, _shutdown=Mock(side_effect=self.shutdown))
+        self.api = SimpleNamespace(_startup={}, _start_realtime_monitor=Mock(),
+                                   _shutdown=Mock(side_effect=self.shutdown))
         self.factory = Mock(side_effect=self.construct)
         self.lease = SimpleNamespace(close_after_shutdown=Mock(side_effect=self.release))
         self.claim = Mock(side_effect=self.acquire)
@@ -109,6 +110,7 @@ class LeaseLifecycleTests(unittest.TestCase):
     def test_lease_claim_precedes_construction_and_releases_after_drain(self):
         self.module.run()
         self.assertEqual(self.events, ["acquire", "construct", "window", "start", "drain", "release"])
+        self.api._start_realtime_monitor.assert_called_once_with()
         self.assertIs(self.create.call_args.kwargs["api"]._session_writer_lease, self.lease)
 
     def test_real_entry_ordinary_and_login_contenders_show_error_without_writer(self):

@@ -1,4 +1,4 @@
-// Bounded in-memory view over the existing visible desktop monitor stream.
+// Bounded in-memory view over the desktop monitor stream.
 function createMonitorCpuHistory() {
   const MAX_SAMPLES = 60;
   const HISTORY_MS = 120000;
@@ -27,6 +27,7 @@ function createMonitorCpuHistory() {
         !validTime(data.expiresAt) || data.expiresAt !== at + FRESH_MS ||
         (marker !== null && at < marker)) return clear("time");
 
+    if (marker !== null && at - marker >= FRESH_MS) points = [];
     const duplicate = at === marker;
     if (!duplicate && at < requestedAt) return clear("time");
     marker = at;  // Invalid same-time packets cannot later resurrect this observation.
@@ -58,7 +59,7 @@ function createMonitorCpuHistory() {
   return {view, clear, observe};
 }
 
-// Plot only actual observations on a time axis; never connect or invent samples.
+// Use the same observation timestamps for the line, dots and hover positions.
 function projectMonitorCpuHistory(points) {
   if (!points.length) return [];
   const start = points[0].at, span = points.at(-1).at - start;
@@ -81,7 +82,7 @@ window.monitorCpuHistory = (() => {
   const single = document.getElementById("monitor-cpu-history-single");
   const areaPath = document.getElementById("monitor-cpu-history-area");
   const linePath = document.getElementById("monitor-cpu-history-line");
-  const livePill = document.getElementById("monitor-cpu-history-live");
+  const coreStatus = document.getElementById("monitor-core-status");
   const kpiBox = document.getElementById("monitor-cpu-history-kpis");
   const kpiNow = document.getElementById("cpu-kpi-now");
   const kpiAvg = document.getElementById("cpu-kpi-avg");
@@ -93,7 +94,7 @@ window.monitorCpuHistory = (() => {
   const viewSwitch = document.getElementById("cpu-view-switch");
   const plotSvg = chart?.querySelector?.("svg");
   const svg = "http://www.w3.org/2000/svg";
-  const WINDOW_MS = 60000;
+  let coreRequest;
   let cpuViewMode = "overall";
   let perCoreHist = [];
   const labels = {
@@ -112,7 +113,10 @@ window.monitorCpuHistory = (() => {
       e.stopPropagation();
       const btn = e.target.closest("button[data-cpu-view]");
       if (!btn) return;
+      if (cpuViewMode === btn.dataset.cpuView) return;
       cpuViewMode = btn.dataset.cpuView;
+      clearCores();
+      if (cpuViewMode === "cores" && reducer.view().points.length) samplePerCore();
       for (const b of viewSwitch.querySelectorAll("button")) {
         b.setAttribute("aria-pressed", String(b === btn));
       }
@@ -120,17 +124,15 @@ window.monitorCpuHistory = (() => {
     });
   }
 
-  // Keep panel always open (no dropdown toggle behavior)
-  const summaryEl = details.querySelector("summary");
-  if (summaryEl) {
-    summaryEl.addEventListener("click", e => {
-      e.preventDefault();
-      details.open = true;
-    });
+  function clearCores() {
+    coreRequest = null;
+    perCoreHist = [];
+    coreStatus.hidden = true;
   }
 
   function renderPerCoreGrid() {
     if (!coresGrid) return;
+    coreStatus.hidden = cpuViewMode !== "cores" || !!perCoreHist.length;
     if (cpuViewMode !== "cores" || !perCoreHist.length) {
       coresGrid.hidden = true;
       return;
@@ -155,7 +157,10 @@ window.monitorCpuHistory = (() => {
       const cell = coresGrid.children[i];
       const latest = hist.length ? hist[hist.length - 1] : 0;
       cell.querySelector(".tm-core-val").textContent = Math.round(latest) + "%";
-      if (hist.length >= 2) {
+      if (hist.length < 2) {
+        cell.querySelector(".tm-core-line").setAttribute("d", "");
+        cell.querySelector(".tm-core-area").setAttribute("d", "");
+      } else {
         const lineD = hist.map((v, k) => {
           const x = 60 - ((hist.length - 1 - k) / (maxPts - 1)) * 60;
           const y = 29 - (Math.max(0, Math.min(100, v)) / 100) * 27;
@@ -170,11 +175,16 @@ window.monitorCpuHistory = (() => {
 
   async function samplePerCore() {
     const api = window.pywebview?.api;
-    if (!api?.get_per_core_utilization) return;
+    if (!api?.get_per_core_utilization || coreRequest || !details.open || cpuViewMode !== "cores") return;
+    const request = coreRequest = {};
+    coreStatus.textContent = "正在读取逻辑处理器占用…";
     try {
       const res = await api.get_per_core_utilization();
       const arr = res?.per_core;
-      if (!Array.isArray(arr) || !arr.length) return;
+      if (request !== coreRequest || !shown() || !details.open || cpuViewMode !== "cores") return;
+      if (!Array.isArray(arr) || !arr.length || !arr.every(v => Number.isFinite(v) && v >= 0 && v <= 100)) {
+        throw new Error("Invalid per-core sample");
+      }
       if (perCoreHist.length !== arr.length) {
         perCoreHist = arr.map(() => []);
       }
@@ -183,7 +193,15 @@ window.monitorCpuHistory = (() => {
         if (perCoreHist[i].length > 30) perCoreHist[i].shift();
       }
       if (cpuViewMode === "cores") renderPerCoreGrid();
-    } catch {}
+    } catch {
+      if (coreRequest === request) {
+        coreStatus.textContent = "暂时无法读取逻辑处理器占用。";
+        perCoreHist = [];
+        renderPerCoreGrid();
+      }
+    } finally {
+      if (coreRequest === request) coreRequest = null;
+    }
   }
   const comparisonOpen = () => page.dataset.comparisonOpen === "true";
   const shown = () => !!scope && !page.hidden && !comparisonOpen() &&
@@ -201,7 +219,7 @@ window.monitorCpuHistory = (() => {
   }
 
   function clearHover() {
-    if (hoverLine) hoverLine.hidden = true;
+    if (hoverLine) hoverLine.setAttribute("hidden", "");
     if (tooltip) tooltip.hidden = true;
   }
 
@@ -229,32 +247,23 @@ window.monitorCpuHistory = (() => {
   function renderChart(points) {
     lastPoints = points;
     const coords = projectMonitorCpuHistory(points);
-    // Right-aligned 60s Task Manager scrolling coordinates for line & area
-    const latestAt = points.length ? points.at(-1).at : 0;
-    const scrollCoords = points.map(({at, value}) => {
-      const age = Math.max(0, Math.min(WINDOW_MS, latestAt - at));
-      return {
-        x: 316 - (age / WINDOW_MS) * 312,
-        y: 53 - (46 * value) / 100,
-      };
-    });
-    lastCoords = scrollCoords;
+    lastCoords = coords;
     chart.hidden = !points.length || cpuViewMode === "cores";
     single.hidden = points.length !== 1;
     lastTime.hidden = points.length < 2;
     writeTime(firstTime, points[0]);
     writeTime(lastTime, points.length > 1 ? points.at(-1) : null);
     if (linePath && areaPath) {
-      if (scrollCoords.length >= 2) {
-        const lineD = scrollCoords.map((c, i) => (i ? "L" : "M") + c.x.toFixed(2) + " " + c.y.toFixed(2)).join(" ");
+      if (coords.length >= 2) {
+        const lineD = coords.map((c, i) => (i ? "L" : "M") + c.x.toFixed(2) + " " + c.y.toFixed(2)).join(" ");
         linePath.setAttribute("d", lineD);
-        areaPath.setAttribute("d", `${lineD} L${scrollCoords.at(-1).x.toFixed(2)} 53 L${scrollCoords[0].x.toFixed(2)} 53 Z`);
+        areaPath.setAttribute("d", `${lineD} L${coords.at(-1).x.toFixed(2)} 53 L${coords[0].x.toFixed(2)} 53 Z`);
       } else {
         linePath.setAttribute("d", "");
         areaPath.setAttribute("d", "");
       }
     }
-    if (!scrollCoords.length) clearHover();
+    clearHover();
     marks.replaceChildren(...coords.map(({x, y}) => {
       const dot = document.createElementNS(svg, "path");
       dot.setAttribute("vector-effect", "non-scaling-stroke");
@@ -278,8 +287,9 @@ window.monitorCpuHistory = (() => {
       const c = lastCoords[bestIdx], p = lastPoints[bestIdx];
       hoverLine.setAttribute("x1", c.x.toFixed(2));
       hoverLine.setAttribute("x2", c.x.toFixed(2));
-      hoverLine.hidden = false;
-      const pctX = Math.max(12, Math.min(88, (c.x / 320) * 100));
+      hoverLine.removeAttribute("hidden");
+      const margin = Math.min(50, 6400 / rect.width);
+      const pctX = Math.max(margin, Math.min(100 - margin, (c.x / 320) * 100));
       tooltip.style.left = pctX + "%";
       tooltip.textContent = `${new Date(p.at).toLocaleTimeString()} · ${p.value.toFixed(1)}%`;
       tooltip.hidden = false;
@@ -290,16 +300,14 @@ window.monitorCpuHistory = (() => {
   function render({points, state}) {
     details.hidden = !shown();
     if (details.hidden) details.open = false;
-    else details.open = true;
+    if (viewSwitch) viewSwitch.hidden = !window.pywebview?.api?.get_per_core_utilization;
     // No live region for every sample. Preserve focus on the native summary
     // and scrollable list while the text rows update without animation.
     status.textContent = labels[state] ?? (state === "duplicate"
       ? "尚无新样本 · 现有 " + points.length + " 条"
       : points.length + " 条 · Windows 系统计时（单处理器组）");
-    if (livePill) {
-      livePill.hidden = true;
-    }
     if (details.hidden || !details.open || !points.length) {
+      clearCores();
       renderKpis([]);
       renderChart([]);
       if (coresGrid) coresGrid.hidden = true;
@@ -325,8 +333,8 @@ window.monitorCpuHistory = (() => {
     // ticket. A reply from before the reset cannot seed the new list.
     if (scope) scope = {...scope};
     reducer = createMonitorCpuHistory();
-    perCoreHist = [];
-    details.open = shown();
+    clearCores();
+    details.open = shown() && window.innerHeight > 560;
     render(reducer.view());
   }
 
@@ -343,11 +351,29 @@ window.monitorCpuHistory = (() => {
 
   function observe(ticket, data) {
     if (!ticket || ticket.scope !== scope || !shown()) return;
-    samplePerCore();
-    render(reducer.observe(data, Date.now(), ticket.started));
+    const now = Date.now();
+    if (Array.isArray(data?.cpuHistory) && !reducer.view().points.length) {
+      // Replay only the desktop's bounded CPU rows through the same source,
+      // unit and continuity checks. The live response must still be fresh.
+      for (const point of data.cpuHistory.slice(-60)) {
+        const at = point?.at;
+        if (!Number.isSafeInteger(at) || at > now || at < now - 120000) continue;
+        reducer.observe({
+          cpuHistoryBasis: point.basis, expiresAt: at + 5000,
+          sensorSnapshot: {status: "available", observed_at_ms: at, metrics: point.metrics},
+        }, at, at);
+      }
+    }
+    const view = reducer.observe(data, now, ticket.started);
+    if (view.points.length) samplePerCore();
+    render(view);
   }
 
-  details.addEventListener("toggle", () => render(reducer.view()));
+  details.addEventListener("toggle", () => {
+    const view = reducer.view();
+    if (details.open && view.points.length) samplePerCore();
+    render(view);
+  });
   new MutationObserver(changes => {
     if (comparisonOpen() || changes.some(record => record.oldValue === "true")) reset();
   }).observe(page, {attributes: true, attributeFilter: ["data-comparison-open"], attributeOldValue: true});

@@ -43,6 +43,7 @@
   background: var(--surface-2);
 }
 
+#process-allocator-root { display: flex; flex: 1; min-height: 0; }
 .pa-shell {
   display: grid;
   grid-template-columns: 186px minmax(0, 1fr) 270px;
@@ -630,10 +631,16 @@ button.pa-chip:active { transform: scale(.94); }
   min-height: 1.2em;
 }
 
-@media (max-width: 880px) {
+/* Keep groups and the process table reachable when the details stack below them. */
+@media (max-height: 510px), (max-width: 1040px) {
+  #pro-processes { overflow-y: auto; }
+  #process-allocator-root { flex: none; }
+  .pa-shell { min-height: 320px; }
+}
+@media (max-width: 1040px) {
   .pa-shell {
-    grid-template-columns: 172px minmax(0, 1fr);
-    grid-template-rows: minmax(0, 1fr) auto;
+    grid-template-columns: 186px minmax(0, 1fr);
+    grid-template-rows: clamp(285px, 47vh, 440px) auto;
   }
   .pa-detail {
     grid-column: 1 / -1;
@@ -645,8 +652,8 @@ button.pa-chip:active { transform: scale(.94); }
 @media (max-width: 719px) {
   .pa-shell {
     grid-template-columns: minmax(0, 1fr);
-    overflow-y: auto;
+    grid-template-rows: 250px 300px auto;
   }
-  .pa-side { border-right: 0; border-bottom: 1px solid var(--line); max-height: 190px; }
-  .pa-tbl-wrap { max-height: 280px; }
+  .pa-side { border-right: 0; border-bottom: 1px solid var(--line); }
+  .pa-legacy-tools { display: grid; width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
