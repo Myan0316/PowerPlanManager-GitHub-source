@@ -17,6 +17,8 @@ window.workspace = (() => {
   let changingMode = false;
   let scenario;
   let presetSelection;
+  let scenarioOutcome;
+  let scenarioRecheck = false;
   let previewSequence = 0;
   let previewQueue = Promise.resolve();
   let visibleRefresh = false;
@@ -152,7 +154,7 @@ window.workspace = (() => {
   }
 
   function monitorVisible() {
-    return !el("monitor-view").hidden && !document.querySelector("dialog[open]");
+    return root.dataset.mode === "pro" && !el("monitor-view").hidden;
   }
 
   function openWorkspace(next, trigger) {
@@ -397,19 +399,23 @@ window.workspace = (() => {
       const normMeta = el("normal-live-meta");
       const supplyText = el("current-supply")?.textContent || "";
       const timeout = (key, label) => {
-        const seconds = verified && current.timeouts?.[key]?.[powerSide || "ac"];
+        const seconds = verified && powerSide && current.timeouts?.[key]?.[powerSide];
         return Number.isInteger(seconds) && seconds >= 0 ? label + duration(seconds) : "";
       };
       const disp = timeout("display", "熄屏 ");
       const slp = timeout("sleep", "睡眠 ");
       if (normMeta) {
-        normMeta.textContent = [supplyText, !powerSide && (disp || slp) ? "插电设置" : "", disp, slp].filter(Boolean).join(" · ") || "供电状态待核对";
+        normMeta.textContent = [supplyText, disp, slp].filter(Boolean).join(" · ") || "供电状态待核对";
       }
       const normRule = el("normal-live-rule");
       if (normRule) {
         const procCount = Array.isArray(home.settings?.AutoSwitch?.Processes) ? home.settings.AutoSwitch.Processes.length : 0;
-        normRule.textContent = !ruleKnown ? "" : !state.enabled ? "自动切换：未开启" :
+        const matched = verified && state.switched && !state.overridden && state.engaged
+          && state.target === current.id && state.process;
+        normRule.disabled = busy || working || !api;
+        normRule.textContent = !ruleKnown ? "自动切换：待核对" : !state.enabled ? "自动切换：未开启" :
           state.paused ? "自动切换：已暂停" :
+          matched ? "自动切换：由 " + matched + " 触发" :
           procCount ? `自动切换：已开启（${procCount} 个应用）` : "自动切换：已开启";
       }
     }
@@ -433,27 +439,38 @@ window.workspace = (() => {
     el("control-rule").hidden = !state.enabled;
     el("control-rule").disabled = working || busy || (state.paused && home.unknown);
     el("control-rule").textContent = state.paused ? "继续监测" : "暂停";
-    const canPreview = !busy && !working && !changingMode && verified && typeof api?.preview_scenario === "function";
-    el("apply-preview").disabled = !scenario?.ready || busy || working || !verified;
-    el("preview-selected").disabled = !presetSelection || !canPreview || !!scenario;
+    const canPreview = !busy && !working && !changingMode && !scenarioRecheck && verified
+      && typeof api?.preview_scenario === "function";
+    const apply = el("apply-preview");
+    apply.hidden = !scenario?.showAction;
+    apply.disabled = !scenario?.ready || busy || working || !verified;
+    el("cancel-preview").disabled = busy || working;
     el("scenario-selection").hidden = !!scenario;
-    el("scenario-selected-name").textContent = presetSelection?.querySelector("strong").textContent || "尚未选择";
-    const currentScenario = verified && home.copies?.[current.id]?.preset;
-    el("scenario-selected-note").textContent = !presetSelection ? "选好场景后再预览。" :
-      currentScenario === presetSelection.dataset.preset ? "这是当前启用的场景。" : "当前只是选中，未切换。";
+    const outcome = scenarioOutcome && (!scenarioOutcome.planId || verified && current.id === scenarioOutcome.planId);
+    el("scenario-outcome").hidden = !!scenario || (!outcome && !scenarioRecheck);
+    const message = outcome ? scenarioOutcome.message : "";
+    if (el("scenario-outcome-message").textContent !== message) el("scenario-outcome-message").textContent = message;
+    el("scenario-recheck").hidden = !scenarioRecheck;
+    el("scenario-recheck").disabled = busy || working;
     for (const button of el("scenarios").children) {
       const key = button.dataset.preset;
       const pressed = presetSelection === button;
       const copies = Object.entries(home.copies || {}).filter(([id, info]) => info.preset === key && find(id));
       const now = verified ? copies.find(([id]) => current.id === id) : null;
       const badges = [];
-      if (now) badges.push("当前启用");
+      if (now) badges.push("使用中");
       if (now?.[1].custom || (!now && copies.some(([, v]) => v.custom))) badges.push(now ? "自定义" : "有自定义副本");
+      if (pressed) badges.push("已选择");
       const badge = button.querySelector("small");
       badge.textContent = badge.title = badges.join(" · ");
+      const noBattery = key === "battery" && home.powerStatus?.battery_present === false;
+      const tag = button.querySelector(".sc-tags");
+      if (key === "battery") {
+        tag.textContent = noBattery ? "此设备没有可用电池" : "睡眠可能暂停后台任务";
+      }
       button.setAttribute("aria-pressed", String(pressed));
       button.dataset.current = String(!!now);
-      button.disabled = !canPreview;
+      button.disabled = !canPreview || noBattery;
     }
     el("normal-view").dataset.preview = String(!!scenario);
     el("scenario-preview").hidden = !scenario;
@@ -490,7 +507,6 @@ window.workspace = (() => {
     if (!key) return;
     ++previewSequence;
     scenario = null;
-    presetSelection = null;
     el("preview-impact").replaceChildren();
     renderStatus();
     if (focus) document.querySelector('[data-preset="' + key + '"]')?.focus();
@@ -498,121 +514,154 @@ window.workspace = (() => {
 
   function chooseScenario(button) {
     if (button.disabled || changingMode || root.dataset.mode !== "normal") return;
-    cancelPreview(false);
+    scenarioOutcome = undefined;
     presetSelection = button;
-    renderStatus();
+    preview(button);
   }
 
   function impact(data) {
     const body = el("preview-impact");
     body.replaceChildren();
     const available = data.options.filter(o => o.stamp);
-    const controlsBar = element("div", "", "diff-controls-bar");
-    if (!data.unavailable && (data.create || data.duplicate || data.chooseBase)) {
-      const options = data.baseOptions.map((p, i) => [p.id, (i + 1) + ". " + p.name]);
-      if (data.chooseBase) options.unshift(["", "没有平衡计划，请选择基底"]);
-      const base = selector(controlsBar, "新副本基底", options, data.chooseBase ? "" : data.base);
-      base.onchange = () => preview(scenario.button, base.value || null);
+    const controls = element("div", "", "diff-controls-bar");
+    const choices = [["", "请选择启用方式"]];
+    const labels = {verified: "切换到已有计划", other: "使用旧版场景副本", custom: "使用我改过的设置",
+      sameName: "查看已有计划", base: "使用已符合的计划", matching:"当前设置已符合"};
+    for (const item of data.options) {
+      if (item.stamp) choices.push([item.id, `${labels[item.kind]} · ${item.name}${item.active ? "（使用中）" : ""}`]);
+      else body.append(element("p", `无法核对“${item.name}”，暂不能选用。`, "notice"));
     }
-    const choices = [["", "请选择处理方式"]];
-    const labels = {verified: "使用已有副本", other: "使用其他配方的副本", custom: "使用自定义副本", sameName: "使用同名计划", base: "使用已符合的计划"};
-    data.options.forEach((item, i) => {
-      const title = labels[item.kind] + " · " + item.name + (item.active ? "（当前启用）" : "");
-      if (item.stamp) choices.push([item.id, (data.options.length > 1 ? (i + 1) + ". " : "") + title]);
-      else body.append(element("p", item.name + " 的参数无法核对，不能直接复用。", "notice"));
-    });
-    if (data.duplicate) choices.push(["newCopy", "另建新副本 · " + data.newName]);
-    if (data.create) choices.push(["new", "创建新副本 · " + data.newName]);
+    const createLabels = {new: "新建一份，保留原设置", newCopy: "另建一份，保留原设置"};
+    if (data.create) choices.push(["new", createLabels.new]);
+    if (data.duplicate) choices.push(["newCopy", createLabels.newCopy]);
     let select;
-    if (data.options.length && (choices.length > 2 || !data.default) && choices.length > 1) {
-      select = selector(controlsBar, "启用方式", choices, data.default);
+    const showChoices = choices.length > 1 && (!data.default || !["new", "newCopy"].includes(data.default));
+    if (showChoices) {
+      // A matching active plan needs no further action. Alternative choices
+      // remain available without taking focus from the normal path.
+      const parent = data.default ? element("details", "", "diff-more") : body;
+      if (data.default) {
+        parent.append(element("summary", "其他可用计划"));
+        body.append(parent);
+      }
+      parent.append(controls);
+      select = selector(controls, "启用方式", choices, data.default);
       select.id = "scenario-choice";
       select.onchange = draw;
     }
-    if (controlsBar.children.length) body.append(controlsBar);
     const note = element("div", "", "diff-content");
-    body.append(note);
-    function buildDiffTable(rowsData) {
-      const table = document.createElement("table");
-      table.className = "diff-table";
-      const thead = document.createElement("thead");
-      const htr = document.createElement("tr");
-      for (const h of ["设置与供电方式", "基底值", "副本值"]) {
-        const th = document.createElement("th");
-        th.textContent = h;
-        htr.append(th);
+    // Put the actual impact before optional technical and plan choices.
+    if (data.default) body.prepend(note);
+    else body.append(note);
+
+    const currentStatus = data.powerStatus || {};
+    const side = currentStatus.source === "ac" ? "Ac" :
+      currentStatus.source === "battery" && currentStatus.battery_present === true ? "Dc" : null;
+    const sideLabel = side => side === "Ac" ? "插电" : "电池";
+    const plainNames = {display_off:"熄屏时间", sleep_after:"自动睡眠", hibernate_after:"自动休眠", epp:"处理器偏好"};
+    const labelValue = (row, value, current) => {
+      if (value === null || value === undefined) return current ? "当前值未读取" : "目标值未读取";
+      if (["display_off", "sleep_after", "hibernate_after"].includes(row.Kind)) return duration(value);
+      return formatted(row, value);
+    };
+
+    function comparisonTable(rows) {
+      const table = element("table", "", "diff-table");
+      const thead = table.createTHead();
+      const labels = thead.insertRow();
+      for (const name of ["设置", "当前计划", "目标计划"]) labels.append(element("th", name));
+      const tbody = table.createTBody();
+      for (const row of rows) {
+        const line = tbody.insertRow();
+        const inherited = row.Inherited && row.Changed && ["new", "newCopy"].includes(scenario.choice);
+        const name = (plainNames[row.Kind] || row.Name) + " · " + sideLabel(row.Side)
+          + (inherited ? "（从基底继承）" : "");
+        line.append(element("td", name), element("td", labelValue(row, row.Current, true)),
+          element("td", labelValue(row, row.Target, false), "diff-new"));
       }
-      thead.append(htr);
-      table.append(thead);
-      const tbody = document.createElement("tbody");
-      for (const [name, curVal, nextVal] of rowsData) {
-        const tr = document.createElement("tr");
-        const td1 = document.createElement("td"); td1.textContent = name;
-        const td2 = document.createElement("td"); td2.textContent = curVal;
-        const td3 = document.createElement("td"); td3.textContent = nextVal; td3.className = "diff-new";
-        tr.append(td1, td2, td3);
-        tbody.append(tr);
-      }
-      table.append(tbody);
       return table;
     }
     function draw() {
       const choice = select?.value ?? data.default;
       const item = available.find(o => o.id === choice);
-      note.replaceChildren();
-      scenario.choice = choice;
       const creating = choice === "new" || choice === "newCopy";
-      el("tradeoff").textContent = item?.active ? "当前已启用" : item ? "使用已有计划" :
-        creating ? "创建独立副本" : data.unavailable ? "不可用" : "待选择";
-      scenario.ready = (creating && !data.chooseBase && !!(data.create || data.duplicate)) || (!!item && !item.active);
-      if (creating && data.chooseBase) {
-        note.append(element("p", "本机未找到平衡计划，请先指定基底。", "notice"));
-      } else if (creating) {
-        note.append(element("p", `将以“${data.baseName}”为基底创建“${data.newName}”，调整 ${data.targets.length} 项设置。`));
-        if (data.summary) note.append(element("p", data.summary, "muted"));
-        const changedRows = [];
-        for (const row of data.items || []) {
-          for (const [side, label] of [["Ac", "插电"], ["Dc", "电池"]]) {
-            const part = row[side];
-            if (!part?.Changed || part.Unsupported || row.Selected === false) continue;
-            changedRows.push([row.Name + " · " + label, formatted(row, part.Current), formatted(row, part.Target)]);
+      scenario.choice = choice;
+      const apply = el("apply-preview");
+      const needsBase = creating && data.chooseBase;
+      scenario.ready = (creating && !needsBase && !!(data.create || data.duplicate)) || (!!item && !item.active);
+      scenario.showAction = scenario.ready;
+      note.replaceChildren();
+      el("tradeoff").textContent = item?.active ? "已在使用" : item ? "切换已有计划" :
+        creating ? "新建并启用" : data.unavailable ? "暂不可用" : "待选择";
+      note.append(element("p", "当前计划：" + data.previousName +
+        (side ? " · " + (side === "Ac" ? "接通电源" : "使用电池") : " · 供电状态待核对"), "muted"));
+      if (needsBase) {
+        note.append(element("p", "本机没有平衡计划，请先指定新副本从哪个计划继承设置。", "notice"));
+        const base = selector(note, "从此计划继承设置", [
+          ["", "请选择一个计划"], ...data.baseOptions.map(p => [p.id, p.name])], "");
+        base.onchange = () => { if (base.value) preview(scenario.button, base.value); };
+      } else if (creating || item) {
+        if (item?.active) {
+          note.append(element("p", item.matchesRecipe ? "当前设置已符合这个场景，无需切换。"
+            : "正在使用此计划，无需切换。"));
+        } else {
+          const comparison = (item ? item.impact : data.impact) || {rows: [], complete: false};
+          const relevant = new Set(["display_off", "sleep_after", "hibernate_after", "epp", "proc_max", "boost"]);
+          const changed = comparison.rows.filter(row => row.Changed);
+          const unknown = row => row.Current == null || row.Target == null;
+          const main = comparison.rows.filter(row => {
+            const important = relevant.has(row.Kind) && (unknown(row)
+              || (data.preset === "overnight" && ["display_off", "sleep_after", "hibernate_after"].includes(row.Kind)));
+            return (side ? row.Side === side : relevant.has(row.Kind)) && (row.Changed || important);
+          });
+          const extra = comparison.rows.filter(row => !main.includes(row));
+          if (!side && changed.length) {
+            const count = key => changed.filter(row => row.Side === key).length;
+            note.append(element("p", `已核对变化：插电 ${count("Ac")} 项，电池 ${count("Dc")} 项。供电方式未确认，无法判断哪一侧会立即生效。`, "notice"));
+          }
+          if (main.length) note.append(comparisonTable(main));
+          if (main.length === 0 && changed.length === 0 && comparison.complete) {
+            note.append(element("p", "没有可见的参数差异，仍会切换计划。"));
+          }
+          if (side && changed.some(row => row.Side !== side)) {
+            note.append(element("p", "另一种供电方式也有变化，可在下方查看。", "notice"));
+          }
+          if (data.preset === "battery" && side === "Ac") {
+            note.append(element("p", main.some(row => row.Changed)
+              ? "省电配方用于电池；此处列出的插电参数也会随计划切换。"
+              : "这个场景的省电设置用于使用电池时。", "muted"));
+          }
+          if (!comparison.complete) {
+            note.append(element("p", "有些参数无法对照，不能确认全部变化。", "notice"));
+          }
+          const risk = {quiet:"较重的任务可能变慢。", performance:"高负载时可能更耗电或更吵。",
+            overnight:"合盖、拔电或进入休眠仍可能中断下载。", battery:"进入睡眠会暂停部分后台任务。"};
+          note.append(element("p", risk[data.preset], "muted"));
+          if (creating) {
+            note.append(element("p",
+              `将从“${data.baseName}”复制并启用“${data.newName}”，保留原计划“${data.previousName}”。`));
+          } else {
+            note.append(element("p", `将切换到已有计划“${item.name}”，不会创建或改写副本。`));
+          }
+          if (home.status?.enabled && !home.status.paused) {
+            note.append(element("p", "自动切换仍开启，匹配的应用以后可能再次切换计划。", "muted"));
+          }
+          if (extra.length) {
+            const detail = element("details", "", "diff-more");
+            detail.append(element("summary", "查看其他参数和供电方式"), comparisonTable(extra));
+            note.append(detail);
           }
         }
-        if (changedRows.length) note.append(buildDiffTable(changedRows));
-        const metaParts = [];
-        const adjusted = (data.items || []).filter(row => row.Status === "aligned").length;
-        if (adjusted) metaParts.push(`按本机步长调整 ${adjusted} 项`);
-        if (data.limited) metaParts.push("部分核心项受限");
-        if (metaParts.length) note.append(element("p", metaParts.join(" · "), "diff-footnote muted"));
-        if (data.items?.some(row => row.Ac && row.Dc)) {
-          const detail = element("details", "", "diff-more");
-          detail.append(element("summary", "查看全部参数明细"));
-          for (const row of data.items || []) {
-            if (!row.Ac || !row.Dc) continue;
-            const value = side => {
-              const part = row[side];
-              return formatted(row, part.Current) + (part.Changed ? " → " + formatted(row, part.Target) : "") +
-                (part.Note ? "（" + part.Note + "）" : part.Changed ? "" : "（已符合）");
-            };
-            detail.append(element("p", row.Name + "　插电 " + value("Ac") + " · 电池 " + value("Dc")));
-          }
-          note.append(detail);
-        }
-      } else if (item) {
-        // Principal belongs to the base preview, not to this existing plan.
-        note.append(element("p", (item.active ? "当前已启用" : "将直接切换至已有计划") + `“${item.name}”，保留其实际参数，不创建重复副本。`, "diff-reuse-note"));
-      } else if (choices.length === 1) {
-        note.append(element("p", data.unavailable || "本机没有可安全应用的参数。可在专业模式查看设备支持情况。", "notice"));
       } else {
-        note.append(element("p", "请选择要启用的计划或创建副本。", "muted"));
+        note.append(element("p", data.unavailable || "先选一个可用计划或新建副本。", "notice"));
       }
-      if (data.skipped?.length && creating) {
+      if (data.skipped?.length && !item) {
         const details = element("details", "", "diff-more");
-        details.append(element("summary", "本机有 " + data.skipped.length + " 项不完全支持，跳过不可用部分"));
+        details.append(element("summary", "本机有 " + data.skipped.length + " 项不完全支持"));
         for (const row of data.skipped) details.append(element("p", row.name + " · " + row.reason));
         note.append(details);
       }
-      el("apply-preview").textContent = item?.active ? "当前已启用" : "确认应用此场景";
+      apply.textContent = item ? "切换到已有计划" : "启用" + data.title;
       renderStatus();
     }
     draw();
@@ -622,12 +671,13 @@ window.workspace = (() => {
     const key = button.dataset.preset;
     const request = ++previewSequence;
     scenario = {key, button, base};
+    presetSelection = button;
     const title = button.querySelector("strong").textContent;
     el("preview-title").textContent = title;
     el("tradeoff").textContent = "正在核对设备与已有副本…";
     el("preview-impact").textContent = "正在核对设备和已有计划…";
     el("preview-copy").scrollTop = 0;
-    el("apply-preview").textContent = "确认应用此场景";
+    el("apply-preview").textContent = "启用" + title;
     renderStatus();
     el("preview-title").focus({preventScroll:true});
     // Only one read can own the native operation guard. Drop superseded reads.
@@ -641,17 +691,34 @@ window.workspace = (() => {
       } catch (error) {
         if (request === previewSequence) {
           el("tradeoff").textContent = "核对失败";
-          el("preview-impact").textContent = "无法预览，请返回重试。" + text(error);
+          el("preview-impact").textContent = "无法预览，请重新核对。" + text(error);
+          scenario.expired = scenario.ready = scenario.showAction = true;
+          el("apply-preview").textContent = "重新预览";
+          renderStatus();
         }
       }
     });
   }
 
+  async function recheckScenarioOutcome() {
+    if (!scenarioRecheck || busy || working) return;
+    await refreshPlans();
+    if (active() && !home.unknown && !parameters.pending()) {
+      scenarioRecheck = false;
+      scenarioOutcome = {message: "已核对，当前正在使用“" + active().name + "”。", planId: active().id};
+      renderStatus();
+    }
+  }
+
   function applyPreview() {
     if (!scenario?.ready || busy || working || !active() || home.unknown || parameters.pending()) return;
     const {key, token, choice, base, button, expired} = scenario;
-    if (expired) return preview(button);
+    if (expired) return preview(button, base);
     let keepPreview = false;
+    function outcome(message, planId) {
+      scenarioOutcome = {message, planId};
+      return "";
+    }
     scenario.ready = false;
     el("apply-preview").disabled = true;
     el("preview-impact").textContent = "正在应用并核对，完成前请勿重复提交。";
@@ -660,30 +727,50 @@ window.workspace = (() => {
         const result = await api.apply_scenario(key, token, choice, base);
         parameters.invalidate();
         if (result.Unconfirmed) {
+          scenarioRecheck = true;
           await sync();
-          return (result.Error || "结果未确认。") + " 请先刷新并核对副本，不能重复创建。";
+          return outcome("暂时无法确认是否已切换。请刷新并核对，不要重复创建。");
         }
         await update();
-        if (!result.Complete || !result.Activated) {
-          return ["未完整应用，请在专业模式核对副本“" + result.Name + "”。", result.Error,
-            ...(result.Failed || []).map(f => f.Name + " · " + f.Side + " · " + f.Error)].filter(Boolean).join("\n");
+        const observed = !home.unknown && active();
+        if (!observed) {
+          scenarioRecheck = true;
+          return outcome("暂时无法确认是否已切换。请刷新并核对，不要重复创建。");
         }
-        if (active()?.id !== result.PlanId) return "无法核对当前启用计划，请刷新检查。";
-        return "已启用“" + result.Name + "”。" + (result.Notice || "");
+        if (!result.Complete || !result.Activated) {
+          const copy = find(result.PlanId);
+          const fact = copy && observed.id !== copy.id
+            ? `已创建“${copy.name}”，当前仍使用“${observed.name}”。`
+            : `未完整应用。当前正在使用“${observed.name}”。`;
+          return outcome([fact, result.Error,
+            ...(result.Failed || []).map(f => f.Name + " · " + f.Side + " · " + f.Error)].filter(Boolean).join("\n"), observed.id);
+        }
+        if (observed.id !== result.PlanId) {
+          scenarioRecheck = true;
+          return outcome("读回的当前计划与目标不一致。请刷新并核对，不要重复提交。");
+        }
+        const label = result.AlreadyActive ? "正在使用此计划，无需切换。" :
+          result.Notice ? "计划已启用，未能保存场景关联。" : "正在使用“" + observed.name + "”。";
+        // The live status strip owns current supply and timeouts; don't freeze
+        // those readings in a completed operation's message.
+        return outcome(label, observed.id);
       } catch (error) {
-        if (scenario && /预览|已变化|已改变/.test(text(error))) {
+        if (scenario && /请.*重新预览/.test(text(error))) {
           keepPreview = true;
-          scenario.expired = scenario.ready = true;
-          el("preview-impact").textContent = text(error);
+          scenario.expired = scenario.ready = scenario.showAction = true;
+          el("preview-impact").textContent = "电源设置已变化，请重新预览并确认。";
           el("apply-preview").textContent = "重新预览";
+          await update(false, false);
           return "";
         }
-        throw error;
+        scenarioRecheck = true;
+        await sync();
+        return outcome("未能确认操作结果。请刷新并核对。" + text(error));
       } finally {
         if (!keepPreview) {
           cancelPreview(false);
-          requestAnimationFrame(() => button.focus());
-        }
+          requestAnimationFrame(() => (scenarioRecheck ? el("scenario-recheck") : button).focus());
+        } else renderStatus();
       }
     });
   }
@@ -1007,7 +1094,6 @@ window.workspace = (() => {
         const targetBtn = document.querySelector(`#scenarios button[data-preset="${key}"]`);
         if (targetBtn && !targetBtn.disabled && root.dataset.mode === "normal") {
           chooseScenario(targetBtn);
-          el("preview-selected").click();
         }
       };
     }
@@ -1015,10 +1101,8 @@ window.workspace = (() => {
     el("verify").onclick = refreshPlans;
     el("cancel-preview").onclick = () => cancelPreview();
     el("apply-preview").onclick = applyPreview;
-    el("preview-selected").onclick = () => {
-      if (presetSelection && !changingMode && !el("preview-selected").disabled &&
-          root.dataset.mode === "normal") preview(presetSelection);
-    };
+    el("normal-live-rule").onclick = statusPanel;
+    el("scenario-recheck").onclick = recheckScenarioOutcome;
     for (const button of el("scenarios").children) button.onclick = () => chooseScenario(button);
     el("browse-plans").onclick = () => {
       el("pro-view").dataset.pane = "plans";

@@ -300,9 +300,15 @@ function fixture() {
       const found = Object.entries(test.copies).find(([, item]) => item.preset === preset);
       const choice = found && test.plans.find(p => p.id === found[0]);
       const unsupported = preset === "battery";
+      const impact = {complete:true, rows:[
+        {Kind:"display_off", Name:"显示器", Side:"Ac", Current:900, Target:300, Changed:true},
+        {Kind:"sleep_after", Name:"睡眠", Side:"Dc", Current:900, Target:600, Changed:true, Inherited:true},
+      ]};
       return {
-        preset, token: preset, base:test.plans[0].id, baseOptions:[test.plans[0]], principal:[], baseName:"日常办公", newName:"清凉静音", previousName:"日常办公",
-        options: found ? [{...choice, kind:found[1].custom ? "custom" : "verified", stamp:"ok"}] : [],
+        preset, title: {quiet:"安静办公",performance:"游戏与渲染",overnight:"挂机下载",battery:"外出省电"}[preset],
+        token: preset, base:test.plans[0].id, baseOptions:[test.plans[0]], principal:[], baseName:"日常办公", newName:"清凉静音", previousName:"日常办公",
+        powerStatus: {source:"ac", battery_present:true}, impact,
+        options: found ? [{...choice, kind:found[1].custom ? "custom" : "verified", stamp:"ok", impact}] : [],
         default: found ? (found[1].custom ? "" : found[0]) : unsupported ? "" : "new",
         create: !unsupported && (!found || found[1].custom),
         items: [], summary:"保留基底，使用测试预设。", targets: [{Ac:99, Name:"限制最高频率"}], skipped: [{name:"无线网卡",reason:"本机不可用"}],
@@ -311,7 +317,9 @@ function fixture() {
     },
     apply_scenario: async (preset, token, choice) => {
       if (preset !== token) throw Error("错误的预览");
+      if (test.staleScenario) throw Error("电源设置已变化，请重新预览。");
       test.writes.push(["scenario", preset, choice]);
+      if (test.unconfirmedScenario) return {Unconfirmed:true, Complete:false, Activated:false};
       if (test.holdScenario) await new Promise(resolve => { test.releaseScenario = resolve; });
       else await wait(70);
       if (test.partial) return {Complete:false, Name:"清凉静音", Failed:[{Name:"限制最高频率",Side:"Ac",Error:"权限不足"}]};
@@ -715,6 +723,9 @@ function geometry(scale) {
         await card.focus();
         await motion.keyboard.press("Enter");
         assert.equal(await card.getAttribute("aria-pressed"),"true");
+        await motion.locator("#scenario-preview").waitFor({state:"visible"});
+        assert.equal(await motion.locator("#preview-title").evaluate(n => n === document.activeElement),true);
+        await motion.keyboard.press("Escape");
         assert.equal(await motion.locator("#scenario-preview").isHidden(),true);
         assert.deepEqual(await card.boundingBox(),before);
         if (forcedColors === "active") {
@@ -732,6 +743,9 @@ function geometry(scale) {
         await motion.keyboard.press("Escape");
         await motion.waitForFunction(() => !el("panel").open && document.activeElement === el("live-plan"));
       }
+      await motion.waitForFunction(() => fixture.reads.length === 3);
+      assert.deepEqual(await motion.evaluate(() => fixture.writes),[]);
+      await motion.evaluate(() => { fixture.reads = []; });
       await motion.emulateMedia({reducedMotion:"no-preference",forcedColors:"none"});
       await motion.locator("#mode-pro").focus();
       await motion.keyboard.press("Enter");
@@ -891,7 +905,6 @@ function geometry(scale) {
       await motion.locator("#settings-close").click();
       await motion.locator("#mode-normal").click();
       await motion.locator("#scenarios [data-preset=quiet]").click();
-      await motion.locator("#preview-selected").click();
       const skipped = motion.locator("#preview-impact summary").getByText(/本机有.*项不完全支持/);
       const skippedDetails = skipped.locator("..");
       // Programmatic open does not reserve or replay an entrance.
@@ -928,7 +941,6 @@ function geometry(scale) {
     const card = name => '[data-preset="' + name + '"]';
     const preview = async name => {
       await click(card(name));
-      await click("#preview-selected");
       await p.waitForFunction(() => !document.querySelector("#scenario-preview").hidden &&
         !document.querySelector("#preview-impact").textContent.includes("正在核对"));
     };
@@ -939,13 +951,20 @@ function geometry(scale) {
     assert.equal(await p.locator("#scenarios [data-preset]").count(),4);
     assert.match(await p.locator("#rule-summary").textContent(),/自动切换已关闭/);
     assert.equal(await p.locator("#current").getAttribute("data-verified"),"true");
-    assert.equal(await p.locator("#preview-selected").isDisabled(),true);
+    assert.equal(await p.locator("#apply-preview").isHidden(),true);
     await p.locator(card("quiet")).focus();
-    await p.keyboard.press("Enter");
-    assert.equal(await p.locator(card("quiet")).getAttribute("aria-pressed"),"true");
-    assert.equal(await p.locator("#scenario-preview").isHidden(),true);
-    assert.match(await p.locator("#scenario-selection-status").textContent(),/当前只是选中，未切换/);
     assert.deepEqual(await read("reads"),[]);
+    await p.keyboard.press("Enter");
+    await p.waitForFunction(() => !el("apply-preview").disabled && !el("apply-preview").hidden);
+    assert.equal(await p.locator(card("quiet")).getAttribute("aria-pressed"),"true");
+    assert.equal(await p.locator("#scenario-preview").isVisible(),true);
+    assert.match(await p.locator("#preview-impact").textContent(),/当前计划：日常办公/);
+    assert.match(await p.locator("#preview-impact").textContent(),/熄屏时间.*15 分钟.*5 分钟/);
+    assert.deepEqual(await read("reads"),["quiet"]);
+    assert.deepEqual(await read("writes"),[]);
+    await p.keyboard.press("Escape");
+    assert.equal(await p.evaluate(()=>document.activeElement.dataset.preset),"quiet");
+    await p.evaluate(() => { fixture.reads = []; });
     assert.equal(await read("samples"),0);
     const activeColor = () => p.locator("#current .status-title").evaluate(node => getComputedStyle(node).color);
     const verifiedColor = await activeColor();
@@ -971,14 +990,14 @@ function geometry(scale) {
     assert.equal(await p.locator("#current .status-title").textContent(),"待核对");
     assert.equal(await p.locator("#active-plan").textContent(),"当前计划未确认");
     assert.doesNotMatch(await p.locator("#live-plan").getAttribute("aria-label"),/当前启用|日常办公/);
-    assert.equal(await p.locator("#preview-selected").isDisabled(),true);
+    assert.equal(await p.locator(card("quiet")).isDisabled(),true);
     await p.evaluate(() => fixture.releaseHome());
     await idle();
     assert.equal(await p.locator("#current").getAttribute("data-verified"),"true");
     assert.equal(await activeColor(),verifiedColor);
     assert.match(await p.locator("#live-plan").getAttribute("aria-label"),/当前启用.*日常办公/);
     assert.deepEqual(await read("writes"),[]);
-    assert.equal(await p.locator("#preview-selected").isDisabled(),false);
+    assert.equal(await p.locator(card("quiet")).isDisabled(),false);
     const powerLabels = () => p.evaluate(() =>
       ["current-supply","overview-supply","task-live-supply"].map(id => el(id).textContent));
     assert.deepEqual(await powerLabels(), ["供电未读取","供电未读取","供电未读取"]);
@@ -1116,34 +1135,55 @@ function geometry(scale) {
       await p.mouse.move(1,1);
       await p.mouse.up();
       assert.deepEqual(await read("reads"), reducedMotion === "reduce" ? ["quiet","overnight","quiet"] : []);
+      const previousReads = (await read("reads")).length;
       await p.evaluate(() => {fixture.previewDelay = 100;});
       await click(card("quiet"));
-      await click("#preview-selected");
+      await p.waitForFunction(n => fixture.reads.length === n + 1, previousReads);
       await p.evaluate(() => {
         document.querySelector("[data-preset=performance]").click();
         document.querySelector("[data-preset=overnight]").click();
       });
-      assert.equal(await p.locator("#scenario-preview").isHidden(),true);
-      await click("#preview-selected");
       await p.waitForFunction(() => document.querySelector("#apply-preview").disabled === false);
-      assert.equal(await p.locator("#preview-title").textContent(),"夜间挂机");
+      assert.equal(await p.locator("#preview-title").textContent(),"挂机下载");
+      assert.doesNotMatch(await p.locator("#preview-impact").textContent(),/正在核对/);
+      assert.deepEqual((await read("reads")).slice(previousReads),["quiet", "overnight"]);
       await p.keyboard.press("Escape");
       assert.equal(await p.evaluate(()=>document.activeElement.dataset.preset),"overnight");
       await p.locator(card("quiet")).focus();
-      await p.keyboard.press("Enter");
-      assert.equal(await p.locator("#scenario-preview").isHidden(),true);
-      await p.locator("#preview-selected").focus();
       await p.keyboard.press("Enter");
       await p.waitForFunction(() => !document.querySelector("#apply-preview").disabled);
       await p.keyboard.press("Escape");
       assert.equal(await p.evaluate(()=>document.activeElement.dataset.preset),"quiet");
       assert.deepEqual(await read("writes"),[]);
     }
-    report.checks.push("selection does not read or switch, explicit keyboard preview, superseded previews, cancel/focus return, reduced motion");
+    report.checks.push("card activation previews without writes, latest selection wins, keyboard cancel returns focus, reduced motion");
     await p.evaluate(() => {fixture.previewDelay = 0;});
     await preview("battery");
     assert.match(await p.locator("#preview-impact").textContent(),/未检测到电池/);
     assert.ok(await p.locator("#apply-preview").isDisabled());
+    // Explicitly absent battery is different from mains power or missing capability evidence.
+    await p.evaluate(async () => {
+      fixture.powerStatus = {source:"ac", battery_present:false};
+      await workspace.sync();
+    });
+    assert.equal(await p.locator(card("battery")).isDisabled(),true);
+    assert.match(await p.locator(card("battery")).textContent(),/此设备没有可用电池/);
+    await p.evaluate(async () => {
+      fixture.powerStatus = undefined;
+      await workspace.sync();
+    });
+
+    await preview("quiet");
+    await p.evaluate(() => { fixture.staleScenario = true; });
+    await click("#apply-preview");
+    await idle();
+    assert.equal(await p.locator("#apply-preview").textContent(),"重新预览");
+    assert.deepEqual(await read("writes"),[]);
+    await p.evaluate(() => { fixture.staleScenario = false; });
+    await click("#apply-preview");
+    await p.waitForFunction(() => !el("apply-preview").disabled && el("apply-preview").textContent === "启用安静办公");
+    await p.keyboard.press("Escape");
+    assert.deepEqual(await read("writes"),[]);
     await preview("quiet");
     await shot("home-preview");
     await checkFrame("preview");
@@ -1165,6 +1205,13 @@ function geometry(scale) {
     await idle();
     assert.equal((await read("writes")).length,1);
     assert.equal(await p.locator("#active-plan").textContent(),"清凉静音");
+    assert.match(await p.locator("#scenario-outcome-message").textContent(),/正在使用“清凉静音”/);
+    assert.equal(await p.locator(card("quiet")).getAttribute("data-current"),"true");
+    await preview("quiet");
+    assert.equal(await p.locator("#apply-preview").isHidden(),true);
+    assert.match(await p.locator("#preview-impact").textContent(),/无需切换/);
+    await p.keyboard.press("Escape");
+    assert.equal((await read("writes")).length,1);
     assert.match(await p.locator("#restore-plan").textContent(),/日常办公/);
     await shot("home-applied");
     await click("#restore-plan");
@@ -1662,11 +1709,25 @@ function geometry(scale) {
     await idle();
     assert.equal((await read("controls")).at(-1)[0],"resume");
     report.checks.push("one-shot matching, disabled draft save, editable draft priority, independent configuration review, explicit dormant save, snapshot inspection and archival, read-only runtime readiness and startup recovery history, hypothetical ranked preview, rule choices and resume");
+    const writesBeforeUnconfirmed = (await read("writes")).length;
+    await p.evaluate(()=>{fixture.unconfirmedScenario=true;});
+    await preview("performance");
+    await click("#apply-preview");
+    await idle();
+    assert.match(await p.locator("#scenario-outcome-message").textContent(),/无法确认是否已切换/);
+    assert.equal(await p.locator(card("performance")).isDisabled(),true);
+    assert.equal((await read("writes")).length,writesBeforeUnconfirmed+1);
+    await click("#scenario-recheck");
+    await idle();
+    assert.match(await p.locator("#scenario-outcome-message").textContent(),/已核对，当前正在使用/);
+    assert.equal(await p.locator(card("performance")).isDisabled(),false);
+    assert.equal((await read("writes")).length,writesBeforeUnconfirmed+1);
+    await p.evaluate(()=>{fixture.unconfirmedScenario=false;});
     await p.evaluate(()=>{fixture.partial=true;});
     await preview("performance");
     await click("#apply-preview");
     await idle();
-    assert.match(await p.locator("#message").textContent(),/权限不足/);
+    assert.match(await p.locator("#scenario-outcome-message").textContent(),/权限不足/);
     for (const value of ["partial","failed","ready"]) {
       await p.evaluate(v=>{fixture.overview=v;},value);
       await click("#live-plan");
@@ -3162,7 +3223,6 @@ function geometry(scale) {
         await inspect("normal",size);
         await page.evaluate(()=>{
           document.querySelector("[data-preset=quiet]").click();
-          document.querySelector("#preview-selected").click();
         });
         await page.waitForFunction(()=>!document.querySelector("#apply-preview").disabled);
         await inspect("preview",size);

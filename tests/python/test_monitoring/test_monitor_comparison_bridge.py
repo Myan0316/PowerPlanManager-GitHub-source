@@ -88,6 +88,26 @@ class BridgeTests(unittest.TestCase):
         self.monitor.sample.assert_called_once_with()
         self.monitor.sample_with_power_evidence.assert_not_called()
 
+    def test_focus_revision_revokes_comparison_without_pausing_passive_reads(self):
+        self.tick(10000)
+        self.assertEqual(self.begin()["status"], "armed_before")
+        self.api.suspend_monitor_comparison(self.generation, self.session, 1)
+        self.assertIsNone(self.begin())
+        self.now = self.observed_at = 12000
+        # Native requests queued before the blur must not revive the epoch.
+        late = self.api.hardware_status(self.generation, self.session, 0, True)
+        self.assertEqual(late["cpu"], 10)
+        self.assertNotIn("comparison", late)
+        self.assertNotIn("comparison", self.api.hardware_status(self.generation, self.session, 1, False))
+        self.native.assert_not_called()
+        self.monitor.close.assert_not_called()
+        self.now = self.observed_at = 14000
+        self.api.hardware_status(self.generation, self.session, 2, True)
+        self.api.suspend_monitor_comparison(self.generation, self.session, 1)
+        self.assertIsNone(self.begin())
+        self.assertEqual(self.api.begin_monitor_comparison(
+            self.generation, self.session, "utilization", 6000, True, 2)["status"], "armed_before")
+
     def test_two_windows_read_only_brackets_and_waiting_does_not_poll(self):
         before = self.first_window()
         self.assertEqual(self.call_order, ["plan", "qualified_sample", "plan"] * 4)

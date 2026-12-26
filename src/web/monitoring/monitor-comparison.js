@@ -123,7 +123,7 @@ window.monitorComparison = (() => {
     const status = report?.status;
     const active = live();
     const ready = frame?.received === true && !pending;
-    nodes.toggle.disabled = !!pending;
+    nodes.toggle.disabled = !frame || !!pending;
     nodes.toggle.textContent = !opened ? "前后对照" : active ? "取消并返回读数" : "返回读数";
     nodes.setup.hidden = active;
     nodes.setup.inert = !!pending;
@@ -183,10 +183,10 @@ window.monitorComparison = (() => {
     notice = "正在核对本次请求…";
     draw();
     try {
-      const {generation,session} = original;
-      const view = kind === "before" ? await api.begin_monitor_comparison(generation,session,spec.metric,spec.duration,true) :
-        kind === "after" ? await api.continue_monitor_comparison(generation,session,ticket,true) :
-        await api.cancel_monitor_comparison(generation,session,ticket);
+      const {generation,session,revision} = original;
+      const view = kind === "before" ? await api.begin_monitor_comparison(generation,session,spec.metric,spec.duration,true,revision) :
+        kind === "after" ? await api.continue_monitor_comparison(generation,session,ticket,true,revision) :
+        await api.cancel_monitor_comparison(generation,session,ticket,revision);
       if (frame !== original || pending !== command) return;
       const rightTicket = kind === "before" ? view?.ticket > original.lastTicket : view?.ticket === ticket;
       if (!rightTicket || !matches(view, spec) ||
@@ -228,14 +228,14 @@ window.monitorComparison = (() => {
     }
   }
 
-  function lifetime(generation, session) {
+  function lifetime(generation, session, revision) {
     init();
     if (!nodes) return;
     ++serial;
     pending = null;
-    frame = scopeValid(generation, session) ? {generation,session,received:false,lastTicket:0} : null;
-    // Losing the visible monitor lifetime cancels in the native pause path.
-    // Discard local state without dispatching a second pause or extra sample.
+    frame = scopeValid(generation, session) ? {generation,session,revision,received:false,lastTicket:0} : null;
+    // Visibility and focus changes invalidate the native comparison scope.
+    // Discard local state without starting another monitor sample.
     open(false);
   }
   const scopeValid = (generation, session) => safeInteger(generation) && safeInteger(session);

@@ -47,7 +47,7 @@ class TestBridge(PlanApi):
 
 
 def exercise(report, stack):
-    windows = support.MockPowerCfg()
+    windows = support.MockPowerCfg(with_idle_sleep=True)
     windows.plans[support.PLAN_A]["name"] = "日常"
     waiting = set()
     now = [0]
@@ -106,12 +106,12 @@ def exercise(report, stack):
             js("window.confirm=()=>true")
             assert js("document.documentElement.dataset.mode") == "normal"
             click("[data-preset=overnight]")
-            click("#preview-selected")
-            wait("!el('apply-preview').disabled")
+            wait("!!el('preview-impact').querySelector('select')")
             click("#cancel-preview")
             assert not windows.writes()
             click("[data-preset=overnight]")
-            click("#preview-selected")
+            wait("!!el('preview-impact').querySelector('select')")
+            set_value("#preview-impact select", support.PLAN_A)
             click("#apply-preview")
             enabled = windows.active
             assert enabled != support.PLAN_A
@@ -121,7 +121,6 @@ def exercise(report, stack):
             click("#restore-plan")
             assert windows.active == support.PLAN_A
             click("[data-preset=overnight]")
-            click("#preview-selected")
             click("#apply-preview")
             assert windows.active == enabled and windows.verbs().count("/duplicatescheme") == 1
             report["checks"].append("cancel, clone and verify, restore, reuse by GUID")

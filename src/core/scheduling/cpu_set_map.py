@@ -27,9 +27,12 @@ class _Unavailable(RuntimeError):
     """Internal stable result code only, not an exception from the OS."""
 
 
-def _response(reason=None, *, rows=()):
-    return {"schema_version": 1, "status": "available" if reason is None else "unavailable",
+def _response(reason=None, *, rows=(), system_state=False):
+    response = {"schema_version": 1, "status": "available" if reason is None else "unavailable",
             "reason": reason, "source": SOURCE, "scope": "system_home_processor_snapshot", "rows": list(rows)}
+    if system_state:
+        response.update(state_scope="system_no_target", target_availability="unknown")
+    return response
 
 
 def _active_coordinates(snapshot):
@@ -61,7 +64,7 @@ def _active_coordinates(snapshot):
     return frozenset(coordinates)
 
 
-def _parse_records(data):
+def _parse_records(data, *, system_state=False):
     if type(data) is not bytes or len(data) > _MAX_BUFFER:
         raise _Unavailable("invalid_cpu_set_records")
     by_home = {}
@@ -87,7 +90,20 @@ def _parse_records(data):
             if cpu_set_id in ids or home in by_home:
                 raise _Unavailable("ambiguous_cpu_set_mapping")
             ids.add(cpu_set_id)
-            by_home[home] = cpu_set_id
+            if system_state:
+                # AllFlags follows the three group-relative topology index
+                # bytes and EfficiencyClass, at +19 in SYSTEM_CPU_SET_INFORMATION.
+                # Bit 2 is target-specific; the existing reader passes NULL,
+                # so it does not describe availability to an arbitrary process.
+                flags = data[offset + 19]
+                by_home[home] = {
+                    "cpu_set_id": cpu_set_id,
+                    "parked": bool(flags & 0x01),
+                    "allocated": bool(flags & 0x02),
+                    "real_time": bool(flags & 0x08),
+                }
+            else:
+                by_home[home] = cpu_set_id
         # Skip documented unknown types and any trailing extensions only
         # after establishing the size is inside this snapshot.
         offset += size
@@ -150,26 +166,43 @@ def _windows_reader():
     return lambda: _collect_records(query)
 
 
-def get_cpu_set_map(*, read_topology=None, read_records=None):
-    """Return a nonpersistent bijection, or no mapping if it cannot be verified.
-
-    The system CPU Set read is bracketed by two active-topology reads. Their
-    equal coordinates are a consistency check, not an atomic native snapshot
-    or a guarantee that the mapping will still hold during a later operation.
-    """
+def _get_cpu_sets(*, read_topology=None, read_records=None, system_state=False):
+    def response(reason=None, *, rows=()):
+        return _response(reason, rows=rows, system_state=system_state)
     try:
         reader = _windows_reader() if read_records is None else read_records
         topology_reader = cpu_topology.get_cpu_topology if read_topology is None else read_topology
         before = _active_coordinates(topology_reader())
-        by_home = _parse_records(reader())
+        by_home = _parse_records(reader(), system_state=system_state)
         after = _active_coordinates(topology_reader())
         if before != after:
-            return _response("topology_changed")
+            return response("topology_changed")
         if before != by_home.keys():
-            return _response("cpu_set_topology_mismatch")
-        return _response(rows=({"cpu_set_id": set_id, "group_id": group, "processor_number": processor}
-                               for (group, processor), set_id in sorted(by_home.items())))
+            return response("cpu_set_topology_mismatch")
+        return response(rows=({
+            **(value if system_state else {"cpu_set_id": value}),
+            "group_id": group, "processor_number": processor,
+        } for (group, processor), value in sorted(by_home.items())))
     except _Unavailable as error:
-        return _response(str(error))
+        return response(str(error))
     except (OSError, RuntimeError, TypeError, ValueError):
-        return _response("native_query_failed")
+        return response("native_query_failed")
+
+
+def get_cpu_set_map(*, read_topology=None, read_records=None):
+    """Return the original coordinate/Id-only contract, or no verified mapping.
+
+    The system CPU Set read is bracketed by two active-topology reads. Their
+    equal coordinates are a consistency check, not an atomic native snapshot.
+    """
+    return _get_cpu_sets(read_topology=read_topology, read_records=read_records)
+
+
+def get_cpu_set_inventory(*, read_topology=None, read_records=None):
+    """Read complete system CPU Set coordinates, IDs and documented state bits.
+
+    Parked/allocated/real_time are observations, never a declaration that a
+    given process may use a CPU Set. No process handle or AllocationTag is
+    read. Existing callers of get_cpu_set_map retain the original schema.
+    """
+    return _get_cpu_sets(read_topology=read_topology, read_records=read_records, system_state=True)

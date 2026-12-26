@@ -74,7 +74,7 @@ class Tray:
                 self.menu.Opening += self._populate
                 self.icon.Text = TITLE + "\n双击打开"
                 self.icon.ContextMenuStrip = self.menu
-            self.icon.DoubleClick += self._show
+                self.icon.DoubleClick += self._show
             self.icon.Visible = True
             self.available = bool(self.icon.Visible and self.icon.Icon is not None and self._shell_ready())
         except Exception:
@@ -163,6 +163,8 @@ class Tray:
 
     def _visibility(self, *args):
         from System.Windows.Forms import FormWindowState
+        if self.locked or self.suspended:
+            self._hide_card()
         visible = (self.form.Visible and self.form.WindowState != FormWindowState.Minimized
                    and not self.locked and not self.suspended)
         if visible == self.visible:
@@ -173,7 +175,8 @@ class Tray:
 
     def _show(self, *args):
         from System.Windows.Forms import FormWindowState
-        self._hide_card()
+        if not self._card_pinned:
+            self._hide_card()
         self.form.Show()
         if self.form.WindowState == FormWindowState.Minimized:
             self.form.WindowState = FormWindowState.Normal
@@ -224,10 +227,54 @@ class Tray:
         if args.Button == MouseButtons.Right:
             cx, cy = self._cursor_pos_px()
             self._hover_origin = (cx, cy)
-            if not self._card_visible:
-                self._show_card(cx, cy)
-            if self._hover_timer is not None and not self._hover_timer.Enabled:
+            self._pin_card_at(cx, cy)
+
+    def _pin_card_at(self, x, y):
+        state = self._anim_state
+        card_form = getattr(self.card_window, "native", None)
+        if (state and state["kind"] == "hide" and card_form is not None
+                and not card_form.IsDisposed and card_form.Visible):
+            # Cancel a queued hover dismissal, keeping the card in place.
+            self._anim_timer.Stop()
+            self._anim_state = None
+            card_form.Top = state["from_y"]
+            card_form.Opacity = 1.0
+            self._card_visible = True
+        if self._card_visible:
+            self._set_card_pinned(True)
+        else:
+            self._show_card(x, y, pinned=True)
+
+    def _set_card_pinned(self, pinned):
+        if not self._card_visible or self.exiting or self.locked or self.suspended:
+            return
+        self._card_pinned = pinned
+        self._leave_started_at = None
+        if self._hover_timer is not None:
+            if pinned:
+                self._hover_timer.Stop()
+            elif not self._hover_timer.Enabled:
                 self._hover_timer.Start()
+        self._publish_card_state()
+
+    def _set_card_hover(self, inside):
+        if not self._card_visible:
+            return
+        self._card_js_hover = inside
+        if inside:
+            self._leave_started_at = None
+
+    def _publish_card_state(self):
+        card_form = getattr(self.card_window, "native", None)
+        if card_form is None or card_form.IsDisposed:
+            return
+        wv = getattr(getattr(card_form, "browser", None), "webview", None)
+        if wv is not None and getattr(wv, "CoreWebView2", None) is not None:
+            state = json.dumps({"visible": self._card_visible, "pinned": self._card_pinned})
+            try:
+                wv.ExecuteScriptAsync(f"window.trayCardState?.({state})")
+            except Exception:
+                pass
 
     def _on_icon_hover(self, sender, args):
         if self.card_window is None or self.exiting or self.locked or self.suspended:
@@ -238,10 +285,13 @@ class Tray:
         self._leave_started_at = None
         if not self._card_visible and self._hover_started_at is None:
             self._hover_started_at = time.monotonic()
-        if self._hover_timer is not None and not self._hover_timer.Enabled:
+        if not self._card_pinned and self._hover_timer is not None and not self._hover_timer.Enabled:
             self._hover_timer.Start()
 
     def _on_hover_tick(self, sender, args):
+        if self.exiting or self.locked or self.suspended:
+            self._hide_card()
+            return
         import time
         now = time.monotonic()
         cx, cy = self._cursor_pos_px()
@@ -345,7 +395,7 @@ class Tray:
                 self._anim_timer.Stop()
                 self._finish_hide_card()
 
-    def _show_card(self, anchor_x, anchor_y):
+    def _show_card(self, anchor_x, anchor_y, *, pinned=False):
         card_form = getattr(self.card_window, "native", None)
         if card_form is None or card_form.IsDisposed:
             return
@@ -371,13 +421,8 @@ class Tray:
             if not card_form.Visible:
                 card_form.Show()
             card_form.Location = Point(x, start_y)
-            card_form.BringToFront()
             self._card_visible = True
-            self._leave_started_at = None
-
-            wv = getattr(getattr(card_form, "browser", None), "webview", None)
-            if wv is not None and getattr(wv, "CoreWebView2", None) is not None:
-                wv.ExecuteScriptAsync("window.trayCardShow?.()")
+            self._set_card_pinned(pinned)
 
             if self._anim_timer is not None:
                 self._anim_state = {
@@ -392,17 +437,11 @@ class Tray:
                 card_form.Location = Point(x, target_y)
                 card_form.Opacity = 1.0
         except Exception:
-            self._card_visible = False
+            self._hide_card()
 
     def _finish_hide_card(self):
         card_form = getattr(self.card_window, "native", None)
         if card_form is not None and not card_form.IsDisposed:
-            try:
-                wv = getattr(getattr(card_form, "browser", None), "webview", None)
-                if wv is not None and getattr(wv, "CoreWebView2", None) is not None:
-                    wv.ExecuteScriptAsync("window.trayCardHide?.()")
-            except Exception:
-                pass
             try:
                 card_form.Hide()
                 card_form.Opacity = 1.0
@@ -415,11 +454,14 @@ class Tray:
         self._card_js_hover = False
         if self._hover_timer is not None and self._hover_timer.Enabled:
             self._hover_timer.Stop()
-        if not self._card_visible:
+        was_visible = self._card_visible
+        if not was_visible and not self._anim_state:
             return
-        self._card_visible = False
+        self._card_visible = self._card_pinned = False
+        if was_visible:
+            self._publish_card_state()
         card_form = getattr(self.card_window, "native", None)
-        if animated and self._anim_timer is not None and card_form is not None and not card_form.IsDisposed:
+        if was_visible and animated and self._anim_timer is not None and card_form is not None and not card_form.IsDisposed:
             import time
             cur_y = int(card_form.Top)
             self._anim_state = {

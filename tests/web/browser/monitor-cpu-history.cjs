@@ -120,9 +120,16 @@ function fixture() {
     assert.equal(await article.evaluate(node => node.scrollWidth <= node.clientWidth), true);
     assert.equal(await summary.evaluate(node => node === document.activeElement), true);
 
+    await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    await waitStatus("2 条 · Windows 系统计时（单处理器组）");
+    assert.equal(await n(), 3);
+    assert.deepEqual(await page.evaluate(() => cpuHistoryAudit.paused), []);
+    assert.match(await page.locator("#monitor").innerText(), /57.5%|58%/);
+
     await advance();
     await answer(3, 73, "legacy");
     await waitStatus("无法核对单处理器组的读数来源，未保留记录。");
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await empty();
     assert.match(await page.locator("#monitor").innerText(), /73%/); // Existing live view unchanged.
     await advance();
@@ -178,21 +185,22 @@ function fixture() {
     await advance();
     await page.getByRole("button", {name:"前后对照",exact:true}).click();
     await details.waitFor({state:"hidden"});
-    await empty();
-    await page.getByRole("button", {name:"返回读数",exact:true}).click();
-    await details.waitFor();
-    await expand();
     await answer(12, 97, "valid");
-    await waitStatus("等待本次打开后的有效读数。");
-    await empty();
+    await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    await details.waitFor();
+    assert.equal(await details.evaluate(el => el.open), true);
+    await waitStatus("2 条 · Windows 系统计时（单处理器组）");
+    assert.match((await rows())[0], /97\.0%/);
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    assert.equal(await n(), 13);
     await advance();
     await answer(13, 46, "valid");
-    await waitStatus("1 条 · Windows 系统计时（单处理器组）");
+    await waitStatus("3 条 · Windows 系统计时（单处理器组）");
     assert.match((await rows())[0], /46\.0%/);
     await advance();
     await answer(14, 46, "valid"); // Stable load with a fresh native timestamp.
-    await waitStatus("2 条 · Windows 系统计时（单处理器组）");
-    assert.ok((await rows()).every(value => /46\.0%/.test(value)));
+    await waitStatus("4 条 · Windows 系统计时（单处理器组）");
+    assert.ok((await rows()).slice(0,2).every(value => /46\.0%/.test(value)));
     assert.notEqual(await list.locator("time").nth(0).getAttribute("datetime"),
       await list.locator("time").nth(1).getAttribute("datetime"));
     // The last sample arrives later than the regular cadence. Its real
@@ -205,13 +213,15 @@ function fixture() {
         new Promise(resolve => cpuHistoryAudit.cores.push(resolve));
     });
     await answer(15, 100, "valid");
-    await waitStatus("3 条 · Windows 系统计时（单处理器组）");
+    await waitStatus("5 条 · Windows 系统计时（单处理器组）");
     const points = await dots();
     const timesNewestFirst = await list.locator("time").evaluateAll(nodes => nodes.map(node => Date.parse(node.dateTime)));
-    const [lastAt, middleAt, firstAt] = timesNewestFirst;
+    const [lastAt, middleAt] = timesNewestFirst;
+    const firstAt = timesNewestFirst.at(-1);
     const middleX = (4 + 312 * (middleAt - firstAt) / (lastAt - firstAt)).toFixed(2);
     assert.notEqual(middleX, "160.00");
-    assert.deepEqual(points, ["M4.00 31.84h0", "M"+middleX+" 31.84h0", "M316.00 7.00h0"]);
+    assert.equal(points.at(-2), "M"+middleX+" 31.84h0");
+    assert.equal(points.at(-1), "M316.00 7.00h0");
     assert.deepEqual(await times.evaluateAll(nodes => nodes.map(n => Date.parse(n.dateTime))), [firstAt,lastAt]);
     assert.equal(await chart.evaluate(n => n.scrollWidth <= n.clientWidth),true);
 
@@ -246,6 +256,8 @@ function fixture() {
       const graph = document.querySelector("#monitor-cpu-history-chart").getBoundingClientRect();
       return graph.top >= body.top - 1 && graph.bottom <= body.bottom + 1;
     }, null, {polling:100});
+    await summary.focus();
+    await page.keyboard.press("Shift");
     assert.equal(await summary.evaluate(n => n.matches(":focus-visible") &&
       getComputedStyle(n).outlineStyle !== "none" && getComputedStyle(n).outlineOffset === "-2px"),true);
     if (process.env.PPM_CPU_PLOT_SCREENSHOT) await page.screenshot({path:process.env.PPM_CPU_PLOT_SCREENSHOT});
@@ -256,7 +268,7 @@ function fixture() {
     await page.waitForFunction(() => !document.querySelector("#monitor-cpu-history-marks").childElementCount);
     await empty();
     await expand();
-    await page.waitForFunction(() => document.querySelector("#monitor-cpu-history-marks").childElementCount === 3);
+    await page.waitForFunction(() => document.querySelector("#monitor-cpu-history-marks").childElementCount === 5);
     assert.deepEqual(await dots(),points);
     assert.equal(await n(),16);
     // Changing views must not reuse an old per-core reply or sample in the background.

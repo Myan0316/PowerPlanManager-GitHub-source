@@ -89,10 +89,13 @@ class PlanApi:
                                                visibility_epoch=self._rule_backup_visibility_epoch,
                                                without_visibility_change=self._rule_backup_visibility_guard,
                                                without_source_writes=self._rule_backup_source_guard)
+        from core.monitoring.hardware_inventory import HardwareInventory
+        self._hardware_inventory = HardwareInventory()
         self._monitor = None
         self._monitor_stop = threading.Event()
         self._monitor_worker = None
         self._monitor_last = None
+        self._monitor_reading = None
         self._cpu_history = deque(maxlen=60)
         self._monitor_min_session = 1
         self._monitor_lock = threading.Lock()
@@ -101,7 +104,9 @@ class PlanApi:
         self._monitor_generation = -1
         self._monitor_paused = False
         self._monitor_comparison = MonitorComparisonSession()
-        self._monitor_epoch = self._monitor_epoch_key = None
+        self._monitor_view_key = None
+        self._monitor_comparison_revision = -1
+        self._monitor_epoch = None
         self._config_issue = ""
         try:
             self._settings = app_settings.read_settings(strict=True)
@@ -199,6 +204,7 @@ class PlanApi:
         with self._monitor_lock:
             self._monitor_paused = True
             self._close_monitor()
+            self._monitor_reading = None
             self._cpu_history.clear()
         # Any helper whose exit wasn't proved during a write keeps its exact
         # handle. Closing the widget must not grant an affirmative drain.
@@ -206,9 +212,10 @@ class PlanApi:
 
     def _drop_monitor_comparison(self):
         self._monitor_comparison.leave(self._monitor_epoch)
-        self._monitor_epoch = self._monitor_epoch_key = None
+        self._monitor_epoch = None
 
     def _close_monitor(self):
+        self._monitor_view_key = None
         self._drop_monitor_comparison()
         if self._monitor is not None:
             self._monitor.close()
@@ -414,8 +421,12 @@ class PlanApi:
 
         sampler = getattr(self, "_process_metrics_sampler", None)
         if sampler is None:
-            sampler = ProcessMetricsSampler()
-            self._process_metrics_sampler = sampler
+            from desktop.scheduling.process_instance_observation import ProcessInstanceObserver
+            with self._lock:
+                sampler = getattr(self, "_process_metrics_sampler", None)
+                if sampler is None:
+                    sampler = ProcessMetricsSampler(identity_factory=ProcessInstanceObserver)
+                    self._process_metrics_sampler = sampler
         return sampler.sample()
 
     def get_per_core_utilization(self):
@@ -450,16 +461,11 @@ class PlanApi:
         raise RuntimeError("当前仅支持保存分组方案，不能按文件名修改进程。")
 
     def tray_card_snapshot(self):
-        """Lightweight snapshot for the tray hover card; samples only while card is visible."""
-        import time
-        from core.monitoring import hardware
-        from core.power import power_plans
-
-        tray_monitor = getattr(self, "_tray_monitor", None)
-        if tray_monitor is None:
-            tray_monitor = hardware.Monitor()
-            self._tray_monitor = tray_monitor
-        hw = tray_monitor.sample()
+        """Read the desktop monitor projection without a second native sampler."""
+        with self._monitor_lock:
+            reading = self._monitor_reading
+        current = project_sample(reading, time.time_ns() // 1_000_000)
+        hw = reading if current["status"] == "available" else {}
         now = time.monotonic()
         cached_at = getattr(self, "_tray_plans_at", 0.0)
         plans_list = getattr(self, "_tray_plans_cache", None)
@@ -470,7 +476,7 @@ class PlanApi:
                 self._tray_plans_cache = plans_list
                 self._tray_plans_at = now
             except Exception:
-                plans_list = plans_list or []
+                plans_list = []
         active_plan = next((p["name"] for p in plans_list if p["active"]), None)
         status = self._switcher.status() if hasattr(self, "_switcher") else {}
         return {
@@ -480,42 +486,34 @@ class PlanApi:
             "cpu": hw.get("cpu"),
             "mean": hw.get("mean"),
             "peak": hw.get("peak"),
-            "thermal": hw.get("thermal"),
+            "sensorSnapshot": current,
             "thermalNote": hw.get("thermalNote"),
             "gpu": hw.get("gpu") or [],
             "autoSwitchEnabled": bool(status.get("enabled") and not status.get("paused")),
             "autoSwitchConfigured": bool(status.get("enabled")),
         }
 
-    def tray_card_stop_sampling(self):
-        monitor = getattr(self, "_tray_monitor", None)
-        if monitor is not None:
-            self._tray_monitor = None
-            try:
-                monitor.close()
-            except Exception:
-                pass
-        return True
-
     def tray_card_set_pinned(self, pinned):
         tray = getattr(self, "_tray", None)
-        if tray is not None:
-            tray._card_pinned = bool(pinned)
-        return {"pinned": bool(pinned)}
+        if tray is not None and type(pinned) is bool:
+            tray._dispatch(lambda: tray._set_card_pinned(pinned))
 
     def tray_card_set_hover(self, inside):
         tray = getattr(self, "_tray", None)
-        if tray is not None:
-            tray._card_js_hover = bool(inside)
-            if inside:
-                tray._leave_started_at = None
-        return {"inside": bool(inside)}
+        if tray is not None and type(inside) is bool:
+            tray._dispatch(lambda: tray._set_card_hover(inside))
 
     def tray_card_action(self, action, payload=None):
         import time
         tray = getattr(self, "_tray", None)
         if tray is None:
             return {"ok": False}
+        if action == "card-state":
+            tray._dispatch(tray._publish_card_state)
+            return {"ok": True}
+        if action == "close-card":
+            tray._dispatch(tray._hide_card)
+            return {"ok": True}
         tray._last_card_interact = time.monotonic()
         if action == "show":
             tray._dispatch(tray._show)
@@ -527,15 +525,16 @@ class PlanApi:
             tray._dispatch(tray._exit)
             return {"ok": True}
         if action == "activate" and isinstance(payload, dict):
-            from core.power import power_plans
-            plan_id = payload.get("plan")
-            if not plan_id:
+            from core.common.validation import resolve_guid
+            try:
+                plan_id = resolve_guid(payload.get("plan"))
+                expected = resolve_guid(payload.get("expected"))
+            except ValueError:
                 return {"ok": False}
             try:
-                try:
-                    plans = self.activate(plan_id)
-                except Exception:
-                    plans = power_plans.activate(plan_id)
+                # The tray only requests the standard guarded activation.
+                # No fallback write after stale state, refusal, or lost receipt.
+                plans = self.activate(plan_id, expected_active=expected)
                 self._tray_plans_cache = [
                     {"id": p["id"], "name": p["name"], "active": bool(p["active"])}
                     for p in plans
@@ -544,7 +543,8 @@ class PlanApi:
                 tray._dispatch(lambda: tray._send({"type": "available", "plan": plan_id}))
                 return {"ok": True, "plans": self._tray_plans_cache}
             except Exception as error:
-                return {"ok": False, "error": str(error)}
+                self._tray_plans_cache = None
+                return {"ok": False, "unconfirmed": self._unknown_state, "error": str(error)}
         if action == "toggle-auto":
             status = self._switcher.status() if hasattr(self, "_switcher") else {}
             if status.get("enabled"):
@@ -2450,6 +2450,17 @@ class PlanApi:
                 self._configure()
             return self._settings
 
+    def scan_hardware_inventory(self, category=None):
+        """Local read-only scan; one bounded job at a time, no elevation."""
+        if self._closing:
+            return {"schema_version": 1, "status": "unavailable", "scan_id": None,
+                    "categories": [], "reason": "closing"}
+        return self._hardware_inventory.scan(category)
+
+    def hardware_inventory_summary_preview(self):
+        """Preview the default redacted summary without copying or saving."""
+        return self._hardware_inventory.summary_preview()
+
     def _start_realtime_monitor(self):
         # WebView timers may be suspended while the desktop is in the tray.
         with self._monitor_lock:
@@ -2467,7 +2478,7 @@ class PlanApi:
                     return
                 # Visible requests share the same native counter baseline. Give
                 # their 2 s timer a little slack before taking over a missed poll.
-                interval = 2.5 if self._monitor_epoch is not None else 2.0
+                interval = 2.5 if self._monitor_view_key is not None else 2.0
                 if self._monitor_last is not None:
                     delay = interval - (time.monotonic() - self._monitor_last)
                     if delay > 0:
@@ -2479,11 +2490,13 @@ class PlanApi:
                     self._record_cpu(result, project_sample(result, time.time_ns() // 1_000_000))
                 except Exception:
                     # Never bridge a failed sensor read with an invented line.
+                    self._monitor_reading = None
                     self._cpu_history.clear()
                 self._monitor_last = time.monotonic()
                 delay = 2.0
 
     def _record_cpu(self, result, current):
+        self._monitor_reading = result
         at = current["observed_at_ms"]
         if at is None or current["status"] != "available":
             self._cpu_history.clear()
@@ -2497,6 +2510,7 @@ class PlanApi:
         self._cpu_history.append({"at": at, "basis": result.get("cpuHistoryBasis"), "metrics": rows})
 
     def _pause_monitor_view(self):
+        self._monitor_view_key = None
         if self._monitor_worker is None:
             self._close_monitor()
         else:
@@ -2524,42 +2538,64 @@ class PlanApi:
             self._monitor_paused = False
         return generation >= self._monitor_generation
 
-    def _monitor_command_epoch(self, generation, session):
-        """Get a live local bridge epoch without opening/resuming a monitor."""
-        if (type(generation) is not int or type(session) is not int
-                or self._closing or not self._desktop_visible or self._monitor is None
-                or session < self._monitor_min_session or self._monitor_paused
-                or self._monitor_epoch_key != (generation, session)):
-            return None
-        return self._monitor_epoch
+    def _monitor_view_current(self, generation, session):
+        return (type(generation) is int and type(session) is int
+                and not self._closing and self._desktop_visible and self._monitor is not None
+                and session >= self._monitor_min_session and not self._monitor_paused
+                and self._monitor_view_key == (generation, session))
 
-    def begin_monitor_comparison(self, generation, session, metric, duration_ms, confirmed):
+    def _advance_monitor_comparison_scope(self, revision, focused):
+        # A late sample/command from before blur cannot revive its comparison.
+        # Only the newer focus scope can start a new, unarmed comparison.
+        if revision > self._monitor_comparison_revision:
+            self._monitor_comparison_revision = revision
+            self._drop_monitor_comparison()
+            if focused:
+                self._monitor_epoch = self._monitor_comparison.enter()
+
+    def suspend_monitor_comparison(self, generation, session, revision):
+        with self._monitor_lock:
+            if (self._monitor_view_current(generation, session)
+                    and type(revision) is int and revision >= 0):
+                self._advance_monitor_comparison_scope(revision, False)
+
+    def _monitor_command_epoch(self, generation, session, revision):
+        """Get a live local comparison epoch without resuming a monitor."""
+        if (self._monitor_view_current(generation, session) and type(revision) is int
+                and revision == self._monitor_comparison_revision):
+            return self._monitor_epoch
+        return None
+
+    def begin_monitor_comparison(self, generation, session, metric, duration_ms, confirmed, revision=0):
         """Arm an already-visible monitor after the local UI explicitly confirms."""
         with self._monitor_lock:
-            epoch = self._monitor_command_epoch(generation, session)
+            epoch = self._monitor_command_epoch(generation, session, revision)
             if epoch is None or confirmed is not True:
                 return None
             return self._monitor_comparison.request_before(
                 epoch, metric=metric, duration_ms=duration_ms,
                 same_workload_confirmed=confirmed, now_ms=time.time_ns() // 1_000_000)
 
-    def continue_monitor_comparison(self, generation, session, ticket, confirmed):
+    def continue_monitor_comparison(self, generation, session, ticket, confirmed, revision=0):
         """Arm the after window after a second explicit local confirmation."""
         with self._monitor_lock:
-            epoch = self._monitor_command_epoch(generation, session)
+            epoch = self._monitor_command_epoch(generation, session, revision)
             if epoch is None or confirmed is not True:
                 return None
             return self._monitor_comparison.request_after(
                 epoch, ticket, same_workload_confirmed=confirmed, now_ms=time.time_ns() // 1_000_000)
 
-    def cancel_monitor_comparison(self, generation, session, ticket):
+    def cancel_monitor_comparison(self, generation, session, ticket, revision=0):
         with self._monitor_lock:
-            epoch = self._monitor_command_epoch(generation, session)
+            epoch = self._monitor_command_epoch(generation, session, revision)
             return self._monitor_comparison.cancel(epoch, ticket) if epoch is not None else None
 
-    def hardware_status(self, generation=0, session=0):
+    def hardware_status(self, generation=0, session=0, comparison_revision=0, comparison_focused=True):
         # This lock is independent of power writes. Check again after taking
         # it: an older bridge request may arrive after hide or final shutdown.
+        if (type(comparison_revision) is not int or comparison_revision < 0
+                or type(comparison_focused) is not bool):
+            raise ValueError("对照焦点代次无效。")
         with self._monitor_lock:
             if (not self._monitor_request(generation, session)
                     or (generation == self._monitor_generation and self._monitor_paused)):
@@ -2569,7 +2605,7 @@ class PlanApi:
             if self._monitor is None:
                 self._monitor = hardware.Monitor(desktop_cpu_history=True)
             key = (generation, session)
-            first = self._monitor_epoch_key != key
+            first = self._monitor_view_key != key
             if first:
                 # Opening just after a background read can otherwise produce
                 # two identical GetSystemTimes counters and invalidate the line.
@@ -2578,9 +2614,10 @@ class PlanApi:
                     if remaining > 0 and self._monitor_stop.wait(remaining):
                         return None
                 self._drop_monitor_comparison()
-                self._monitor_epoch = self._monitor_comparison.enter()
-                self._monitor_epoch_key = key
-            epoch = self._monitor_epoch
+                self._monitor_view_key = key
+                self._monitor_comparison_revision = -1
+            self._advance_monitor_comparison_scope(comparison_revision, comparison_focused)
+            epoch = self._monitor_command_epoch(generation, session, comparison_revision) if comparison_focused else None
             needs_context = self._monitor_comparison.needs_context(epoch)
             evidence = None
 
@@ -2588,7 +2625,7 @@ class PlanApi:
                 # A narrow, read-only bracket around this already-requested
                 # sampling call, never a separate poll or powercfg invocation.
                 before = monitor_active_plan.read()
-                if self._monitor_command_epoch(generation, session) is not epoch:
+                if not self._monitor_view_current(generation, session):
                     self._drop_monitor_comparison()
                     return None
                 try:
@@ -2596,7 +2633,7 @@ class PlanApi:
                 except Exception:
                     self._monitor_comparison.observation_failed(epoch)
                     raise
-                if self._monitor_command_epoch(generation, session) is not epoch:
+                if not self._monitor_view_current(generation, session):
                     self._drop_monitor_comparison()
                     return None
                 if before is not None and not self._unknown_state and not self._lock.locked():
@@ -2612,7 +2649,7 @@ class PlanApi:
                         self._monitor_comparison.observation_failed(epoch)
                     raise
 
-            if self._monitor_command_epoch(generation, session) is not epoch:
+            if not self._monitor_view_current(generation, session):
                 self._drop_monitor_comparison()
                 return None
             now = time.time_ns() // 1_000_000
@@ -2782,8 +2819,8 @@ class PlanApi:
             if not self._ready:
                 self._ready = True
                 self._configure()
-            # Indexed labels are hints. Expensive verification is deferred to the
-            # actual scenario preview, which always checks the live fingerprint.
+            # Only verify the active indexed plan here. Other copies are
+            # re-checked on scenario preview before they can be reused.
             available = {p["id"] for p in plans}
             rule = self._settings["AutoSwitch"]
             if (rule["Enabled"] and not self._switcher.status()["paused"]
@@ -2791,6 +2828,10 @@ class PlanApi:
                          or rule["Restore"] == "plan" and rule["RestorePlan"] not in available)):
                 self._switcher.pause("目标或恢复计划已不存在，请在设置中重新选择。")
             self._copies = home_presets.labels(available)
+            active_id = next(p["id"] for p in plans if p["active"])
+            if active_id in self._copies:
+                self._copies.pop(active_id)
+                self._copies.update(home_presets.labels({active_id}, verify=True))
             if self._previous and not any(
                     p["id"] == self._previous["from"] and p["active"] for p in plans):
                 self._previous = None
@@ -2880,8 +2921,11 @@ class PlanApi:
                     result = presets.create(data["base"], data["newName"], data["targets"], True,
                                             expected_active=previous, preset_id=preset,
                                             version=data["recipeVersion"], token=data["recipeToken"])
-                    self._record_preset(result, preset, previous)
+                    self._record_preset(result, preset, previous, version=data["recipeVersion"])
                     return result
+                if choice == previous:
+                    return {"PlanId": previous, "Name": data["previousName"],
+                            "Complete": True, "Activated": True, "AlreadyActive": True}
                 plans = power_plans.activate(choice, expected_active=previous)
                 self._activated(choice, previous)
                 return {"PlanId": choice, "Name": next(p["name"] for p in plans if p["active"]),

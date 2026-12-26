@@ -44,59 +44,105 @@
     statusText: "",
   };
 
-  function allLogicalNumbers() {
-    if (!arch?.sections?.length) return [];
-    const nums = [];
-    for (const sec of arch.sections) {
-      for (const c of sec.cores) {
-        for (const p of c.processors) nums.push(p);
+  // Group and processor number together identify a logical processor. Only
+  // the backend's explicitly supported group-0 scope can become numeric drafts.
+  const coordKey = p => `${p.group_id}:${p.processor_number}`;
+  const validCoordinate = p => Number.isInteger(p?.group_id) && p.group_id >= 0
+    && Number.isInteger(p?.processor_number) && p.processor_number >= 0 && p.processor_number < 64;
+  const processors = c => c.logical_processors;
+  function validatedTopology(value) {
+    if (value?.schema_version !== 2 || value.status !== "available" ||
+        typeof value.snapshot_id !== "string" || !value.snapshot_id ||
+        !Array.isArray(value.sections) || !value.sections.length ||
+        !Array.isArray(value.processor_groups)) return null;
+    const lp = new Set(), cores = new Set(), sectionIds = new Set(), groups = new Set();
+    for (const sec of value.sections) {
+      if (!sec.id || sectionIds.has(sec.id) || !sec.cores?.length ||
+          !Array.isArray(sec.logical_processors) || sec.logical_processors.some(p => !validCoordinate(p))) return null;
+      sectionIds.add(sec.id);
+      const declared = new Set(sec.logical_processors.map(coordKey));
+      if (declared.size !== sec.logical_processors.length) return null;
+      for (const core of sec.cores) {
+        if (!Number.isInteger(core.core_index) || core.core_index < 0 || cores.has(core.core_index) ||
+            !Array.isArray(processors(core)) || !processors(core).length) return null;
+        cores.add(core.core_index);
+        const siblings = new Set();
+        for (const p of processors(core)) {
+          if (!validCoordinate(p)) return null;
+          const key = coordKey(p);
+          if (lp.has(key) || !declared.delete(key)) return null;
+          lp.add(key); groups.add(p.group_id); siblings.add(p.group_id);
+        }
+        if (siblings.size !== 1) return null;
       }
+      if (declared.size) return null;
     }
-    return nums.sort((a, b) => a - b);
+    if (lp.size !== value.logical_count || cores.size !== value.physical_count ||
+        groups.size !== value.processor_groups.length || value.processor_groups.some(g => !groups.has(g))) return null;
+    return value;
   }
-
-  function toneOfProcessor(lp) {
-    if (!arch?.sections) return "pcore";
-    for (const sec of arch.sections) {
-      for (const c of sec.cores) {
-        if (c.processors.includes(lp)) return sec.tone || "pcore";
-      }
-    }
-    return "pcore";
+  function selectionAvailable() {
+    return arch?.selection_scope === "group0" && arch.processor_groups.length === 1 &&
+      arch.processor_groups[0] === 0;
   }
-
   function sectionProcessors(sec) {
-    const out = [];
-    for (const c of sec.cores) {
-      for (const p of c.processors) out.push(p);
-    }
-    return out;
+    return selectionAvailable() ? sec.cores.flatMap(c => processors(c).map(p => p.processor_number)) : [];
   }
-
-  function firstThreadPerCore() {
-    if (!arch?.sections) return [];
-    const out = [];
-    for (const sec of arch.sections) {
-      for (const c of sec.cores) {
-        if (c.processors.length) out.push(c.processors[0]);
-      }
-    }
-    return out;
+  function allLogicalNumbers() {
+    return (arch?.sections || []).flatMap(sectionProcessors).sort((a,b) => a-b);
   }
-
+  function coreReading(lp) {
+    const nums = allLogicalNumbers();
+    return nums.length && nums.length === coreUtil.length && nums.every((n,i) => n === i)
+      ? coreUtil[lp] : null;
+  }
+  function toneOfProcessor(lp) {
+    return arch?.sections.find(sec => sectionProcessors(sec).includes(lp))?.tone || "pcore";
+  }
+  function firstThreadPerCore(sections = arch?.sections || []) {
+    return selectionAvailable() ? sections.flatMap(sec => sec.cores.map(c =>
+      Math.min(...processors(c).map(p => p.processor_number)))) : [];
+  }
+  function confirmedPartition(sec) {
+    return sec.status === "confirmed" && ["ccd", "ccx"].includes(sec.partition_kind) &&
+      arch.classification_status === "confirmed" &&
+      arch.relationships?.[sec.partition_kind]?.status === "confirmed" &&
+      arch.relationships[sec.partition_kind].sections?.some(part =>
+        part.id === sec.id && part.status === "confirmed" &&
+        Array.isArray(part.logical_processors) && part.logical_processors.every(validCoordinate) &&
+        new Set(part.logical_processors.map(coordKey)).size === sec.logical_processors.length &&
+        sec.logical_processors.every(p => part.logical_processors.some(q => coordKey(q) === coordKey(p))));
+  }
+  function currentCoreDraft(g) {
+    return selectionAvailable() && g.topology_snapshot_id === arch.snapshot_id &&
+      [...g.cores].every(n => allLogicalNumbers().includes(n));
+  }
+  function newGroup(id, name, mode = "cpuset", prio = "normal") {
+    return {id, name, cores: new Set(), mode, prio,
+      topology_snapshot_id: selectionAvailable() ? arch.snapshot_id : null};
+  }
   function defaultGroupsForArch() {
-    const all = allLogicalNumbers();
-    const firstSec = arch?.sections?.[0] ? sectionProcessors(arch.sections[0]) : all;
-    const secondSec = arch?.sections?.[1] ? sectionProcessors(arch.sections[1]) : all;
-    const halfSecond = secondSec.length > 4 ? secondSec.slice(0, Math.ceil(secondSec.length / 2)) : secondSec;
     return [
-      {id: "game", name: "3A 游戏", cores: new Set(firstSec), mode: "affinity", prio: "high"},
-      {id: "stream", name: "直播推流", cores: new Set(halfSecond), mode: "cpuset", prio: "above"},
-      {id: "work", name: "生产力", cores: new Set(all), mode: "cpuset", prio: "normal"},
-      {id: "daily", name: "日常应用", cores: new Set(secondSec), mode: "cpuset", prio: "normal"},
-      {id: "chat", name: "聊天软件", cores: new Set(halfSecond), mode: "cpuset", prio: "below"},
-      {id: "sys", name: "Windows 系统", cores: new Set(secondSec), mode: "cpuset", prio: "normal"},
+      newGroup("game", "3A 游戏", "affinity", "high"),
+      newGroup("stream", "直播推流", "cpuset", "above"),
+      newGroup("work", "生产力"),
+      newGroup("daily", "日常应用"),
+      newGroup("chat", "聊天软件", "cpuset", "below"),
+      newGroup("sys", "Windows 系统"),
     ];
+  }
+  function validCoreControl(group, snapshot, generation, node) {
+    return selectionAvailable() && arch.snapshot_id === snapshot && generation === pollGeneration
+      && state.group === group.id && groupOf(group.id) === group && node.isConnected;
+  }
+  function selectDraft(g, values, snapshot, generation, node) {
+    if (!validCoreControl(g, snapshot, generation, node) ||
+        !values.every(n => allLogicalNumbers().includes(n))) return;
+    g.cores = new Set(values);
+    g.topology_snapshot_id = arch.snapshot_id;
+    markDraftChanged();
+    renderSide();
+    renderDetail();
   }
 
   function groupOf(id) {
@@ -104,7 +150,8 @@
   }
 
   function groupSummary(g) {
-    if (!arch?.sections?.length) return `${g.cores.size} 线程`;
+    if (!g.cores.size) return "尚未选择核心";
+    if (!currentCoreDraft(g)) return `保存 ${g.cores.size} 项 · 需要重新确认核心`;
     const parts = [];
     for (const sec of arch.sections) {
       const secProcs = sectionProcessors(sec);
@@ -116,7 +163,7 @@
   }
 
   function fmtMem(mb) {
-    if (!mb) return "—";
+    if (!Number.isFinite(mb) || mb < 0) return "—";
     return mb >= 1024 ? (mb / 1024).toFixed(1) + " GB" : Math.round(mb) + " MB";
   }
 
@@ -279,7 +326,7 @@
       for (const lp of sampleNums) {
         const dot = document.createElement("i");
         dot.classList.add(toneOfProcessor(lp));
-        if (g.cores.has(lp)) dot.classList.add("on");
+        if (currentCoreDraft(g) && g.cores.has(lp)) dot.classList.add("on");
         mini.append(dot);
       }
       const sub = document.createElement("span");
@@ -406,17 +453,17 @@
 
       const tdTh = document.createElement("td");
       tdTh.className = "num";
-      tdTh.textContent = String(p.threads ?? 0);
+      tdTh.textContent = Number.isFinite(p.threads) ? String(p.threads) : "—";
 
       const tdCpu = document.createElement("td");
       tdCpu.className = "num";
       const bar = document.createElement("span");
       bar.className = "pa-cbar";
       const fill = document.createElement("i");
-      fill.style.width = Math.min(100, p.cpu || 0) + "%";
+      fill.style.width = Number.isFinite(p.cpu) ? Math.min(100, Math.max(0, p.cpu)) + "%" : "0%";
       bar.append(fill);
       const val = document.createElement("span");
-      val.textContent = (p.cpu || 0).toFixed(1) + "%";
+      val.textContent = Number.isFinite(p.cpu) ? p.cpu.toFixed(1) + "%" : "—";
       tdCpu.append(bar, val);
 
       const tdMem = document.createElement("td");
@@ -491,18 +538,15 @@
     if (arch?.is_x3d) {
       const x3d = document.createElement("span");
       x3d.className = "pa-vendor-badge x3d";
-      x3d.textContent = "3D V-Cache";
+      x3d.textContent = "型号资料：3D V-Cache";
       bar.append(x3d);
-    } else if (arch?.layout_kind === "intel_hybrid") {
-      const hyb = document.createElement("span");
-      hyb.className = "pa-vendor-badge intel";
-      hyb.textContent = "混合 P+E";
-      bar.append(hyb);
-    } else if (arch?.layout_kind === "amd_multi_ccd") {
-      const ccd = document.createElement("span");
-      ccd.className = "pa-vendor-badge amd";
-      ccd.textContent = "多 CCD";
-      bar.append(ccd);
+    }
+    const layoutLabels = {efficiency_classes:"效率类别", amd_ccx:"CCX 分区", amd_multi_ccd:"CCD 分区", l3_domains:"L3 缓存组"};
+    if (layoutLabels[arch?.layout_kind]) {
+      const layout = document.createElement("span");
+      layout.className = "pa-vendor-badge " + (vendor === "amd" ? "amd" : "intel");
+      layout.textContent = layoutLabels[arch.layout_kind];
+      bar.append(layout);
     }
 
     const brand = document.createElement("span");
@@ -513,35 +557,51 @@
     return bar;
   }
 
-  function buildChip(lp, tone, group, editable) {
+  function showCoreReading(node, coord, pct) {
+    const known = Number.isFinite(pct);
+    node.dataset.utilization = known ? "available" : "unknown";
+    node.style.setProperty("--u", known ? Math.max(0, Math.min(100, Math.round(pct))) + "%" : "0%");
+    node.querySelector(".pa-chip-unknown").hidden = known;
+    node.title = `处理器组 ${coord.group_id} · 逻辑处理器 ${coord.processor_number}`
+      + (known ? " · 占用 " + pct.toFixed(0) + "%" : " · 占用未读取");
+    if (node.tagName === "BUTTON") node.setAttribute("aria-label", node.title);
+  }
+  function buildChip(coord, tone, group, editable) {
+    const lp = coord.processor_number;
     const node = document.createElement(editable ? "button" : "div");
     node.className = "pa-chip " + tone;
     node.dataset.lp = String(lp);
+    node.dataset.processorGroup = String(coord.group_id);
     const u = document.createElement("i");
     u.className = "u";
     const span = document.createElement("span");
-    span.textContent = String(lp);
-    node.append(u, span);
-    const pct = coreUtil[lp] ?? 0;
-    node.style.setProperty("--u", Math.round(pct) + "%");
-    node.title = `逻辑处理器 ${lp}`;
-    if (group?.cores.has(lp)) node.classList.add("on");
+    span.textContent = selectionAvailable() ? String(lp) : `G${coord.group_id}·${lp}`;
+    const unknown = document.createElement("small");
+    unknown.className = "pa-chip-unknown";
+    unknown.textContent = "—";
+    unknown.setAttribute("aria-hidden", "true");
+    node.append(u, span, unknown);
+    showCoreReading(node, coord, coreReading(lp));
+    const checked = group && currentCoreDraft(group) && group.cores.has(lp);
+    if (checked) node.classList.add("on");
 
     if (editable) {
+      const snapshot = arch.snapshot_id, generation = pollGeneration;
+      const guard = () => validCoreControl(group, snapshot, generation, node);
       node.type = "button";
       node.setAttribute("aria-pressed", String(group.cores.has(lp)));
       node.addEventListener("pointerdown", e => {
-        if (e.button !== 0) return;
+        if (e.button !== 0 || !guard()) return;
         e.preventDefault();
         paintOn = !group.cores.has(lp);
         painting = group;
         applyPaint(node, lp);
       });
       node.addEventListener("pointerenter", () => {
-        if (painting === group) applyPaint(node, lp);
+        if (painting === group && guard()) applyPaint(node, lp);
       });
       node.addEventListener("click", e => {
-        if (e.detail === 0) {
+        if (e.detail === 0 && guard()) {
           paintOn = !group.cores.has(lp);
           painting = group;
           applyPaint(node, lp);
@@ -554,7 +614,7 @@
 
   function applyPaint(node, lp) {
     const g = painting;
-    if (!g) return;
+    if (!g || !currentCoreDraft(g) || !allLogicalNumbers().includes(lp)) return;
     if (paintOn) g.cores.add(lp);
     else g.cores.delete(lp);
     node.classList.toggle("on", paintOn);
@@ -577,6 +637,49 @@
       return wrap;
     }
 
+    const evidence = document.createElement("details");
+    evidence.className = "pa-topology-evidence";
+    const summary = document.createElement("summary");
+    summary.textContent = "查看识别依据";
+    const status = {confirmed:"已确认分区", partial:"部分确认", conflict:"拓扑信息冲突",
+      unknown_model:"型号待补充", unavailable:"无法读取"};
+    const basis = document.createElement("p");
+    basis.className = "pa-hint";
+    basis.textContent = (status[arch.classification_status] || "识别状态未知")
+      + " · 本机：Windows 物理核心、同胞线程及其处理器组"
+      + (arch.catalog_version ? " · 内置库 " + arch.catalog_version : "");
+    evidence.append(summary, basis);
+    const model = arch.model_specification || {};
+    const spec = document.createElement("p");
+    spec.className = "pa-hint";
+    spec.textContent = model.status === "matched_specification"
+      ? `型号规格：${model.sku} · ${model.physical_core_count} 核 ${model.logical_processor_count} 线程（非实测）`
+      : model.status === "outside_scope" ? "此处理器暂未收录"
+      : "型号资料暂不可用；仅展示本机可核对的信息。";
+    evidence.append(spec);
+    if (arch.layout_kind === "efficiency_classes") {
+      const note = document.createElement("p");
+      note.className = "pa-hint";
+      note.textContent = "效率类别来自 Windows，不能证明 P/E 或 LP-E 核归属。";
+      evidence.append(note);
+    }
+    wrap.append(evidence);
+    if (!arch.sections.some(sec => sec.cores.some(c => processors(c).length > 1))) {
+      const notice = document.createElement("p");
+      notice.className = "pa-hint";
+      notice.textContent = "每个物理核心当前仅有 1 个逻辑处理器。";
+      wrap.append(notice);
+    }
+    if (!selectionAvailable()) {
+      const notice = document.createElement("p");
+      notice.className = "pa-hint";
+      notice.textContent = arch.selection_reason === "unsupported_processor_group_scope"
+        || arch.processor_groups.some(g => g !== 0)
+        ? "当前拓扑包含其他处理器组，仅可查看。不会截断或映射到组 0。"
+        : "CPU 集合映射与拓扑无法核对，请重新读取。当前仅可查看。";
+      wrap.append(notice);
+    }
+
     for (let idx = 0; idx < arch.sections.length; idx++) {
       const sec = arch.sections[idx];
       const hdr = document.createElement("div");
@@ -593,19 +696,19 @@
       }
       wrap.append(hdr);
 
-      const hasSmt = sec.cores.some(c => c.processors.length > 1);
+      const hasSmt = sec.cores.some(c => processors(c).length > 1);
       const grid = document.createElement("div");
       grid.className = hasSmt ? "pa-grid-smt" : "pa-grid-single";
 
       for (const c of sec.cores) {
-        if (hasSmt && c.processors.length > 1) {
+        if (hasSmt && processors(c).length > 1) {
           const pair = document.createElement("div");
           pair.className = "pa-pcore-pair";
-          pair.title = `物理核 ${c.core_index}（超线程 ${c.processors.join(" / ")}）`;
-          for (const lp of c.processors) pair.append(buildChip(lp, sec.tone || "pcore", group, editable));
+          pair.title = `物理核 ${c.core_index}（同胞线程 ${processors(c).map(coordKey).join(" / ")}）`;
+          for (const lp of processors(c)) pair.append(buildChip(lp, sec.tone || "pcore", group, editable));
           grid.append(pair);
         } else {
-          for (const lp of c.processors) grid.append(buildChip(lp, sec.tone || "pcore", group, editable));
+          for (const lp of processors(c)) grid.append(buildChip(lp, sec.tone || "pcore", group, editable));
         }
       }
       wrap.append(grid);
@@ -650,28 +753,42 @@
 
     const quick = document.createElement("div");
     quick.className = "pa-quick";
-    const quickDefs = [["全部", allLogicalNumbers()]];
-    if (arch?.sections?.length >= 2) {
-      for (const sec of arch.sections) {
-        quickDefs.push(["仅 " + sec.short_label, sectionProcessors(sec)]);
+    const quickDefs = [];
+    if (selectionAvailable()) {
+      quickDefs.push(["全部", allLogicalNumbers()]);
+      if (arch.sections.length > 1) {
+        for (const sec of arch.sections) {
+          if (sec.status !== "confirmed" || arch.classification_status === "conflict") continue;
+          quickDefs.push(["仅 " + sec.short_label, sectionProcessors(sec)]);
+          if (confirmedPartition(sec) && sec.cores.some(c => processors(c).length > 1)) {
+            quickDefs.push([sec.short_label + " · 每核 1 线程", firstThreadPerCore([sec])]);
+          }
+        }
       }
+      if (arch.sections.some(sec => sec.cores.some(c => processors(c).length > 1))) {
+        quickDefs.push(["每核 1 线程", firstThreadPerCore()]);
+      }
+      quickDefs.push([currentCoreDraft(g) ? "清空" : "重新选择核心", []]);
     }
-    if (arch?.smt_active) quickDefs.push(["每核 1 线程", firstThreadPerCore()]);
-    quickDefs.push(["清空", []]);
-
     for (const [label, set] of quickDefs) {
       const b = document.createElement("button");
       b.type = "button";
       b.className = "pa-btn sm";
       b.textContent = label;
-      b.onclick = () => {
-        g.cores = new Set(set);
-        markDraftChanged();
-        renderSide();
-        renderDetail();
-      };
+      b.dataset.coreSelection = JSON.stringify(set);
+      b.setAttribute("aria-pressed", String(currentCoreDraft(g) && g.cores.size === set.length &&
+        set.every(n => g.cores.has(n))));
+      const snapshot = arch.snapshot_id, generation = pollGeneration;
+      b.onclick = () => selectDraft(g, set, snapshot, generation, b);
       quick.append(b);
     }
+    const coreHint = document.createElement("p");
+    coreHint.className = "pa-hint";
+    coreHint.id = "pa-core-hint";
+    coreHint.textContent = !selectionAvailable() ? "当前只能查看拓扑；旧核心方案仍然保留。"
+      : !currentCoreDraft(g) ? "旧分组或拓扑已变化，请重新选择核心。旧配置暂时保留。"
+      : !g.cores.size ? "尚未选择核心，至少选择 1 个逻辑处理器后才能使用方案。"
+      : "选核仅修改草稿，不执行系统绑定。";
 
     const modeField = document.createElement("div");
     modeField.className = "pa-field";
@@ -720,7 +837,7 @@
     };
     prioField.append(prioLabel, prioSel);
 
-    detail.append(head, buildVendorBar(), buildCoreMap(g, true), quick, modeField, prioField, buildDraftFooter(g));
+    detail.append(head, buildVendorBar(), buildCoreMap(g, currentCoreDraft(g)), coreHint, quick, modeField, prioField, buildDraftFooter(g));
     updateDetailMeta();
   }
 
@@ -769,7 +886,18 @@
     const g = groupOf(state.group);
     if (meta && g) {
       const count = allProcs.filter(p => procAssignments[p.name.toLowerCase()] === g.id).length;
-      meta.textContent = `${count} 个同名匹配实例 · 已选 ${g.cores.size} / ${arch?.logical_count || 0} 线程`;
+      meta.textContent = `${count} 个同名匹配实例 · ${currentCoreDraft(g)
+        ? `已选 ${g.cores.size} / ${arch.logical_count} 线程` : `保存 ${g.cores.size} 项待确认`}`;
+    }
+    const hint = $id("pa-core-hint");
+    if (hint && currentCoreDraft(g)) {
+      hint.textContent = g.cores.size ? "选核仅修改草稿，不执行系统绑定。"
+        : "尚未选择核心，至少选择 1 个逻辑处理器后才能使用方案。";
+    }
+    if (g) for (const button of root.querySelectorAll("[data-core-selection]")) {
+      const values = JSON.parse(button.dataset.coreSelection);
+      button.setAttribute("aria-pressed", String(currentCoreDraft(g) && g.cores.size === values.length &&
+        values.every(n => g.cores.has(n))));
     }
     const dirtyEl = $id("pa-dirty");
     if (dirtyEl) dirtyEl.hidden = !state.dirty;
@@ -811,6 +939,7 @@
       assignments: {...procAssignments},
       groups: groups.map(g => ({
         id: g.id, name: g.name, mode: g.mode, prio: g.prio, cores: [...g.cores].sort((a, b) => a - b),
+        topology_snapshot_id: g.topology_snapshot_id ?? null,
       })),
     };
     pendingSaves++;
@@ -864,8 +993,7 @@
   };
   $id("pa-new-group").onclick = () => {
     const id = "g" + Date.now();
-    const secondSec = arch?.sections?.[1] ? sectionProcessors(arch.sections[1]) : allLogicalNumbers();
-    groups.push({id, name: "新分组 " + (groups.length + 1), cores: new Set(secondSec), mode: "cpuset", prio: "normal"});
+    groups.push(newGroup(id, "新分组 " + (groups.length + 1)));
     state.group = id;
     fillBulkMove();
     markDraftChanged();
@@ -878,7 +1006,7 @@
     const payload = JSON.stringify({
       optimizing: state.optimizing,
       assignments: procAssignments,
-      groups: groups.map(g => ({id: g.id, name: g.name, mode: g.mode, prio: g.prio, cores: [...g.cores]})),
+      groups: groups.map(g => ({id: g.id, name: g.name, mode: g.mode, prio: g.prio, cores: [...g.cores], topology_snapshot_id: g.topology_snapshot_id ?? null})),
     }, null, 2);
     const blob = new Blob([payload], {type: "application/json"});
     const a = document.createElement("a");
@@ -897,11 +1025,14 @@
       try {
         const parsed = JSON.parse(await file.text());
         if (!Array.isArray(parsed.groups)) throw new Error("格式无效");
+        if (parsed.groups.some(g => !Array.isArray(g.cores) || g.cores.some(n =>
+          !Number.isInteger(n) || n < 0 || n >= 64))) throw new Error("核心编号超出当前支持范围");
         groups = parsed.groups.map(g => ({
           id: String(g.id), name: String(g.name),
           mode: g.mode === "affinity" ? "affinity" : "cpuset",
           prio: String(g.prio || "normal"),
-          cores: new Set((g.cores || []).filter(n => Number.isInteger(n) && n >= 0 && n < 64)),
+          cores: new Set(g.cores),
+          topology_snapshot_id: typeof g.topology_snapshot_id === "string" ? g.topology_snapshot_id : null,
         }));
         procAssignments = parsed.assignments && typeof parsed.assignments === "object" ? {...parsed.assignments} : {};
         fillBulkMove();
@@ -939,13 +1070,17 @@
     // Capability reporting must not stall process metrics or draft editing.
     writeCapabilities = null;
     void readWriteCapabilities(api, generation);
-    if (!arch && api?.get_cpu_architecture) {
-      try {
-        const result = await api.get_cpu_architecture();
-        if (generation !== pollGeneration) return;
-        arch = result;
-      } catch {}
-    }
+    if (api?.get_cpu_architecture) {
+      // Old coordinates are not valid while a fresh native snapshot is pending.
+      arch = null;
+      coreUtil = [];
+      painting = null;
+      if (groups.length) renderDetail();
+      let result = null;
+      try { result = await api.get_cpu_architecture(); } catch {}
+      if (generation !== pollGeneration) return;
+      arch = validatedTopology(result);
+    } else arch = null;
     if (!groups.length) {
       let saved = null;
       if (api?.load_process_groups) {
@@ -957,7 +1092,8 @@
           id: String(g.id), name: String(g.name),
           mode: g.mode === "affinity" ? "affinity" : "cpuset",
           prio: String(g.prio || "normal"),
-          cores: new Set((g.cores || []).filter(Number.isInteger)),
+          cores: new Set(g.cores || []),
+          topology_snapshot_id: typeof g.topology_snapshot_id === "string" ? g.topology_snapshot_id : null,
         }));
         procAssignments = saved.assignments && typeof saved.assignments === "object" ? {...saved.assignments} : {};
         state.optimizing = saved.optimizing !== false;
@@ -984,9 +1120,7 @@
   function updateCoreChipsInPlace() {
     for (const chip of root.querySelectorAll(".pa-chip[data-lp]")) {
       const lp = Number(chip.dataset.lp);
-      const pct = coreUtil[lp];
-      chip.style.setProperty("--u", Number.isFinite(pct) ? Math.round(pct) + "%" : "0%");
-      chip.title = "逻辑处理器 " + lp + (Number.isFinite(pct) ? " · 占用 " + pct.toFixed(0) + "%" : "");
+      showCoreReading(chip, {group_id:Number(chip.dataset.processorGroup),processor_number:lp}, coreReading(lp));
     }
   }
 
@@ -1002,12 +1136,12 @@
         const p = rows[i];
         const tr = existing[i];
         const tds = tr.children;
-        if (tds[3]) tds[3].textContent = String(p.threads ?? 0);
+        if (tds[3]) tds[3].textContent = Number.isFinite(p.threads) ? String(p.threads) : "—";
         if (tds[4]) {
           const fill = tds[4].querySelector("i");
           const val = tds[4].lastElementChild;
-          if (fill) fill.style.width = Math.min(100, p.cpu || 0) + "%";
-          if (val) val.textContent = (p.cpu || 0).toFixed(1) + "%";
+          if (fill) fill.style.width = Number.isFinite(p.cpu) ? Math.min(100, Math.max(0, p.cpu)) + "%" : "0%";
+          if (val) val.textContent = Number.isFinite(p.cpu) ? p.cpu.toFixed(1) + "%" : "—";
         }
         if (tds[5]) tds[5].textContent = fmtMem(p.memory_mb);
       }
@@ -1076,6 +1210,13 @@
   }
   document.addEventListener("visibilitychange", syncPolling);
   window.addEventListener("ppm-desktop-visibility", syncPolling);
+  window.addEventListener("ppm-desktop-wake", () => {
+    arch = null;
+    coreUtil = [];
+    painting = null;
+    if (isPageVisible()) renderDetail();
+    syncPolling();
+  });
   window.addEventListener("resize", () => {
     if (!isPageVisible()) return;
     syncGroupIndicator();

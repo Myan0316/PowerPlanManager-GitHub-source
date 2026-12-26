@@ -78,9 +78,9 @@ def capture_workspaces(ui, run):
 
     save("professional")
     ui.click("普通模式")
-    ui.control("清凉静音", "Button", prefix=True)
+    ui.control("安静办公", "Button", prefix=True)
     ui.click("刷新")
-    ui.control("清凉静音", "Button", prefix=True, timeout=30)
+    ui.control("安静办公", "Button", prefix=True, timeout=30)
     save("normal")
     ui.click("专业模式")
     ui.control("高级设置", "Button")

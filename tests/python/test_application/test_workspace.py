@@ -410,8 +410,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn("Dc", preview["targets"][0])
         self.assertEqual(len(preview["skipped"]), 1)
         self.api.apply_scenario("quiet", preview["token"], "new", base_id=A)
-        self.create.assert_called_once_with(A, "清凉静音", preview["targets"], True, expected_active=A,
-                                            preset_id="quiet", version=presets.CLASSIC, token="fixture-recipe-token")
+        self.create.assert_called_once_with(A, "安静办公", preview["targets"], True, expected_active=A,
+                                            preset_id="quiet", version=presets.CANDIDATE, token="fixture-recipe-token")
         self.assertEqual({"from": B, "to": A}, self.api.home_status()["previous"])
         with self.assertRaises(ValueError):
             self.api.restore_previous(B, C)
@@ -435,7 +435,7 @@ class WorkspaceTests(unittest.TestCase):
         self.inventory[1]["name"] = "清凉静音"
         preview = self.scenario()
         self.assertEqual("sameName", preview["options"][0]["kind"])
-        self.assertEqual("清凉静音 (2)", preview["newName"])
+        self.assertEqual("安静办公", preview["newName"])
         self.assertFalse(preview["default"])
         self.create.return_value.update(Complete=False, Activated=False, Unconfirmed=True,
                                         RecoverySettings=[])
@@ -464,7 +464,7 @@ class ScenarioIntegrationTests(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": directory}))
-        self.windows = support.MockPowerCfg()
+        self.windows = support.MockPowerCfg(with_idle_sleep=True)
         self.enterContext(patch.object(system, "powercfg", self.windows))
         self.enterContext(patch.object(power_plans, "_read_plan_name",
                                        side_effect=self.windows.native_plan_name))
@@ -487,6 +487,8 @@ class ScenarioIntegrationTests(unittest.TestCase):
         self.assertEqual(new, self.windows.active)
         self.assertEqual(self.windows.plans[new]["ac"], 300)
         self.assertEqual(self.windows.plans[new]["dc"], base["dc"])
+        self.assertEqual(self.windows.plans[new]["sleep"], {"ac": 0, "dc": 900})
+        self.assertEqual(home_presets.labels([new])[new]["version"], presets.CANDIDATE)
         self.assertEqual(base, self.windows.plans[A])
         self.assertNotIn("/setdcvalueindex", self.windows.verbs())
         self.api.restore_previous(new, A)
@@ -512,6 +514,70 @@ class ScenarioIntegrationTests(unittest.TestCase):
         self.assertTrue(data["create"])
         self.assertEqual(450, self.windows.plans[new]["ac"])
         self.assertEqual(base, self.windows.plans[A])
+
+    def test_preview_compares_with_active_not_base_and_binds_external_changes(self):
+        self.windows.plans[B]["dc"] = 120
+        self.windows.plans[B]["sleep"]["dc"] = 2400
+        self.windows.active = B
+        data = self.api.preview_scenario("overnight", base_id=A)
+        rows = {(row["Kind"], row["Side"]): row for row in data["impact"]["rows"]}
+        self.assertEqual((rows["display_off", "Dc"]["Current"], rows["display_off", "Dc"]["Target"]),
+                         (120, 30))
+        self.assertTrue(rows["sleep_after", "Dc"]["Inherited"])
+        self.assertEqual((data["base"], data["active"]), (A, B))
+        self.assertEqual([], self.windows.writes())
+        self.windows.plans[B]["dc"] = 150
+        with self.assertRaisesRegex(ValueError, "重新预览"):
+            self.api.apply_scenario("overnight", data["token"], "new", base_id=A)
+        self.assertEqual([], self.windows.writes())
+
+    def test_supply_change_invalidates_preview_without_writes(self):
+        with patch.object(system_power, "read", side_effect=[
+                {"source": "ac", "battery_present": True},
+                {"source": "battery", "battery_present": True}]):
+            data = self.api.preview_scenario("overnight", base_id=A)
+            with self.assertRaisesRegex(ValueError, "重新预览"):
+                self.api.apply_scenario("overnight", data["token"], "new", base_id=A)
+        self.assertEqual([], self.windows.writes())
+
+    def test_matching_active_unnamed_plan_does_not_require_creating_copy(self):
+        self.windows.active = B
+        self.windows.plans[B]["name"] = "随手起的名"
+        self.windows.plans[B]["ac"] = 300
+        self.windows.plans[B]["sleep"]["ac"] = 0
+        data = self.api.preview_scenario("overnight", base_id=A)
+        self.assertEqual(data["default"], B)
+        self.assertEqual(data["options"][0]["kind"], "matching")
+        self.assertTrue(self.api.apply_scenario("overnight", data["token"], B, base_id=A)["AlreadyActive"])
+        self.assertEqual([], self.windows.writes())
+        self.assertEqual({}, home_presets.labels([B]))
+        self.assertIsNone(self.api.home_status()["previous"])
+
+    def test_active_copy_confirmation_is_noop_and_actual_values_of_legacy_copy_are_used(self):
+        new = self.create()["PlanId"]
+        data = self.api.preview_scenario("overnight", base_id=A)
+        count = len(self.windows.writes())
+        self.assertEqual(data["default"], new)
+        self.assertTrue(self.api.apply_scenario("overnight", data["token"], new, base_id=A)["AlreadyActive"])
+        self.assertEqual(len(self.windows.writes()), count)
+        self.assertEqual(self.api.home_status()["previous"], {"from": new, "to": A})
+        self.api.restore_previous(new, A)
+        self.windows.plans[new]["ac"] = 900
+        home_presets.remember("overnight", new, version=presets.CLASSIC)
+        data = self.api.preview_scenario("overnight", base_id=A)
+        legacy = next(item for item in data["options"] if item["id"] == new)
+        self.assertEqual(legacy["kind"], "other")
+        self.assertFalse(data["default"])
+        row = next(row for row in legacy["impact"]["rows"] if (row["Kind"], row["Side"]) == ("display_off", "Ac"))
+        self.assertEqual(row["Target"], 900)
+
+    def test_non_core_change_does_not_unlock_creation_if_sleep_is_unknown(self):
+        self.windows.plans[A].pop("sleep")
+        data = self.api.preview_scenario("overnight", base_id=A)
+        self.assertTrue(data["limited"])
+        self.assertFalse(data["create"])
+        self.assertIn("关键参数", data["unavailable"])
+        self.assertEqual([], self.windows.writes())
 
     def test_professional_creation_respects_previewed_active_and_can_restore(self):
         data = self.api.preview_scenario("overnight", base_id=A)

@@ -658,3 +658,14 @@ button.pa-chip:active { transform: scale(.94); }
   .pa-side { border-right: 0; border-bottom: 1px solid var(--line); }
   .pa-legacy-tools { display: grid; width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+.pa-topology-evidence { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.pa-topology-evidence p { margin: 4px 0; }
+.pa-core-h { align-items: baseline; }
+.pa-core-h > span:first-child { white-space: normal; overflow-wrap: anywhere; }
+.pa-quick button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
+.pa-chip[data-processor-group] span { max-width: 100%; overflow-wrap: anywhere; }
+
+.pa-chip[data-utilization="unknown"] .u { display: none; }
+.pa-chip[data-utilization="unknown"] { grid-template-rows: 1fr auto; }
+.pa-chip-unknown { font-size: 9px; line-height: 10px; opacity: .8; }

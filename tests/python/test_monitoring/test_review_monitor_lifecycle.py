@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 import support
 from core.common import app_settings
 from core.monitoring import hardware
+from core.power import power_plans
 from core.assistant.read_queries import ReadOnlyQueries
 from desktop.app.api import PlanApi
 
@@ -64,6 +65,20 @@ class MonitorLifecycleTests(unittest.TestCase):
             self.api._shutdown()
         self.assertFalse(self.api._monitor_worker.is_alive())
         self.monitor.close.assert_called_once()
+
+    def test_tray_reads_shared_projection_not_another_hardware_sampler(self):
+        self.api._monitor_worker = Mock()
+        first = self.api.hardware_status(1, self.session)["sensorSnapshot"]
+        with patch.object(power_plans, "list_plans", return_value=[]):
+            tray = self.api.tray_card_snapshot()
+            self.assertEqual(tray["sensorSnapshot"], first)
+            self.assertNotIn("thermal", tray)
+            with patch("desktop.app.api.time.time_ns", return_value=15_001_000_000):
+                tray = self.api.tray_card_snapshot()
+        self.assertEqual(tray["sensorSnapshot"]["status"], "stale")
+        self.assertIsNone(tray["cpu"])
+        self.open_monitor.assert_called_once()
+        self.monitor.sample.assert_called_once()
 
     def test_stale_sampler_exposes_no_verified_desktop_values(self):
         with patch("desktop.app.api.time.time_ns", return_value=15_001_000_000):

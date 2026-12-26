@@ -3,7 +3,7 @@
   max-width: none;
   padding: 0;
   gap: 0;
-  --daily-width: min(calc(100% - clamp(24px, 5vw, 48px)), 840px);
+  --daily-width: min(calc(100% - clamp(24px, 5vw, 48px)), 900px);
 }
 :root[data-mode="normal"] .feedback {
   width: var(--daily-width);
@@ -23,7 +23,8 @@
   flex: none;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 6px 12px;
+  flex-wrap: wrap;
   font-size: 13px;
 }
 .normal-status-pill {
@@ -34,7 +35,8 @@
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--ink);
-  font-size: 12px;
+  font-size: 14px;
+  max-width: 100%;
 }
 .normal-status-pill[data-verified="true"] {
   background: var(--positive-bg);
@@ -47,23 +49,25 @@
   border-radius: 50%;
   background: currentColor;
 }
-.normal-status-pill b, #normal-live-meta, .normal-status-rule, .diff-pill {
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  overflow: hidden;
+.normal-status-pill b, #normal-live-meta, .normal-status-rule { overflow-wrap: anywhere; }
+.normal-status-rule {
+  margin-left: auto;
+  text-align: start;
+  padding: 4px 8px;
+  border-color: transparent;
+  background: transparent;
+  font-size: 12px;
 }
-.normal-status-rule { margin-left: auto; }
-.normal-status-rule:empty { display: none; }
 .scenario-heading { flex: none; }
 #scenario-title {
-  font-size: clamp(19px, 3vw, 25px);
+  font-size: clamp(19px, 3vw, 28px);
   line-height: 1.35;
   letter-spacing: -.015em;
 }
 .scenario-heading p {
   margin: 4px 0 0;
   color: var(--muted);
-  font-size: 13px;
+  font-size: 14px;
 }
 
 #scenarios {
@@ -79,7 +83,7 @@
   flex-direction: column;
   align-items: stretch;
   gap: 8px;
-  padding: 16px 18px;
+  padding: 18px 20px;
   text-align: start;
   border-radius: var(--radius-l);
   border-color: var(--line);
@@ -121,51 +125,44 @@
   stroke-linecap: round;
   stroke-linejoin: round;
 }
-.sc-head strong { font-size: 16px; flex: none; }
+.sc-head strong { font-size: 18px; }
 .sc-head small {
   margin-left: auto;
+  overflow-wrap: anywhere;
   color: var(--muted);
   font-size: 12px;
   font-weight: 600;
 }
 #scenarios [data-current="true"] small { color: var(--positive); }
 .sc-head small:empty { display: none; }
-.sc-desc, #scenario-selected-note { color: var(--muted); font-size: 13px; }
-.sc-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: auto;
-}
-.sc-tags i {
-  padding: 2px 8px;
-  border-radius: var(--radius-s);
-  background: var(--surface-2);
-  color: var(--muted);
-  font-size: 12px;
-  font-style: normal;
-}
+.sc-desc { color: var(--muted); font-size: 14px; }
+.sc-tags { color: var(--muted); font-size: 12px; margin-top: auto; }
+#scenarios [data-preset="battery"]:disabled .sc-tags { color: var(--muted); }
 #scenario-selection, #scenario-preview .actions, .diff-drawer-head {
   flex: none;
   display: flex;
   align-items: center;
   gap: 10px;
 }
-#scenario-selection {
-  padding: 12px 16px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-l);
-}
-#scenario-selection-status { display: flex; gap: 10px; align-items: baseline; margin-right: auto; }
+#scenario-selection { padding-inline: 2px; }
 #scenario-selection button, #scenario-preview button {
-  white-space: nowrap;
   padding-inline: 14px;
   min-height: 34px;
   font-size: 13px;
 }
-#normal-assistant-slot:not(:has(button:not([hidden]))) { display: none; }
-
+#normal-assistant-slot:not(:has(button:not([hidden]))),
+#scenario-selection:not(:has(button:not([hidden]))) { display: none; }
+.scenario-outcome {
+  flex: none;
+  max-height: 8em;
+  overflow: auto;
+  padding: 8px 12px;
+  border-radius: var(--radius-m);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.scenario-outcome p { margin: 0 0 4px; white-space: pre-line; overflow-wrap: anywhere; }
+.scenario-outcome p:empty { display: none; }
 /* Compact the cards while comparing so that the preview has its own scrollport. */
 #normal-view[data-preview="true"] :is(.normal-status-strip, .scenario-heading, .sc-desc, .sc-tags) { display: none; }
 #normal-view[data-preview="true"] #scenarios { flex: none; gap: 8px; }
@@ -251,10 +248,10 @@
 }
 @container daily (max-height: 465px) {
   #scenarios button { padding: 12px 14px; gap: 6px; }
-  .normal-status-strip { display: none; }
-}
+  }
 @container daily (max-width: 620px) {
-  #scenario-selected-note, .normal-status-strip, .sc-tags { display: none; }
+  .normal-status-strip { gap: 3px 7px; }
+  .normal-status-rule { margin-left: 0; }
   #scenarios { gap: 8px; }
   #scenarios button { padding: 10px; }
   .sc-head { gap: 6px; flex-wrap: wrap; }
@@ -267,7 +264,7 @@
   #scenario-preview .actions { padding-top: 6px; }
 }
 @container daily (max-height: 370px) {
-  .sc-tags, .scenario-heading p { display: none; }
+  .scenario-heading p { font-size: 12px; }
   #scenarios { gap: 8px; }
   #scenarios button { padding: 9px 12px; }
   #scenario-selection { padding-block: 7px; }

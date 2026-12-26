@@ -175,13 +175,13 @@ window.monitorCpuHistory = (() => {
 
   async function samplePerCore() {
     const api = window.pywebview?.api;
-    if (!api?.get_per_core_utilization || coreRequest || !details.open || cpuViewMode !== "cores") return;
+    if (!api?.get_per_core_utilization || coreRequest || !details.open || comparisonOpen() || cpuViewMode !== "cores") return;
     const request = coreRequest = {};
     coreStatus.textContent = "正在读取逻辑处理器占用…";
     try {
       const res = await api.get_per_core_utilization();
       const arr = res?.per_core;
-      if (request !== coreRequest || !shown() || !details.open || cpuViewMode !== "cores") return;
+      if (request !== coreRequest || !shown() || !details.open || comparisonOpen() || cpuViewMode !== "cores") return;
       if (!Array.isArray(arr) || !arr.length || !arr.every(v => Number.isFinite(v) && v >= 0 && v <= 100)) {
         throw new Error("Invalid per-core sample");
       }
@@ -204,8 +204,7 @@ window.monitorCpuHistory = (() => {
     }
   }
   const comparisonOpen = () => page.dataset.comparisonOpen === "true";
-  const shown = () => !!scope && !page.hidden && !comparisonOpen() &&
-    window.desktopVisible !== false && !document.hidden && document.hasFocus?.() !== false;
+  const shown = () => !!scope && !page.hidden && window.desktopVisible !== false && !document.hidden;
 
   function writeTime(stamp, point) {
     if (!point) {
@@ -374,9 +373,6 @@ window.monitorCpuHistory = (() => {
     if (details.open && view.points.length) samplePerCore();
     render(view);
   });
-  new MutationObserver(changes => {
-    if (comparisonOpen() || changes.some(record => record.oldValue === "true")) reset();
-  }).observe(page, {attributes: true, attributeFilter: ["data-comparison-open"], attributeOldValue: true});
 
   return {lifetime, reset, sampleTicket, observe, expire: () => render(reducer.clear("expired"))};
 })();

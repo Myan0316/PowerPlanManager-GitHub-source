@@ -11,11 +11,18 @@ import os
 import uuid
 
 from core.common import paths
+from core.platform import system_power
 from core.power import power_plans, presets, settings
 from core.common.validation import resolve_guid
 
-NAMES = {"quiet": "清凉静音", "performance": "高性能",
-         "overnight": "夜间挂机", "battery": "离电长续航"}
+NAMES = {"quiet": "安静办公", "performance": "游戏与渲染",
+         "overnight": "挂机下载", "battery": "外出省电"}
+LEGACY_NAMES = {"quiet": ("清凉静音",), "performance": ("高性能", "满血高性能"),
+                "overnight": ("夜间挂机",), "battery": ("离电长续航",)}
+HOME_VERSION = presets.CANDIDATE
+COMPARISON_KEYS = {(item[0], item[1]): (key, item[2])
+                   for key, item in presets.SETTINGS.items()}
+PRINCIPAL = set(presets.PRINCIPAL)
 MAX_COPIES = 64
 
 
@@ -27,8 +34,12 @@ def fingerprint(identifier):
     snapshot = settings.snapshot(identifier, True)
     if snapshot["PlanId"] != identifier or snapshot["SettingsError"] or not snapshot["Settings"]:
         raise ValueError("无法核对副本的参数。")
+    return _fingerprint(snapshot["Settings"])
+
+
+def _fingerprint(settings_rows):
     rows = [(s.get("GroupId") or "", s.get("SettingId") or "", s.get("AcValue"), s.get("DcValue"))
-            for s in snapshot["Settings"]]
+            for s in settings_rows]
     return _digest(sorted(rows, key=lambda row: row[:2]))
 
 
@@ -89,7 +100,7 @@ def labels(plan_ids, *, verify=False):
             try:
                 custom = fingerprint(key) != item["stamp"]
             except (ValueError, OSError, RuntimeError):
-                custom = True
+                continue
         result[key] = {"preset": item["preset"], "custom": custom,
                        "version": item.get("recipeVersion", presets.CLASSIC)}
     return result
@@ -122,6 +133,44 @@ def _targets(preview):
     return changed, skipped, compatible
 
 
+def _read_settings(identifier):
+    try:
+        data = settings.snapshot(identifier, True)
+        if data.get("PlanId") != identifier or data.get("SettingsError") or not data.get("Settings"):
+            return {}
+        rows = data["Settings"]
+        indexed = {(row.get("GroupId"), row.get("SettingId")): row for row in rows}
+        if len(indexed) != len(rows) or any(not all(key) for key in indexed):
+            return {}
+        return indexed
+    except (OSError, ValueError, RuntimeError):
+        return {}
+
+
+def _comparison(current, other, targets=()):
+    """Compare verified active values against the real selected plan or
+    the base after overlaying only the settings the recipe will write."""
+    proposed = {(row["GroupId"], row["SettingId"]): row for row in targets}
+    rows = []
+    complete = bool(current and other)
+    for key in sorted(current.keys() | other.keys()):
+        before, after = current.get(key, {}), other.get(key, {})
+        source = after or before
+        kind, name = COMPARISON_KEYS.get(key, ("", source.get("Name") or "未命名设置"))
+        for side in ("Ac", "Dc"):
+            was = before.get(side + "Value")
+            will = proposed.get(key, {}).get(side, after.get(side + "Value"))
+            if was is None or will is None:
+                complete = False
+            changed = was != will and was is not None and will is not None
+            if changed or was is None or will is None or kind in PRINCIPAL:
+                rows.append({"Name": name, "Kind": kind, "Side": side,
+                             "Current": was, "Target": will,
+                             "Choices": source.get("Choices") or [], "Unit": source.get("Unit") or "",
+                             "Changed": changed, "Inherited": side not in proposed.get(key, {})})
+    return {"rows": rows, "complete": complete}
+
+
 def preview(preset, base_id=None):
     if not isinstance(preset, str) or preset not in NAMES:
         raise ValueError("未知预设。")
@@ -133,7 +182,17 @@ def preview(preset, base_id=None):
         presets.BALANCED if presets.BALANCED in identifiers else presets.default_base(plans, preset))
     if base not in identifiers:
         raise ValueError("基底计划已不存在，请重新选择。")
-    original = presets.preview(preset, base)
+    original = presets.preview(preset, base, HOME_VERSION)
+    snapshots = {}
+
+    def snapshot(identifier):
+        if identifier not in snapshots:
+            snapshots[identifier] = _read_settings(identifier)
+        return snapshots[identifier]
+
+    active_settings = snapshot(active["id"])
+    base_settings = snapshot(base)
+    power = system_power.read()
     targets, skipped, compatible = _targets(original)
     copies = _index()
     options = []
@@ -141,7 +200,7 @@ def preview(preset, base_id=None):
         key = plan["id"]
         recorded = copies.get(key)
         known = recorded and recorded["preset"] == preset
-        titles = (title, original["Name"]) + (("满血高性能",) if preset == "performance" else ())
+        titles = (title, original["Name"], *LEGACY_NAMES[preset])
         if not known and plan["name"].strip() not in titles:
             continue
         try:
@@ -151,30 +210,74 @@ def preview(preset, base_id=None):
         kind = "sameName"
         if known:
             if current and recorded["stamp"] == current:
-                kind = "verified" if recorded.get("recipeVersion", presets.CLASSIC) == presets.CLASSIC else "other"
-            else:
+                kind = "verified" if recorded.get("recipeVersion", presets.CLASSIC) == HOME_VERSION else "other"
+            elif current:
                 kind = "custom"
+            else:
+                kind = "unknown"
         options.append({"id": key, "name": plan["name"], "kind": kind,
                         "stamp": current, "active": plan["active"]})
+    # Check the *active* plan too. It can already provide this exact result
+    # without being a managed copy, having a familiar name, or using this base.
+    already_matching = False
+    if active_settings:
+        active_recipe = presets._preview(preset, HOME_VERSION, active, {
+            "PlanId": active["id"], "SettingsError": "", "Settings": list(active_settings.values()),
+        })
+        edits, omitted, supported = _targets(active_recipe)
+        already_matching = (bool(supported) and not edits and not omitted
+                            and not active_recipe.get("Unavailable")
+                            and all(row["Status"] == "ok" for row in active_recipe["Items"]))
+        if already_matching:
+            matching = next((item for item in options if item["active"]), None)
+            active_stamp = _fingerprint(active_settings.values())
+            if matching:
+                matching.update(stamp=active_stamp, matchesRecipe=True)
+            else:
+                options.append({"id": active["id"], "name": active["name"], "kind": "matching",
+                                "stamp": active_stamp, "active": True, "matchesRecipe": True})
     # Reuse is preferred. A duplicate requires an explicit separate choice.
     reusable = [item for item in options if item["kind"] == "verified"]
-    if not reusable and compatible and not targets and not any(o["id"] == base for o in options):
+    can_create = bool(targets and not original.get("Limited"))
+    if not reusable and compatible and not targets and not original.get("Limited") and not any(o["id"] == base for o in options):
+        try:
+            base_stamp = fingerprint(base)
+        except (OSError, ValueError, RuntimeError):
+            base_stamp = None
         options.append({"id": base, "name": original["BaseName"], "kind": "base",
-                        "stamp": fingerprint(base), "active": active["id"] == base})
+                        "stamp": base_stamp, "active": active["id"] == base})
+    for option in options:
+        if option["stamp"]:
+            option["impact"] = _comparison(active_settings, snapshot(option["id"]))
+    default = ""
+    if already_matching:
+        default = active["id"]
+    elif len(reusable) == 1:
+        default = reusable[0]["id"]
+    elif len(options) == 1 and options[0]["kind"] == "base" and options[0]["stamp"]:
+        default = options[0]["id"]
+    elif not options and can_create:
+        default = "new"
     result = {
         "preset": preset, "title": title, "active": active["id"], "previousName": active["name"],
         "base": base, "baseName": original["BaseName"], "options": options, "skipped": skipped,
         "compatible": compatible, "targets": targets, "newName": _new_name(title, plans),
-        "create": bool(targets and not reusable), "duplicate": bool(targets and reusable),
-        "recipeVersion": presets.CLASSIC, "recipeToken": original.get("Token"),
+        "create": bool(can_create and not reusable), "duplicate": bool(can_create and reusable),
+        "recipeVersion": HOME_VERSION, "recipeToken": original.get("Token"),
+        "impact": _comparison(active_settings, base_settings, targets),
+        "powerStatus": power,
         "items": original["Items"], "principal": original.get("Principal", []),
         "limited": original.get("Limited", False), "summary": original.get("Summary", ""),
         "chooseBase": presets.BALANCED not in identifiers and base_id is None,
         "baseOptions": [{"id": plan["id"], "name": plan["name"]} for plan in plans],
-        "default": reusable[0]["id"] if len(reusable) == 1 else ("new" if not options and targets else ""),
+        "default": default,
     }
-    if original.get("Unavailable"):
-        result.update(create=False, duplicate=False, default="", options=[], unavailable=original["Unavailable"])
+    if original.get("Unavailable") or (preset == "battery" and power["battery_present"] is False):
+        result.update(create=False, duplicate=False, default="", options=[],
+                      unavailable=original.get("Unavailable") or "本机未检测到电池，离电参数无法生效。")
+    elif not options and not can_create:
+        result["unavailable"] = ("本机无法核对这个场景所需的关键参数，未提供新建操作。"
+                                 if original.get("Limited") else "暂无可用的场景方案。")
     # Includes current values and alignment metadata so a stale preview cannot
     # silently inherit a changed setting when the user confirms.
     result["token"] = _digest([result, original["Items"]])

@@ -23,7 +23,7 @@ def create_main_window(*, api, hidden=False, instance=None):
             try:
                 card_window = webview.create_window(
                     "托盘监控", str(tray_card_page), js_api=api,
-                    width=348, height=440, frameless=True, on_top=True,
+                    width=348, height=440, frameless=True, on_top=True, focus=False,
                     resizable=False, background_color="#1a1d23", hidden=True,
                 )
             except Exception:

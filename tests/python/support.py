@@ -18,10 +18,18 @@ PLAN_B = "22222222-2222-4222-8222-222222222222"
 GROUP = "7516b95f-f776-4464-8c53-06167f40cc99"
 RANGE = "3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e"
 ENUM = "309dce9b-bef4-4119-9921-a851fb12f0f4"
+SLEEP_GROUP = "238c9fa8-0aad-41ed-83f4-97be242c8f20"
+SLEEP_AFTER = "29f6c1db-86da-48c5-9fdb-f2b67b1f44da"
 
 
 def query_output(plan, language="en"):
     ac, dc = plan["ac"], plan["dc"]
+    if "sleep" in plan:
+        display = query_output({"ac": ac, "dc": dc}, language)
+        sleep = query_output(plan["sleep"], language).splitlines(keepends=True)[1:]
+        return display + "".join(sleep).replace(GROUP, SLEEP_GROUP).replace(RANGE, SLEEP_AFTER).replace(
+            "(Display)", "(Sleep)").replace("(Display timeout)", "(Sleep after)").replace(
+            "(显示)", "(睡眠)").replace("(显示超时)", "(睡眠超时)")
     if language == "zh":
         return f"""电源方案 GUID: {PLAN_B}  (测试计划)
   子组 GUID: {GROUP}  (显示)
@@ -52,11 +60,14 @@ def make_setting(group=GROUP, setting=RANGE, language="en"):
 class MockPowerCfg:
     """A fake powercfg command surface with failure injection."""
 
-    def __init__(self):
+    def __init__(self, *, with_idle_sleep=False):
         self.plans = {
             PLAN_A: {"name": "平衡 (默认)", "ac": 60, "dc": 30},
             PLAN_B: {"name": "测试计划", "ac": 60, "dc": 30},
         }
+        if with_idle_sleep:
+            for row in self.plans.values():
+                row["sleep"] = {"ac": 1800, "dc": 900}
         self.active = PLAN_A
         self.calls = []
         self.fail_export = False
@@ -116,6 +127,8 @@ class MockPowerCfg:
                 raise RuntimeError("MOCK: duplicate would overwrite.")
             source = self.plans[source_id]
             self.plans[new_id] = {"name": source["name"], "ac": source["ac"], "dc": source["dc"]}
+            if "sleep" in source:
+                self.plans[new_id]["sleep"] = source["sleep"].copy()
             return f"Power Scheme GUID: {new_id}"
         if verb == "/changename":
             if self.fail_rename:
@@ -162,7 +175,8 @@ class MockPowerCfg:
                 raise RuntimeError("MOCK: AC write failed.")
             if self.silent_ac:
                 return ""
-            self.plans[arguments[1]]["ac"] = int(arguments[4])
+            target = self.plans[arguments[1]]
+            (target["sleep"] if arguments[3] == SLEEP_AFTER else target)["ac"] = int(arguments[4])
             return ""
         if verb == "/setdcvalueindex":
             self._dc_writes += 1
@@ -174,7 +188,8 @@ class MockPowerCfg:
                 raise RuntimeError("MOCK: DC write failed.")
             if self.silent_dc:
                 return ""
-            self.plans[arguments[1]]["dc"] = int(arguments[4])
+            target = self.plans[arguments[1]]
+            (target["sleep"] if arguments[3] == SLEEP_AFTER else target)["dc"] = int(arguments[4])
             return ""
         raise RuntimeError(f"MOCK rejects unsupported command: {' '.join(arguments)}")
 

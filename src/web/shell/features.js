@@ -618,9 +618,11 @@ let monitorStart;
 let monitorGeneration = 0;
 let monitorRunning;
 let samplingGeneration;
+let monitorFocused = document.hasFocus?.() !== false;
+let comparisonFocused = false;
+let comparisonRevision = 0;
 function monitorVisible() {
-  return window.desktopVisible !== false && !document.hidden && document.hasFocus?.() !== false &&
-    api?.hardware_status &&
+  return window.desktopVisible !== false && !document.hidden && api?.hardware_status &&
     (!window.workspace || window.workspace.monitorVisible());
 }
 
@@ -629,14 +631,18 @@ async function sampleHardware(generation = monitorGeneration) {
       samplingGeneration === generation || !monitorVisible()) return;
   samplingGeneration = generation;
   const session = monitorSession;
+  const revision = comparisonRevision;
+  const focused = comparisonFocused;
   const comparisonToken = window.monitorComparison?.sampleToken();
   const historyTicket = window.monitorCpuHistory?.sampleTicket(generation, session);
   try {
-    const data = await api.hardware_status(generation, session);
+    const data = await api.hardware_status(generation, session, revision, focused);
     if (generation === monitorGeneration && session === monitorSession && monitorVisible()) {
       if (data) {
         const fresh = showHardware(data) === true;
-        window.monitorComparison?.observe(generation, session, comparisonToken, data, fresh);
+        if (focused && comparisonFocused && revision === comparisonRevision) {
+          window.monitorComparison?.observe(generation, session, comparisonToken, data, fresh);
+        }
       }
       window.monitorCpuHistory?.observe(historyTicket, data);
     }
@@ -660,10 +666,11 @@ async function sampleHardware(generation = monitorGeneration) {
 function syncMonitor() {
   const visible = !!monitorVisible();
   if (monitorSession == null && visible) return startMonitor();
-  if (monitorSession == null || visible === monitorRunning) return;
+  if (monitorSession == null) return;
+  if (visible === monitorRunning) return syncComparisonLifetime();
   monitorRunning = visible;
   monitorGeneration++;
-  window.monitorComparison?.lifetime(visible ? monitorGeneration : null, visible ? monitorSession : null);
+  syncComparisonLifetime(true);
   window.monitorCpuHistory?.lifetime(visible ? monitorGeneration : null, visible ? monitorSession : null);
   clearTimeout(monitorTimer);
   clearTimeout(hardwareExpiry);
@@ -676,9 +683,7 @@ function syncMonitor() {
     const stamp = el("sample-time");
     stamp.textContent = "后台采样中";
     stamp.title = "";
-    // The visible window may only have lost focus. With polling and the
-    // expiry timer suspended, don't leave the last numbers on screen.
-    el("monitor").textContent = "返回此窗口后将显示最新读数。";
+    el("monitor").textContent = "重新打开实时监控后将显示最新读数。";
     api?.pause_hardware?.(monitorGeneration, monitorSession).catch(() => {});
   }
 }
@@ -707,12 +712,34 @@ function startMonitor() {
   return task;
 }
 
+function syncComparisonLifetime(viewChanged = false) {
+  // A modal may suspend the opt-in comparison, but the passive view and
+  // its history stay live while that WebView remains visible.
+  const active = monitorRunning && monitorFocused && !document.querySelector?.("dialog[open]");
+  if (!viewChanged && active === comparisonFocused) return;
+  comparisonFocused = active;
+  ++comparisonRevision;
+  window.monitorComparison?.lifetime(active ? monitorGeneration : null,
+                                     active ? monitorSession : null, comparisonRevision);
+  if (monitorRunning && !active) {
+    api?.suspend_monitor_comparison?.(monitorGeneration, monitorSession, comparisonRevision)
+      ?.catch(() => {});
+  }
+}
+
+function setMonitorFocus(focused) {
+  if (focused === monitorFocused) return;
+  monitorFocused = focused;
+  if (monitorRunning) syncComparisonLifetime();
+}
+
 document.addEventListener("visibilitychange", syncMonitor);
-window.addEventListener("focus", syncMonitor);
-window.addEventListener("blur", syncMonitor);
+window.addEventListener("focus", () => setMonitorFocus(true));
+window.addEventListener("blur", () => setMonitorFocus(false));
 window.desktopEvent = async event => {
   if (event.type === "batch-progress") return parameterEditor.progress(event);
   if (event.type === "wake") {
+    window.dispatchEvent?.(new Event("ppm-desktop-wake"));
     window.monitorCpuHistory?.reset();
     parameters.invalidate();
     window.workspace?.needRefresh();
